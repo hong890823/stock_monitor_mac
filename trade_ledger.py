@@ -381,6 +381,15 @@ class TradeLedger:
         )
         total_cost = sum(lot.remaining * lot.price for lot in lots)
         average_cost = total_cost / quantity if quantity else 0.0
+        today_lots = [
+            lot for lot in lots if lot.acquired_date == normalized_date and lot.remaining > 0
+        ]
+        today_acquisition_quantity = sum(lot.remaining for lot in today_lots)
+        today_acquisition_cost = (
+            sum(lot.remaining * lot.price for lot in today_lots)
+            / today_acquisition_quantity
+            if today_acquisition_quantity else 0.0
+        )
         if quantity and normalized_code in self._reference_costs:
             average_cost = self._reference_costs[normalized_code]
         consistent = normalized_code not in self._inconsistent_codes
@@ -390,6 +399,8 @@ class TradeLedger:
             "sellable_quantity": sellable,
             "actionable_sellable_quantity": sellable if consistent else 0,
             "today_locked_quantity": today_locked,
+            "today_acquisition_quantity": today_acquisition_quantity,
+            "today_acquisition_cost": today_acquisition_cost,
             "next_sellable_quantity": quantity,
             "average_cost": average_cost,
             "consistent": consistent,

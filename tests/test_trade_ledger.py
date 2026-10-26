@@ -35,6 +35,16 @@ class TradeLedgerTest(unittest.TestCase):
         self.assertEqual(summary["today_locked_quantity"], 100)
         self.assertEqual(summary["next_sellable_quantity"], 600)
 
+    def test_summary_reports_today_acquisition_cost(self):
+        ledger = TradeLedger()
+        ledger.record_trade("buy", "sz000737", "北方铜业", "2026-10-19", 500, 12.50)
+        ledger.record_trade("buy", "sz000737", "北方铜业", "2026-10-20", 100, 12.13)
+
+        summary = ledger.position_summary("sz000737", "2026-10-20")
+
+        self.assertEqual(summary["today_acquisition_quantity"], 100)
+        self.assertAlmostEqual(summary["today_acquisition_cost"], 12.13)
+
     def test_legacy_positions_are_sellable_immediately(self):
         ledger = TradeLedger()
         ledger.sync_legacy_positions([

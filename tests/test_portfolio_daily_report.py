@@ -105,6 +105,18 @@ class ComputePnlTests(unittest.TestCase):
         # floating = 100*(11-10) + 200*(4.5-5) = +100 -100 = 0
         self.assertAlmostEqual(pnl["float_total"], 0.0)
 
+    def test_same_day_buy_uses_acquisition_cost_instead_of_prev_close(self):
+        pnl = compute_pnl(
+            [pos(quantity=6000, cost=3.517)],
+            {"sh600118": quote(price=3.39, prev_close=3.43)},
+            today_acquisitions={
+                "sh600118": {"quantity": 6000, "cost": 3.517},
+            },
+        )
+
+        self.assertAlmostEqual(pnl["today_total"], -762.0)
+        self.assertEqual(pnl["day_base"], 0.0)
+
 
 class TFilterReportTests(unittest.TestCase):
     def test_deferred_t_event_reports_trigger_and_current_outcome(self):
@@ -1174,7 +1186,7 @@ class MenuSummaryTests(unittest.TestCase):
         )
         title = menu_title(ov, {})
         self.assertTrue(title.startswith("📦 持仓信息"))
-        self.assertIn("+100", title)
+        self.assertIn("+100.00", title)
         self.assertIn("+10.00%", title)
 
     def test_line_budget_is_respected(self):
@@ -1184,6 +1196,23 @@ class MenuSummaryTests(unittest.TestCase):
         quotes = {f"c{i}": quote(50, 51) for i in range(8)}
         _, lines = self._summary(results, positions, quotes, index_pct=-2.0)
         self.assertLessEqual(len(lines), MENU_SUMMARY_MAX_LINES)
+
+    def test_large_floating_pnl_keeps_exact_amount(self):
+        overview = {
+            "n_holdings": 1,
+            "pnl": {
+                "today_total": -12345.67,
+                "today_pct": -1.25,
+                "float_total": -12345.67,
+                "missing": 0,
+                "top_drag": [{"name": "甲", "today": -12345.67}],
+            },
+            "trend": {"risk_break": 0, "deep_loss": 1},
+            "vs_index": {},
+            "actions": [],
+        }
+        lines = format_menu_summary(overview, {"mode": "final", "quote_date": "2026-10-26"})
+        self.assertTrue(any("浮亏 -12,345.67" in line for line in lines))
 
     def test_no_risk_line_says_so(self):
         _, lines = self._summary(

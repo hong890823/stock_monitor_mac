@@ -160,8 +160,13 @@ def _positive_float(value) -> Optional[float]:
 
 
 def _fmt_amount(value) -> str:
-    """盈亏金额：带正负号与千分位，如 +1,234 / -770。"""
+    """金额：带正负号与千分位，如 +1,234 / -770。"""
     return f"{_safe_float(value):+,.0f}"
+
+
+def _fmt_pnl_amount(value) -> str:
+    """盈亏金额保留到分，避免显示值和实际计算值出现小额偏差。"""
+    return f"{_safe_float(value):+,.2f}"
 
 
 def _fmt_pct(value, digits=2) -> Optional[str]:
@@ -169,14 +174,6 @@ def _fmt_pct(value, digits=2) -> Optional[str]:
     if value is None:
         return None
     return f"{_safe_float(value):+.{digits}f}%"
-
-
-def _fmt_wan(value) -> str:
-    """金额的「万」缩写，用于菜单窄行：-16.7万。"""
-    number = _safe_float(value)
-    if abs(number) >= 10000:
-        return f"{number / 10000:+,.1f}万"
-    return _fmt_amount(number)
 
 
 def _ceil_half(n: int) -> int:
@@ -222,6 +219,7 @@ def compute_pnl(
     positions,
     quotes,
     as_of: Optional[datetime] = None,
+    today_acquisitions: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """持仓今日盈亏（相对昨收）与浮动盈亏（相对成本）。
 
@@ -230,7 +228,8 @@ def compute_pnl(
     - 缺行情或行情过期的票不计入合计与 day_base，单独计数；存在缺口时合计返回
       None，避免把部分组合的旧数或小计当成完整盈亏。
     - 成本为 0（未填）时不算浮动盈亏，避免把市值当成利润。
-    - day_base = Σ(q×prev_close)，与 today_total 是同一集合，是组合涨跌幅的分母。
+    - 当日买入按买入成本计当日盈亏；day_base 只含昨收持有的数量，避免新增资金
+      被算进组合涨跌幅的分母。
     """
     rows = []
     today_total = 0.0
@@ -259,7 +258,24 @@ def compute_pnl(
             })
             missing += 1
             continue
-        today = quantity * (price - prev_close)
+        acquisition = (today_acquisitions or {}).get(code) or {}
+        acquired_quantity = min(
+            quantity,
+            max(0.0, _safe_float(acquisition.get("quantity"), 0.0)),
+        )
+        acquired_cost = _positive_float(acquisition.get("cost"))
+        if acquired_quantity > 0:
+            if acquired_cost is None:
+                acquired_cost = cost if cost > 0 else prev_close
+            opening_quantity = quantity - acquired_quantity
+            today = (
+                opening_quantity * (price - prev_close)
+                + acquired_quantity * (price - acquired_cost)
+            )
+            opening_base = opening_quantity * prev_close
+        else:
+            today = quantity * (price - prev_close)
+            opening_base = quantity * prev_close
         floating = quantity * (price - cost) if cost > 0 else None
         rows.append({
             "code": code, "name": name, "quantity": quantity, "cost": cost,
@@ -270,7 +286,7 @@ def compute_pnl(
             "market_value": quantity * price,
         })
         today_total += today
-        day_base += quantity * prev_close
+        day_base += opening_base
         if floating is not None:
             float_total += floating
             float_ready = True
@@ -1010,7 +1026,7 @@ def _today_name_list(items, limit=3) -> str:
     """今日榜：金额 + 占|今日盈亏|份额。"""
     parts = []
     for item in (items or [])[:limit]:
-        parts.append(f"{item.get('name')} {_fmt_amount(item.get('today'))}{_share_text(item)}")
+        parts.append(f"{item.get('name')} {_fmt_pnl_amount(item.get('today'))}{_share_text(item)}")
     return "／".join(parts) if parts else "无"
 
 
@@ -1020,7 +1036,7 @@ def _float_name_list(items, limit=3) -> str:
     for item in (items or [])[:limit]:
         pct = item.get("floating_pct")
         pct_text = f"（{pct:+.1f}%）" if pct is not None else ""
-        parts.append(f"{item.get('name')} {_fmt_amount(item.get('floating'))}{pct_text}")
+        parts.append(f"{item.get('name')} {_fmt_pnl_amount(item.get('floating'))}{pct_text}")
     return "／".join(parts) if parts else "无"
 
 
@@ -1403,11 +1419,11 @@ def format_daily_report(
             if _safe_float(p.get("day_base"), 0.0) > 0 else ""
         )
         float_text = (
-            f"{_fmt_amount(p.get('float_total'))} 元（相对成本）"
+            f"{_fmt_pnl_amount(p.get('float_total'))} 元（相对成本）"
             if p.get("float_total") is not None else "口径不足（成本未填）"
         )
         lines.append(
-            f"  组合：今日 {_fmt_amount(today_total)} 元{pct_text}｜"
+            f"  组合：今日 {_fmt_pnl_amount(today_total)} 元{pct_text}｜"
             f"涨跌 {p.get('winners', 0)}/{p.get('losers', 0)}/{p.get('flat', 0)}"
             f"｜浮动盈亏 {float_text}{base_text}"
         )
@@ -1507,7 +1523,7 @@ def format_daily_report(
         for index, item in enumerate(shown, 1):
             floating = item.get("floating")
             floating_text = (
-                f"｜浮亏 {_fmt_amount(floating)}"
+                f"｜浮亏 {_fmt_pnl_amount(floating)}"
                 f"（{_safe_float(item.get('floating_pct')):+.1f}%）"
                 if floating is not None else ""
             )
@@ -1525,7 +1541,7 @@ def format_daily_report(
                 support_text = ""
             item_line = (
                 f"  {index}.[{item.get('tier_label')}] {item.get('name')} "
-                f"今日{_fmt_amount(item.get('today'))}{floating_text}"
+                f"今日{_fmt_pnl_amount(item.get('today'))}{floating_text}"
                 f"{support_text}{stop_text}"
             )
             notes = item.get("situation_notes") or []
@@ -1571,13 +1587,13 @@ def _format_one_position(result, row) -> List[str]:
 
     today = row.get("today")
     today_text = (
-        f"今日 {_fmt_amount(today)}"
+        f"今日 {_fmt_pnl_amount(today)}"
         + (f"（{_safe_float(row.get('pct')):+.2f}%）" if row.get("pct") is not None else "")
         if today is not None else "今日 --（等待行情）"
     )
     floating = row.get("floating")
     floating_text = (
-        f"｜浮亏 {_fmt_amount(floating)}"
+        f"｜浮亏 {_fmt_pnl_amount(floating)}"
         + (f"（{_safe_float(floating_pct_of(result)):+.1f}%）"
            if floating_pct_of(result) is not None else "")
         if floating is not None else ""
@@ -1765,7 +1781,7 @@ def menu_title(overview, meta) -> str:
     today_pct = p.get("today_pct")
     if p.get("today_total") is None:
         return "📦 持仓信息  行情不足"
-    total = _fmt_amount(p.get("today_total"))
+    total = _fmt_pnl_amount(p.get("today_total"))
     pct_text = f"｜{today_pct:+.2f}%" if today_pct is not None else ""
     return f"📦 持仓信息  {total}{pct_text}"
 
@@ -1809,7 +1825,7 @@ def format_menu_summary(overview, meta) -> List[str]:
             f"⚠ 破位 {risk_break}｜深套 {deep_loss}"
             + (f"（交叉 {cross}）" if cross else "")
             + (
-                f"｜浮亏 {_fmt_wan(p.get('float_total'))}"
+                f"｜浮亏 {_fmt_pnl_amount(p.get('float_total'))}"
                 if p.get("float_total") is not None
                 else "｜浮亏 数据不足"
             )
@@ -1820,13 +1836,13 @@ def format_menu_summary(overview, meta) -> List[str]:
     for index, item in enumerate(actions[:2]):
         prefix = "先处理" if index == 0 else "其次"
         floating = item.get("floating")
-        loss_text = f"·浮亏{_fmt_wan(floating)}" if floating is not None else ""
+        loss_text = f"·浮亏{_fmt_pnl_amount(floating)}" if floating is not None else ""
         lines.append(f"{prefix}：{item.get('name')} {item.get('tier_label')}{loss_text}")
 
     drag = p.get("top_drag") or []
     if drag:
         parts = [
-            f"{(it.get('name') or '')[:4]}{_fmt_amount(it.get('today'))}"
+            f"{(it.get('name') or '')[:4]}{_fmt_pnl_amount(it.get('today'))}"
             for it in drag[:3]
         ]
         lines.append("拖累：" + "/".join(parts))

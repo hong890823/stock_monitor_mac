@@ -157,6 +157,32 @@ class DailyReportMenuTests(unittest.TestCase):
         self.assertIn("+200", app._portfolio_info_menu_item.title)
         self.assertIn("+20.00%", app._portfolio_info_menu_item.title)
 
+    def test_same_day_buy_uses_buy_price_for_live_menu_pnl(self):
+        class FakeLedger:
+            def position_summary(self, _code, _trade_date):
+                return {
+                    "today_acquisition_quantity": 6000,
+                    "today_acquisition_cost": 3.517,
+                }
+
+        positions = [pos(code="sh600118", name="达实智能",
+                         quantity=6000, cost=3.517)]
+        quotes = {"sh600118": quote(price=3.39, prev_close=3.43)}
+        quotes["sh600118"].update({"date": "2026-10-26", "time": "11:00:00"})
+        app = StockMenuBar.__new__(StockMenuBar)
+        app._portfolio_info_menu_item = _FakeMenuItem("📦 持仓信息")
+        app.portfolio = {"positions": positions}
+        app.stock_data = quotes
+        app._last_daily_report = None
+        app._trade_ledger = FakeLedger()
+
+        fixed_now = datetime(2026, 10, 26, 11, 0, 10)
+        with mock.patch.object(stock_menubar, "datetime") as fake_datetime:
+            fake_datetime.now.return_value = fixed_now
+            app._update_daily_report_menu()
+
+        self.assertIn("-762.00", app._portfolio_info_menu_item.title)
+
     def test_stale_quote_is_not_shown_as_current_pnl(self):
         """行情时间明显过期时宁可显示数据不足，也不显示旧盈亏。"""
         positions = [pos(quantity=100, cost=10)]

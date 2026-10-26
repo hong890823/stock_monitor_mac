@@ -3489,10 +3489,12 @@ class StockMenuBar(rumps.App):
         cached = self._last_daily_report
         overview = dict((cached or {}).get("overview") or {})
         meta = (cached or {}).get("meta") or {"mode": "intraday"}
+        now = datetime.now()
         live_pnl = compute_pnl(
             self.portfolio.get("positions", []),
             self.stock_data,
-            as_of=datetime.now(),
+            as_of=now,
+            today_acquisitions=self._today_acquisition_pnl_basis(now),
         )
         live_index = self.stock_data.get("sh000001") or {}
         try:
@@ -9030,6 +9032,28 @@ class StockMenuBar(rumps.App):
         finally:
             self._portfolio_analysis_lock.release()
 
+    def _today_acquisition_pnl_basis(self, as_of):
+        ledger = getattr(self, "_trade_ledger", None)
+        if ledger is None:
+            return {}
+        trade_date = as_of.date().isoformat()
+        acquisitions = {}
+        for position in self.portfolio.get("positions", []):
+            code = str(position.get("code") or "").lower()
+            if not code:
+                continue
+            summary = ledger.position_summary(code, trade_date)
+            quantity = self._safe_float(
+                summary.get("today_acquisition_quantity"), 0.0
+            )
+            if quantity <= 0:
+                continue
+            acquisitions[code] = {
+                "quantity": quantity,
+                "cost": summary.get("today_acquisition_cost"),
+            }
+        return acquisitions
+
     def _quote_date_of(self):
         """行情日期：交易日判据。节假日时它会停在上一交易日，别拿去定稿今天。
 
@@ -9051,7 +9075,12 @@ class StockMenuBar(rumps.App):
         """生成「📦 持仓信息」。盘中覆盖重写，收盘后定稿不再动。"""
         now = datetime.now()
         positions = self.portfolio.get("positions", [])
-        pnl = compute_pnl(positions, self.stock_data, as_of=now)
+        pnl = compute_pnl(
+            positions,
+            self.stock_data,
+            as_of=now,
+            today_acquisitions=self._today_acquisition_pnl_basis(now),
+        )
         fingerprint = portfolio_fingerprint(positions)
         quote_date = self._quote_date_of()
 
