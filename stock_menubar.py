@@ -31,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from indicator_refresh import IndicatorRefreshScheduler
 from indicator_sort import order_relaxed_hits, order_strict_hits
 from limit_up_acceleration import evaluate_limit_up_acceleration
+from limit_up_policy import LimitCandidatePolicy
 from continuation_hold_policy import (
     ContinuationHoldInput,
     assess_continuation_hold,
@@ -84,7 +85,12 @@ from intraday_trade_policy import (
     PositionEligibility,
     evaluate_trade_action,
 )
-from trade_action_guard import guard_actionable_copy, guard_intraday_signal
+from trade_action_guard import (
+    action_kind_for_signal,
+    guard_actionable_copy,
+    guard_intraday_signal,
+    guarded_notification_title,
+)
 from market_evidence import update_t_filter_event_outcome
 from market_timing import format_market_timing_data
 from market_cycle_policy import MarketCycleInput, assess_market_cycle, format_market_cycle_assessment
@@ -130,8 +136,10 @@ from technical_summary import TechnicalSummary, format_summary as format_technic
 from signal_confidence import SignalConfidence
 from trade_ledger import TradeLedger, parse_trade_text
 from market_levels import compute_levels, merge_live_bar
-from observation_pool import ObservationPool
+from observation_pool import ObservationPool, completed_bars
 from observation_alerts import ObservationEntryTracker, is_entry_session
+from candidate_evidence import build_candidate_evidence, build_sector_strength_day
+from sector_strength_history import SectorStrengthHistoryStore
 from quote_clock import parse_quote_clock
 from observation_ui import build_observation_view, decorate_stock, prioritize_stocks, indicator_color
 from selection_menu import build_selection_sections
@@ -315,6 +323,9 @@ class StockMenuBar(rumps.App):
         # 个股→板块反查表（新浪口径）。49 次成分股扫描很贵，缓存到天。
         self.sector_map_file = os.path.join(self.log_dir, "_sector_map.json")
         self.sector_tech_file = os.path.join(self.log_dir, "_sector_tech_cache.json")
+        self.sector_strength_history_file = os.path.join(
+            self.log_dir, "sector_strength_history.json"
+        )
         self.indicator_refresh_state_file = os.path.join(
             self.log_dir, "indicator_refresh_state.json"
         )
@@ -417,6 +428,9 @@ class StockMenuBar(rumps.App):
             'waiting_confirmation': 0,
             'confirmed': 0,
         }
+        self._limit_stocks = {'up': [], 'down': []}  # 涨跌停缓存
+        self._limit_stocks_at = None
+        self._limit_review_key = None
         # 513全市场深扫日期（每天一次）；落盘保存，重启/崩溃自拉起后不重复深扫
         self._five_one_three_scan_date = self._load_five_one_three_scan_date()
         # 选股结果落盘：盘中不自动扫描后，重启靠它恢复（超保质期的组不回填）
@@ -427,6 +441,7 @@ class StockMenuBar(rumps.App):
         self._observation_last_error = self.observation_pool.load_error
         self._observation_entry_lock = threading.Lock()
         self._observation_entry_tracker = ObservationEntryTracker()
+        self._observation_entry_popup_retry = set()
         self._observation_entry_next_at = None
         self._observation_entry_context_date = None
         self._observation_entry_histories = {}
@@ -526,6 +541,9 @@ class StockMenuBar(rumps.App):
         self._sector_map_refreshing = False
         self._sector_tech = self._load_sector_tech()
         self._sector_tech_refreshing = False
+        self._sector_strength_history = SectorStrengthHistoryStore(
+            self.sector_strength_history_file
+        )
         self._capital_flow_file = os.path.join(self.log_dir, "_capital_flow_cache.json")
         self._capital_flow_cache = FlowCache(max_age_seconds=150)
         self._capital_flow_stock_tracker = FlowDirectionTracker(required_count=2)
@@ -541,6 +559,7 @@ class StockMenuBar(rumps.App):
         self._capital_flow_concept_map_names = set()
         self._capital_flow_concept_map_refreshing = False
         self._fetch_lock = threading.Lock()
+        self._pnl_quote_refresh_lock = threading.Lock()
         self._summary_lock = threading.Lock()
         self._summary_running = False
         self._summary_auto_date = None
@@ -553,7 +572,6 @@ class StockMenuBar(rumps.App):
         self._summary_elapsed = 0       # 已用秒数
         self._concept_summary_cache = None
         self._summary_cancel = threading.Event()  # 取消信号
-        self._limit_stocks = {'up': [], 'down': []}  # 涨跌停缓存
         self._kline_fail_cache = None   # K线失败缓存（5分钟内不重试）
         self._kline_fail_time = None
 
@@ -1496,10 +1514,11 @@ class StockMenuBar(rumps.App):
         """获取涨跌停个股，东财涨跌停池优先，失败时回退新浪扫描
         失败或结果为0时保留上次有效数据
         """
+        at = at or datetime.now()
         try:
             limit_up, limit_down, source = [], [], "EASTMONEY_LIMIT_POOL"
             try:
-                pools = fetch_pools(at or datetime.now())
+                pools = fetch_pools(at)
                 limit_up = list(pools.get("up") or [])
                 limit_down = list(pools.get("down") or [])
                 if not limit_up and not limit_down:
@@ -1530,6 +1549,11 @@ class StockMenuBar(rumps.App):
                 self.log("涨跌停：结果为0，可能非交易时段，保留上次数据", "INFO")
                 return self._limit_stocks
 
+            for stock in limit_up + limit_down:
+                change_pct = stock.get("change_pct", stock.get("pct"))
+                stock["change_pct"] = self._safe_float(change_pct, 0.0)
+                stock["pct"] = stock["change_pct"]
+
             # 标注所属板块
             board_map = self._build_board_map()
             up_boards = {}
@@ -1546,17 +1570,55 @@ class StockMenuBar(rumps.App):
                     down_boards.setdefault(b, []).append(s['name'])
 
             self.log(f"涨跌停统计（{source}）：涨停{len(limit_up)}只，跌停{len(limit_down)}只")
-            return {
-                'up': sorted(limit_up, key=lambda x: x['pct'], reverse=True),
-                'down': sorted(limit_down, key=lambda x: x['pct']),
+            result = {
+                'up': sorted(limit_up, key=lambda x: x['change_pct'], reverse=True),
+                'down': sorted(limit_down, key=lambda x: x['change_pct']),
                 'up_boards': dict(sorted(up_boards.items(), key=lambda x: len(x[1]), reverse=True)),
                 'down_boards': dict(sorted(down_boards.items(), key=lambda x: len(x[1]), reverse=True)),
                 'source': source,
             }
+            self._limit_stocks = result
+            self._limit_stocks_at = at
+            self._save_screen_results()
+            self._schedule_limit_observation_review(at)
+            return result
 
         except Exception as e:
             self.log(f"获取涨跌停数据失败: {e}，保留上次结果", "ERROR")
             return self._limit_stocks
+
+    def _limit_observation_hits(self):
+        limit_stocks = getattr(self, "_limit_stocks", {}) or {}
+        return self._observation_hits(
+            [], [], [], [],
+            limit_stocks.get("up", []),
+        )
+
+    def _schedule_limit_observation_review(self, at=None):
+        hits = self._limit_observation_hits()
+        if not hits:
+            return
+        key = (
+            self._limit_stocks.get("source"),
+            tuple(
+                (
+                    hit["code"],
+                    hit.get("limit_streak"),
+                    hit.get("open_count"),
+                    hit.get("seal_quality_score"),
+                )
+                for hit in hits
+            ),
+        )
+        if key == getattr(self, "_limit_review_key", None):
+            return
+        worker = threading.Thread(
+            target=self._refresh_observation_pool,
+            args=(hits, at or self._limit_stocks_at or datetime.now()),
+            daemon=True,
+        )
+        worker.start()
+        self._limit_review_key = key
 
     def _build_board_map(self):
         """从概念板块缓存构建 {股票名: [板块1, 板块2, ...]} 映射"""
@@ -3088,6 +3150,40 @@ class StockMenuBar(rumps.App):
         """构建选股菜单中的严格、宽松与 513 原始扫描结果。"""
         view = build_observation_view(getattr(self, "observation_pool", None), datetime.now())
         titles = [f"状态  ·  {self.indicator_refresh_status()}"]
+        limit_up = list((getattr(self, "_limit_stocks", {}) or {}).get("up") or [])
+        titles.append(f"涨停板（{len(limit_up)}只）")
+        if limit_up:
+            limit_at = getattr(self, "_limit_stocks_at", None)
+            if limit_at:
+                titles.append(f"  涨停池时间 {limit_at:%m-%d %H:%M}")
+            shown_limit, hidden_limit = self._menu_rows(limit_up, limit=8)
+            for stock in shown_limit:
+                change_pct = stock.get("change_pct", stock.get("pct"))
+                try:
+                    change_text = f"{float(change_pct):+.2f}%"
+                except (TypeError, ValueError):
+                    change_text = "--"
+                details = []
+                if stock.get("limit_streak") is not None:
+                    details.append(f"连板{stock['limit_streak']}")
+                if stock.get("open_count") is not None:
+                    details.append(f"开板{stock['open_count']}")
+                if stock.get("seal_quality_score") is not None:
+                    details.append(f"封板质量{stock['seal_quality_score']}")
+                details.append("策略候选" if LimitCandidatePolicy.eligible(stock) else "延续观察")
+                boards = stock.get("boards") or (
+                    [stock["industry"]] if stock.get("industry") else []
+                )
+                if boards:
+                    details.append("、".join(boards[:2]))
+                titles.append(
+                    f"🔺 {stock.get('name', stock.get('code', '--'))}"
+                    f"({stock.get('code', '--')}) {change_text}｜{'｜'.join(details)}"
+                )
+            if hidden_limit:
+                titles.append(f"  …其余 {hidden_limit} 只省略")
+        else:
+            titles.append("暂无涨停板数据")
 
         titles.append(f"第一档 · 严格策略（{len(self.indicator_data)}只）")
         if self.indicator_data:
@@ -3391,27 +3487,53 @@ class StockMenuBar(rumps.App):
         点开才看得懂的分布统计不进菜单。第一子项恒为可点的「打开完整报告」。
         """
         cached = self._last_daily_report
-        if not cached:
-            replace_menu_item_title(self._portfolio_info_menu_item, "📦 持仓信息")
-            self._portfolio_info_menu_item.clear()
-            self._portfolio_info_menu_item.add(
-                rumps.MenuItem("📄 打开完整报告", callback=self.show_daily_report)
+        overview = dict((cached or {}).get("overview") or {})
+        meta = (cached or {}).get("meta") or {"mode": "intraday"}
+        live_pnl = compute_pnl(
+            self.portfolio.get("positions", []),
+            self.stock_data,
+            as_of=datetime.now(),
+        )
+        live_index = self.stock_data.get("sh000001") or {}
+        try:
+            live_index_pct = (
+                float(live_index.get("change_pct"))
+                if live_index.get("change_pct") is not None
+                else None
             )
-            self._portfolio_info_menu_item.add(
-                rumps.MenuItem("等待盘中刷新槽位（约每半小时）", callback=None)
-            )
-            self._portfolio_info_menu_item.add(rumps.MenuItem(" " * 40, callback=None))
-            return
-
-        overview = cached.get("overview") or {}
-        meta = cached.get("meta") or {}
+        except (TypeError, ValueError):
+            live_index_pct = None
+        live_overview = build_overview([], live_pnl, {"index_pct": live_index_pct})
+        if cached:
+            overview["n_holdings"] = live_overview["n_holdings"]
+            overview["n_watched"] = live_overview["n_watched"]
+            overview["n_missing"] = live_overview["n_missing"]
+            overview["n_with_quote"] = live_overview["n_with_quote"]
+            overview["total_market_value"] = live_overview["total_market_value"]
+            overview["pnl"] = live_overview["pnl"]
+            if live_index_pct is not None:
+                overview["vs_index"] = live_overview["vs_index"]
+        else:
+            overview = live_overview
         replace_menu_item_title(self._portfolio_info_menu_item, menu_title(overview, meta))
 
         self._portfolio_info_menu_item.clear()
         self._portfolio_info_menu_item.add(
             rumps.MenuItem("📄 打开完整报告", callback=self.show_daily_report)
         )
-        for line in format_menu_summary(overview, meta):
+        if cached:
+            summary_lines = format_menu_summary(overview, meta)
+        else:
+            summary_lines = [
+                "盈亏已按当前批量行情快照计算",
+                "技术报告等待下一半小时分析槽位",
+            ]
+            missing = int(live_overview["pnl"].get("missing") or 0)
+            if missing:
+                summary_lines.append(
+                    f"⚠ 缺行情或行情过期 {missing} 只，盈亏未按旧数显示"
+                )
+        for line in summary_lines:
             self._portfolio_info_menu_item.add(rumps.MenuItem(line, callback=None))
         # rumps 菜单宽度按最长行自适应，末行补空格防换行后被截断
         self._portfolio_info_menu_item.add(rumps.MenuItem(" " * 40, callback=None))
@@ -3618,10 +3740,60 @@ class StockMenuBar(rumps.App):
 
     def on_timer_tick(self, _):
         """定时器回调（在主线程执行）"""
+        if self._is_trading_hours():
+            threading.Thread(target=self._refresh_pnl_quote_cache, daemon=True).start()
         # 先用已有数据更新显示（主线程安全）
         self.update_display()
         # 然后在后台线程获取新数据
         threading.Thread(target=self._fetch_data, daemon=True).start()
+
+    def _refresh_pnl_quote_cache(self):
+        """批量刷新持仓盈亏所需行情，避免被逐股完整行情请求拖住。"""
+        if not self._pnl_quote_refresh_lock.acquire(blocking=False):
+            return
+        try:
+            codes = []
+            for position in self.portfolio.get("positions", []):
+                code = str(position.get("code") or "").lower()
+                if self._safe_float(position.get("quantity"), 0.0) > 0 and code:
+                    codes.append(code)
+            if "sh000001" not in codes:
+                codes.append("sh000001")
+            if not codes:
+                return
+
+            updated = 0
+            for row in self._sina_batch_quote(codes):
+                code = str(row.get("code") or "").lower()
+                try:
+                    price = float(row.get("price") or 0)
+                    prev_close = float(row.get("prev") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if not code or price <= 0 or prev_close <= 0:
+                    continue
+                quote = dict(self.stock_data.get(code) or {})
+                quote.update({
+                    "name": row.get("name") or quote.get("name") or code,
+                    "price": price,
+                    "prev_close": prev_close,
+                    "change_pct": self._safe_float(
+                        row.get("pct"),
+                        (price - prev_close) / prev_close * 100,
+                    ),
+                    "volume": self._safe_float(row.get("volume"), 0.0),
+                    "turnover": self._safe_float(row.get("amount"), 0.0),
+                    "date": row.get("date") or quote.get("date") or "",
+                    "time": row.get("time") or quote.get("time") or "",
+                })
+                self.stock_data[code] = quote
+                updated += 1
+            if updated:
+                self._dispatch_to_main(self.update_display)
+        except Exception as error:
+            self.log(f"批量刷新持仓盈亏行情失败: {error}", "WARNING")
+        finally:
+            self._pnl_quote_refresh_lock.release()
 
     def _on_initial_data_loaded(self, _):
         """首次数据加载完成后，在主线程更新显示"""
@@ -3690,7 +3862,8 @@ class StockMenuBar(rumps.App):
             self._refresh_observation_pool(
                 self._observation_hits(round_result["strict"], round_result["relaxed"],
                                        round_result["five_one_three"],
-                                       round_result.get("strong", [])),
+                                       round_result.get("strong", []),
+                                       self._limit_stocks.get("up", [])),
                 completed_at,
             )
             if mode == "auto":
@@ -3793,7 +3966,7 @@ class StockMenuBar(rumps.App):
             ma20=ma20,
             ma20_prev=ma20_prev,
             price_location=price_location,
-            bias_pct=(closes[-1] - ma5) / ma5 * 100 if ma5 else 0.0,
+            bias_pct=(closes[-1] - ma20) / ma20 * 100 if ma20 else 0.0,
             breakout_reference=max(closes[:-5]) if len(closes) > 5 else None,
             volume_ratio=volumes[-1] / average_volume20 if average_volume20 else None,
             lower_pivots_rising=(
@@ -3810,7 +3983,7 @@ class StockMenuBar(rumps.App):
             high_state="HIGH_PENDING" if price_location == "HIGH" else "NOT_HIGH",
             risk_line=result.risk_line.name if result.risk_line else None,
             risk_price=result.risk_price,
-            bias_pct=(closes[-1] - ma5) / ma5 * 100 if ma5 else 0.0,
+            bias_pct=(closes[-1] - ma20) / ma20 * 100 if ma20 else 0.0,
             volume_ratio=volumes[-1] / average_volume20 if average_volume20 else None,
             first_wave=True,
             timeframe_ok=None,
@@ -3827,7 +4000,7 @@ class StockMenuBar(rumps.App):
             "risk_price": result.risk_price,
             "breakout_reference": result.breakout_reference,
             "price_location": price_location,
-            "bias_pct": (closes[-1] - ma5) / ma5 * 100 if ma5 else 0.0,
+            "bias_pct": (closes[-1] - ma20) / ma20 * 100 if ma20 else 0.0,
             "volume_ratio": volumes[-1] / average_volume20 if average_volume20 else None,
             "reasons": list(result.reasons),
             "blockers": list(result.blockers),
@@ -3836,7 +4009,7 @@ class StockMenuBar(rumps.App):
         }
 
     @staticmethod
-    def _observation_hits(strict, relaxed, five, strong=None):
+    def _observation_hits(strict, relaxed, five, strong=None, limit=None):
         """把选股结果归一成观察池所需的信号来源。"""
         hits = []
         for stock in strict or []:
@@ -3877,6 +4050,31 @@ class StockMenuBar(rumps.App):
                 "continuation_state": stock.get("continuation_state"),
                 "continuation_hold": stock.get("continuation_hold"),
             })
+        for stock in sorted(
+            limit or [],
+            key=lambda item: float(item.get("change_pct", item.get("pct")) or 0),
+            reverse=True,
+        )[:100]:
+            limit_candidate = LimitCandidatePolicy.eligible(stock)
+            boards = stock.get("boards") or (
+                [stock["industry"]] if stock.get("industry") else []
+            )
+            hits.append({
+                "code": stock.get("code"),
+                "name": stock.get("name"),
+                "price": stock.get("price"),
+                "source": "limit",
+                "limit_candidate": limit_candidate,
+                "limit_streak": stock.get("limit_streak"),
+                "open_count": stock.get("open_count"),
+                "seal_quality_score": stock.get("seal_quality_score"),
+                "seal_quality_coverage_pct": stock.get("seal_quality_coverage_pct"),
+                "data_coverage": stock.get("seal_quality_coverage_pct"),
+                "related_sectors": boards,
+                "continuous_observation": True,
+                "limit_up_blocked": True,
+                "last_limit_seal_event": {"sealed": True},
+            })
         return hits
 
     @staticmethod
@@ -3884,6 +4082,8 @@ class StockMenuBar(rumps.App):
         """NaN/Infinity 不是合法 JSON（部分读取端会炸），落盘前归一成 None。"""
 
         def _clean(item):
+            if isinstance(item, np.generic):
+                return _clean(item.item())
             if isinstance(item, float) and (item != item or item in (float("inf"), float("-inf"))):
                 return None
             if isinstance(item, dict):
@@ -3902,17 +4102,40 @@ class StockMenuBar(rumps.App):
         payload = {
             "indicator_at": _text(self._indicator_group_at),
             "pattern_at": _text(self._pattern_group_at),
+            "limit_at": _text(getattr(self, "_limit_stocks_at", None)),
             "strict": self._json_safe(self.indicator_data),
             "relaxed": self._json_safe(self.relaxed_indicator_data),
             "strong": self._json_safe(getattr(self, "strong_candidate_data", [])),
             "five_one_three": self._json_safe(self.five_one_three_data),
             "stats": self._json_safe(self.five_one_three_stats),
+            "limit_up": self._json_safe(
+                (getattr(self, "_limit_stocks", {}) or {}).get("up", [])
+            ),
+            "limit_down": self._json_safe(
+                (getattr(self, "_limit_stocks", {}) or {}).get("down", [])
+            ),
+            "limit_source": (getattr(self, "_limit_stocks", {}) or {}).get("source"),
         }
+        temp_path = None
         try:
-            with open(self.screen_results_state_file, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=os.path.dirname(self.screen_results_state_file) or ".",
+                prefix=".screen-results.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temp_path = handle.name
+                json.dump(payload, handle, ensure_ascii=False, allow_nan=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, self.screen_results_state_file)
         except Exception as error:
             self.log(f"选股结果落盘失败: {error}", "WARNING")
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
 
     def _load_screen_results(self):
         try:
@@ -3929,6 +4152,7 @@ class StockMenuBar(rumps.App):
 
         self._indicator_group_at = _parse(payload.get("indicator_at"))
         self._pattern_group_at = _parse(payload.get("pattern_at"))
+        limit_at = _parse(payload.get("limit_at"))
         # 超过保质期的组不回填——几天前的命中断章取义，不如空着等新扫描。
         if self._screen_group_fresh(self._indicator_group_at):
             self.indicator_data = payload.get("strict") or []
@@ -3937,6 +4161,13 @@ class StockMenuBar(rumps.App):
         if self._screen_group_fresh(self._pattern_group_at):
             self.five_one_three_data = payload.get("five_one_three") or []
             self.five_one_three_stats = payload.get("stats") or self.five_one_three_stats
+        if self._screen_group_fresh(limit_at):
+            self._limit_stocks = {
+                "up": payload.get("limit_up") or [],
+                "down": payload.get("limit_down") or [],
+                "source": payload.get("limit_source"),
+            }
+            self._limit_stocks_at = limit_at
 
     def scan_indicators_now(self, _):
         """手动快扫：前200、只更新严格/宽松两档。"""
@@ -3945,6 +4176,100 @@ class StockMenuBar(rumps.App):
     def scan_patterns_now(self, _):
         """手动深扫：全市场趋势+513（顺带全量刷新指标）。"""
         threading.Thread(target=self.maybe_refresh_indicators, args=("patterns",), daemon=True).start()
+
+    def _candidate_evidence_payloads(self, targets, hits, histories, at):
+        hit_by_code = {
+            str(hit.get("code") or "").lower(): dict(hit)
+            for hit in hits
+            if re.fullmatch(r"(?:sh|sz)\d{6}", str(hit.get("code") or "").lower())
+        }
+        rows = []
+        seen_sectors = set()
+
+        def add_rows(items, sector_type):
+            for item in items or []:
+                if isinstance(item, tuple) and len(item) == 2:
+                    row = dict(item[1] or {})
+                    row.setdefault("name", item[0])
+                elif isinstance(item, dict):
+                    row = dict(item)
+                else:
+                    continue
+                name = str(row.get("name") or row.get("sector") or "").strip()
+                if not name or name in seen_sectors:
+                    continue
+                seen_sectors.add(name)
+                row["name"] = name
+                row["sector_type"] = sector_type
+                rows.append(row)
+
+        sector_data = getattr(self, "sector_data", None)
+        add_rows(
+            sector_data.get("_all") if isinstance(sector_data, dict) else [],
+            "INDUSTRY",
+        )
+        concept = getattr(self, "_concept_summary_cache", None) or {}
+        add_rows(concept.get("sectors"), "CONCEPT")
+        add_rows((getattr(self, "_sector_quotes", None) or {}).items(), "INDUSTRY")
+        flow_cache = getattr(self, "_capital_flow_cache", None)
+        sector_flows = {}
+        for row in rows:
+            if flow_cache is None:
+                continue
+            snapshot = flow_cache.get_any(row["name"])
+            if (
+                snapshot is not None
+                and getattr(snapshot, "quote_date", at.strftime("%Y-%m-%d"))
+                == at.strftime("%Y-%m-%d")
+            ):
+                sector_flows[row["name"]] = snapshot
+        current = build_sector_strength_day(
+            at.strftime("%Y-%m-%d"), rows, sector_flows=sector_flows
+        )
+        store = getattr(self, "_sector_strength_history", None)
+        if store is None:
+            store = SectorStrengthHistoryStore(
+                os.path.join(self.log_dir, "sector_strength_history.json")
+            )
+            self._sector_strength_history = store
+        if at.weekday() < 5 and current.points:
+            store.upsert(current)
+        result = {}
+        for code in targets:
+            hit = hit_by_code.get(code) or {}
+            record = self.observation_pool.records.get(code) or {}
+            payload = {
+                key: record.get(key)
+                for key in (
+                    "change_pct", "stock_change_pct", "stock_turnover_rank_pct",
+                    "limit_streak", "open_count", "seal_quality_score",
+                    "seal_quality_coverage_pct", "related_sectors",
+                )
+            }
+            payload.update({
+                key: hit.get(key)
+                for key in payload
+                if hit.get(key) is not None
+            })
+            payload["code"] = code
+            related = payload.get("related_sectors") or record.get("related_sectors") or []
+            if not related:
+                mapping = getattr(self, "_sector_map", None) or {}
+                related = mapping.get(code) or mapping.get(code[2:]) or []
+            payload["related_sectors"] = list(related)
+            if payload.get("stock_change_pct") is None:
+                try:
+                    bars = completed_bars(histories.get(code), at)
+                    if len(bars) >= 2 and bars[-2]["close"] > 0:
+                        payload["stock_change_pct"] = (
+                            bars[-1]["close"] / bars[-2]["close"] - 1
+                        ) * 100
+                except (ValueError, TypeError, KeyError):
+                    pass
+            result[code] = build_candidate_evidence(
+                payload, current, store.days
+            ).to_payload()
+        return result
 
     def _refresh_observation_pool(self, hits=(), at=None):
         at = at or datetime.now()
@@ -3987,7 +4312,13 @@ class StockMenuBar(rumps.App):
                                 errors.extend(f"{code}：{issue}" for issue in issues)
                             except Exception as error:
                                 errors.append(f"{code}：{error}")
-                self.observation_pool.review(hits, at, histories=histories, benchmark=benchmark, names=names)
+                candidate_evidence = self._candidate_evidence_payloads(
+                    targets, hits, histories, at
+                )
+                self.observation_pool.review(
+                    hits, at, histories=histories, benchmark=benchmark,
+                    names=names, candidate_evidence=candidate_evidence,
+                )
                 self._observation_entry_histories = histories
                 self._observation_entry_benchmark = benchmark
                 self._observation_entry_context_date = at.strftime("%Y-%m-%d")
@@ -4018,7 +4349,11 @@ class StockMenuBar(rumps.App):
         if now.weekday() >= 5 or 6 <= now.hour < 15 or (now.hour == 15 and now.minute < 10):
             return
         self._observation_next_refresh_at = now + timedelta(minutes=90)
-        threading.Thread(target=self._refresh_observation_pool, args=((), now), daemon=True).start()
+        threading.Thread(
+            target=self._refresh_observation_pool,
+            args=(self._limit_observation_hits(), now),
+            daemon=True,
+        ).start()
 
     def _maybe_check_observation_entries(self, now=None):
         now = now or datetime.now()
@@ -4031,6 +4366,50 @@ class StockMenuBar(rumps.App):
         self._observation_entry_next_at = now + timedelta(seconds=60)
         threading.Thread(target=self._check_observation_entry_alerts, daemon=True).start()
 
+    def _build_observation_divergence_evidence(self, code, price, bars, now):
+        history = completed_bars(bars, now)
+        if len(history) < 20 or not math.isfinite(float(price)) or price <= 0:
+            raise ValueError("日线或现价不足，无法计算正常分歧关键线")
+        price = float(price)
+        ma5 = (sum(bar["close"] for bar in history[-4:]) + price) / 5
+        ma20 = (sum(bar["close"] for bar in history[-19:]) + price) / 20
+        if ma5 <= 0 or ma20 <= 0:
+            raise ValueError("关键均线无效")
+        sample = history[-59:]
+        range_low = min(min(bar["low"] for bar in sample), price)
+        range_high = max(max(bar["high"] for bar in sample), price)
+        if range_high > range_low:
+            location_ratio = (price - range_low) / (range_high - range_low)
+            price_location = (
+                "HIGH" if location_ratio >= 0.85
+                else "LOW" if location_ratio <= 0.15
+                else "MID"
+            )
+        else:
+            price_location = "MID"
+        bias_pct = (price - ma20) / ma20 * 100
+        reference_support = (
+            ma5 if price_location == "HIGH" or bias_pct >= 8 else ma20
+        )
+        bars15 = self._intraday_bar_fetcher(code, 15, 80, now)
+        bars30 = self._intraday_bar_fetcher(code, 30, 60, now)
+        bars60 = self._intraday_bar_fetcher(code, 60, 30, now)
+        return build_timeframe_evidence(
+            bars15,
+            bars30,
+            price=price,
+            support=reference_support,
+            resistance=0,
+            now=now,
+            quote_date=now.strftime("%Y-%m-%d"),
+            bars60=bars60,
+            reference_support=reference_support,
+            ma5=ma5,
+            ma20=ma20,
+            price_location=price_location,
+            bias_pct=bias_pct,
+        )
+
     def _check_observation_entry_alerts(self, at=None):
         now = at or datetime.now()
         if not is_entry_session(now):
@@ -4042,11 +4421,23 @@ class StockMenuBar(rumps.App):
                     or not self._observation_entry_benchmark
                     or any(record.get("observation_days", 0) >= 2 and record.get("data_status", "").startswith("待复核")
                            for record in self.observation_pool.active_records())):
-                self._refresh_observation_pool(at=now)
+                self._refresh_observation_pool(self._limit_observation_hits(), at=now)
             with self._observation_refresh_lock:
-                records = [record for record in self.observation_pool.active_records()
-                           if record.get("observation_days", 0) >= 2
-                           and record.get("last_entry_alert", {}).get("date") != now.strftime("%Y-%m-%d")]
+                records = []
+                popup_retry_codes = set(
+                    getattr(self, "_observation_entry_popup_retry", set())
+                )
+                for record in self.observation_pool.active_records():
+                    receipt = record.get("last_entry_alert") or {}
+                    receipt_today = receipt.get("date") == now.strftime("%Y-%m-%d")
+                    pending_popup_retry = (
+                        receipt_today
+                        and receipt.get("delivery_status") == "pending"
+                        and record["code"] in popup_retry_codes
+                    )
+                    if (record.get("observation_days", 0) >= 2
+                            and (not receipt_today or pending_popup_retry)):
+                        records.append(record)
                 histories = dict(self._observation_entry_histories)
                 benchmark = list(self._observation_entry_benchmark)
             if not records:
@@ -4061,7 +4452,10 @@ class StockMenuBar(rumps.App):
                     bars = self.get_stock_analysis_history(code, data_length=400).to_dict("records")
                 quote = self.get_stock_data(code)
                 snapshot = fetch_stock_flow_snapshot(code)
-                return bars, quote, snapshot
+                divergence_evidence = self._build_observation_divergence_evidence(
+                    code, float(quote.get("price") or 0), bars, at or datetime.now()
+                )
+                return bars, quote, snapshot, divergence_evidence
 
             with ThreadPoolExecutor(max_workers=4) as executor:
                 futures = {executor.submit(fetch_evidence, record): record for record in records}
@@ -4069,11 +4463,12 @@ class StockMenuBar(rumps.App):
                     record = futures[future]
                     code = record["code"]
                     try:
-                        bars, quote, snapshot = future.result()
+                        bars, quote, snapshot, divergence_evidence = future.result()
                         checked_at = at or datetime.now()
                         alert = self._observation_entry_tracker.evaluate(
                             record=record, bars=bars, quote=quote, benchmark_bars=benchmark,
                             benchmark_quote=benchmark_quote, flow=snapshot, now=checked_at,
+                            divergence_evidence=divergence_evidence,
                         )
                         if not quote or snapshot is None:
                             errors.append(f"{code}行情或资金数据暂缺，等待确认")
@@ -4083,24 +4478,63 @@ class StockMenuBar(rumps.App):
                                 if (current.get("status") not in {"observing", "ready"}
                                         or current.get("first_observed_date") != alert["first_observed_date"]
                                         or current.get("data_status") != "已复核"
-                                        or current.get("last_entry_alert", {}).get("date") == alert["date"]):
+                                        or (current.get("last_entry_alert", {}).get("date") == alert["date"]
+                                            and (current.get("last_entry_alert", {}).get(
+                                                "delivery_status", "sent"
+                                            ) == "sent"
+                                            or code not in popup_retry_codes))):
                                     continue
                                 review_recorded = self._entry_review_call("record", alert)
-                                sent = False
                                 try:
-                                    sent = self._notify(alert["title"], alert["subtitle"], alert["body"], level="info", sound=True)
-                                finally:
+                                    self.observation_pool.stage_entry_alert(alert)
+                                except Exception as error:
                                     if review_recorded:
-                                        self._entry_review_call("delivery", alert, sent)
-                                if not sent:
-                                    errors.append(f"{code}通知发送失败，下一轮重试")
+                                        self._entry_review_call("delivery", alert, False)
+                                    errors.append(f"{code}买点回执暂存失败，下一轮重试：{error}")
                                     continue
-                                self._observation_entry_tracker.acknowledge(alert)
-                                self.observation_pool.record_entry_alert(alert)
+                                popup_sent = False
+                                try:
+                                    popup_sent = self._deliver_observation_entry_popup(alert)
+                                except Exception as error:
+                                    errors.append(f"{code}买点弹框投递失败，下一轮重试：{error}")
+
+                                receipt_saved = True
+                                if popup_sent:
+                                    try:
+                                        self.observation_pool.record_entry_alert(alert)
+                                    except Exception as error:
+                                        receipt_saved = False
+                                        errors.append(f"{code}买点回执保存失败，内存已标记成功：{error}")
+                                    self._observation_entry_tracker.acknowledge(alert)
+                                    self._observation_entry_popup_retry.discard(code)
+
+                                notification_sent = False
+                                if popup_sent:
+                                    try:
+                                        notification_sent = self._notify(
+                                            alert["title"], alert["subtitle"], alert["body"],
+                                            level="info", sound=True,
+                                        )
+                                    except Exception as error:
+                                        errors.append(f"{code}系统通知失败，不影响买点弹框：{error}")
+
+                                if review_recorded:
+                                    self._entry_review_call(
+                                        "delivery", alert, popup_sent or notification_sent
+                                    )
+                                if not popup_sent:
+                                    self._observation_entry_popup_retry.add(code)
+                                    errors.append(f"{code}买点弹框未确认显示，下一轮重试")
+                                    continue
+
                                 with open(os.path.join(self.log_dir, "_screen_observation.txt"), "w", encoding="utf-8") as handle:
                                     handle.write(self.observation_pool.report())
-                                self._dispatch_to_main(lambda event=alert: self._show_observation_entry_popup(event))
-                                self.log(f"观察池买点提醒：{code} {alert['body']}", "INFO")
+                                self.log(
+                                    f"观察池买点弹框已投递：{code} {alert['body']}"
+                                    f"；系统通知{'成功' if notification_sent else '失败但不影响弹框'}"
+                                    f"；回执{'已保存' if receipt_saved else '保存失败但内存已记录'}",
+                                    "INFO",
+                                )
                     except Exception as error:
                         self._observation_entry_tracker.reset(code)
                         errors.append(f"{code}：{error}")
@@ -4159,24 +4593,68 @@ class StockMenuBar(rumps.App):
         except Exception as error:
             self._entry_review_error = str(error)
 
-    def _show_observation_entry_popup(self, alert):
-        """观察池买点提醒的屏幕打断：统一走告警对话框（旧置顶横幅已废弃）。
+    def _deliver_observation_entry_popup(self, alert):
+        ready = threading.Event()
+        finished = threading.Event()
+        failed = threading.Event()
+        completion = threading.Event()
 
-        受同一套 180s 冷却/级别抬升节流：刚弹过风险对话框时不打断
-        （即旧「不覆盖已有风险横幅」的语义）。
-        """
-        if not self._popup_should_show('info'):
-            self.log("观察提醒对话框冷却中，本轮跳过", "INFO")
-            return
+        def mark_finished():
+            finished.set()
+            completion.set()
+
+        def mark_failed(_error):
+            failed.set()
+            completion.set()
+
+        def show():
+            try:
+                self._show_observation_entry_popup(
+                    alert,
+                    on_shown=ready.set,
+                    on_finished=mark_finished,
+                    on_failed=mark_failed,
+                )
+            except Exception as error:
+                self.log(f"买点弹框创建失败：{error}", "ERROR")
+                mark_failed(error)
+
+        try:
+            self._dispatch_to_main(show)
+        except Exception:
+            return False
+        timeout = float(getattr(self, "_observation_popup_timeout", 3.0))
+        if not ready.wait(timeout) or failed.is_set():
+            return False
+        completion.wait()
+        return finished.is_set() and not failed.is_set()
+
+    def _show_observation_entry_popup(self, alert, on_shown=None,
+                                      on_finished=None, on_failed=None):
+        """非持仓候选的买点确认必须弹框，不受通用告警冷却限制。"""
+        def shown():
+            self._popup_last_time = time.time()
+            self._popup_last_level = 'info'
+            if on_shown:
+                on_shown()
+
         self._show_alert_dialog(
             alert["title"], alert["subtitle"],
             alert.get("popup_body", alert["body"]), "info",
+            on_shown=shown,
+            on_finished=on_finished,
+            on_failed=on_failed,
         )
+        return True
 
     def review_observation_pool_now(self, _):
         if self._observation_refresh_lock.locked():
             return
-        threading.Thread(target=self._refresh_observation_pool, daemon=True).start()
+        threading.Thread(
+            target=self._refresh_observation_pool,
+            args=(self._limit_observation_hits(),),
+            daemon=True,
+        ).start()
 
     def show_observation_pool_report(self, _):
         path = os.path.join(self.log_dir, "_screen_observation.txt")
@@ -6760,7 +7238,8 @@ class StockMenuBar(rumps.App):
         except Exception as error:
             self.log(f"{tag} 调度失败: {error}", "ERROR")
 
-    def _show_alert_dialog(self, title, subtitle, body, level_name, label=None):
+    def _show_alert_dialog(self, title, subtitle, body, level_name, label=None,
+                           on_shown=None, on_finished=None, on_failed=None):
         """统一的告警对话框（NSAlert 模态，按钮「知道了」）。
 
         2026-10-22 起取代置顶横幅卡片：danger/crash 与观察类打断都走它，
@@ -6782,8 +7261,17 @@ class StockMenuBar(rumps.App):
             else:
                 alert.setAlertStyle_(AppKit.NSAlertStyleWarning)
             alert.addButtonWithTitle_('知道了')
-            self.log(f"告警对话框已弹出 level={level_name}，等待用户确认", "INFO")
-            alert.runModal()
+            try:
+                if on_shown:
+                    on_shown()
+                self.log(f"告警对话框已弹出 level={level_name}，等待用户确认", "INFO")
+                alert.runModal()
+                if on_finished:
+                    on_finished()
+            except Exception as error:
+                if on_failed:
+                    on_failed(error)
+                raise
 
         self._run_on_main_once(_modal, tag=f"告警对话框[{level_name}]")
 
@@ -7025,10 +7513,13 @@ class StockMenuBar(rumps.App):
                         (getattr(self, "stock_data", {}) or {}).get(result["code"]),
                     )
                 )
+                raw_intraday_text = (
+                    f"{intraday.get('title') or ''} "
+                    f"{intraday.get('notification_body') or intraday.get('body') or ''}"
+                )
                 guarded_intraday = guard_intraday_signal(
                     intraday.get("type"),
-                    f"{intraday.get('title') or ''} "
-                    f"{intraday.get('notification_body') or intraday.get('body') or ''}",
+                    raw_intraday_text,
                     PositionEligibility(
                         total_quantity=int(result.get("quantity") or 0),
                         sellable_quantity=int(result.get("sellable_quantity") or 0),
@@ -7039,14 +7530,20 @@ class StockMenuBar(rumps.App):
                     invalidation_price=result.get("support") or 0.0,
                 )
                 notification_body = guarded_intraday.text
+                notification_title = guarded_notification_title(
+                    guarded_intraday,
+                    result["name"],
+                    action_kind_for_signal(intraday.get("type"), raw_intraday_text),
+                    default_label=intraday.get("type") or "",
+                )
                 try:
                     self._notify(
-                        intraday["title"],
+                        notification_title,
                         f"现价 {result['price']:.2f}",
                         notification_body,
                         )
                     self.log(
-                        f"盘中信号通知: {intraday['title']} - {notification_body}",
+                        f"盘中信号通知: {notification_title} - {notification_body}",
                         "INFO",
                     )
                     self.log(
@@ -7077,7 +7574,6 @@ class StockMenuBar(rumps.App):
                 "确认破位：基本面未亮红灯、价格不高、仓位轻，仅提示风险事实；"
                 "是否处置等盘中确认，不必直接撤出"
             )
-        title = f"📦 {result['name']}·{signal}"
         subtitle = f"现价 {result['price']:.2f}"
         raw_message = short_actions.get(signal, "请查看持仓分析报告")
         trade_date = (
@@ -7101,6 +7597,13 @@ class StockMenuBar(rumps.App):
             invalidation_price=result.get("support") or 0.0,
         )
         message = guarded_state.text
+        title = guarded_notification_title(
+            guarded_state,
+            result["name"],
+            action_kind_for_signal(signal, raw_message),
+            default_label=signal,
+            separator="·",
+        )
         try:
             self._notify(
                 title,
@@ -7412,6 +7915,7 @@ class StockMenuBar(rumps.App):
         high_position=None,
         historical_context=None,
         volume_inputs=None,
+        divergence_context=None,
     ):
         intent = self._intraday_policy_intent(signal)
         if intent == "hold":
@@ -7424,15 +7928,14 @@ class StockMenuBar(rumps.App):
             )
         if not trade_date:
             message = (
-                "行情日期缺失，仅提示风险事实；次一交易日按15/30分钟"
-                "及T+1可卖量复核，不作今日卖出处置。"
+                "风险事实：行情日期缺失，今天不卖，下一交易日复核。"
                 if intent == "risk_exit"
-                else "行情日期缺失，无法核验T+1交易日；暂停买入、卖出和做T，仅作观察。"
+                else "行情日期缺失，暂停买入、卖出和做T。"
             )
             if intent == "risk_exit":
                 return IntradaySignal(
                     signal_type=IntradaySignalType.NEXT_DAY_REVIEW,
-                    title=f"🕒 {name} 行情日期待确认",
+                    title=f"🕒 {name}·T+1次日处置",
                     body=f"{message}\n原始盘口条件已记录，等待有效行情日期后复核。",
                     notification_body=message,
                 )
@@ -7445,7 +7948,7 @@ class StockMenuBar(rumps.App):
                 )
             return IntradaySignal(
                 signal_type=IntradaySignalType.TRADE_WAIT,
-                title=f"🔎 {name} 行情日期待确认",
+                title=f"🔎 {name}·条件观察",
                 body=f"{message}\n原始盘口条件已记录，等待有效行情日期后复核。",
                 notification_body=message,
             )
@@ -7456,10 +7959,32 @@ class StockMenuBar(rumps.App):
                 if intent != "risk_exit"
                 else []
             )
+            bars60 = []
+            if intent != "risk_exit":
+                try:
+                    bars60 = self._intraday_bar_fetcher(code, 60, 30, now)
+                except Exception as error:
+                    self.log(f"盘中60分钟背景获取失败 {name}: {error}", "DEBUG")
+            divergence_context = divergence_context or {}
+            reference_support = divergence_context.get("reference_support")
+            if reference_support is None:
+                bias_pct = divergence_context.get("bias_pct")
+                reference_support = (
+                    divergence_context.get("ma5")
+                    if divergence_context.get("price_location") == "HIGH"
+                    or self._safe_float(bias_pct, 0.0) >= 8
+                    else divergence_context.get("ma20")
+                )
             evidence = build_timeframe_evidence(
                 bars15, bars30, price=price, support=support,
                 resistance=resistance, now=now, quote_date=trade_date,
                 historical_context=historical_context,
+                bars60=bars60,
+                reference_support=reference_support,
+                ma5=divergence_context.get("ma5"),
+                ma20=divergence_context.get("ma20"),
+                price_location=divergence_context.get("price_location"),
+                bias_pct=divergence_context.get("bias_pct"),
             )
             volume_context = build_intraday_volume_context(
                 **(volume_inputs or {}),
@@ -7469,11 +7994,19 @@ class StockMenuBar(rumps.App):
             )
         except Exception as error:
             self.log(f"盘中双周期证据获取失败 {name}: {error}", "WARNING")
-            bars15, bars30 = [], []
+            bars15, bars30, bars60 = [], [], []
+            divergence_context = divergence_context or {}
+            reference_support = divergence_context.get("reference_support")
             evidence = build_timeframe_evidence(
                 bars15, bars30, price=price, support=support,
                 resistance=resistance, now=now, quote_date=trade_date,
                 historical_context=historical_context,
+                bars60=bars60,
+                reference_support=reference_support,
+                ma5=divergence_context.get("ma5"),
+                ma20=divergence_context.get("ma20"),
+                price_location=divergence_context.get("price_location"),
+                bias_pct=divergence_context.get("bias_pct"),
             )
             volume_context = build_intraday_volume_context(
                 **(volume_inputs or {}),
@@ -7525,7 +8058,7 @@ class StockMenuBar(rumps.App):
                 )
             return IntradaySignal(
                 signal_type=IntradaySignalType.TRADE_WAIT,
-                title=f"🔎 {name} 条件观察",
+                title=guarded_notification_title(guarded, name, intent),
                 body=f"{guarded.text}\n原始盘口条件已记录，等待确认后再评估。",
                 notification_body=guarded.text,
             )
@@ -7538,7 +8071,7 @@ class StockMenuBar(rumps.App):
             )
             return IntradaySignal(
                 signal_type=IntradaySignalType.NEXT_DAY_REVIEW,
-                title=f"🕒 {name} T+1次日处置",
+                title=guarded_notification_title(guarded, name, intent),
                 body=guarded.text,
                 notification_body=guarded.text,
             )
@@ -7550,7 +8083,7 @@ class StockMenuBar(rumps.App):
             )
             return IntradaySignal(
                 signal_type=signal.signal_type,
-                title=f"📗 {name} 确认买入窗口",
+                title=guarded_notification_title(guarded, name, "buy"),
                 body=guarded.text,
                 notification_body=guarded.text,
             )
@@ -7563,7 +8096,7 @@ class StockMenuBar(rumps.App):
             )
             return IntradaySignal(
                 signal_type=signal.signal_type,
-                title=f"🔴 {name} 风险离场",
+                title=guarded_notification_title(guarded, name, "risk_exit"),
                 body=guarded.text,
                 notification_body=guarded.text,
             )
@@ -7576,7 +8109,7 @@ class StockMenuBar(rumps.App):
             )
             return IntradaySignal(
                 signal_type=IntradaySignalType.EXIT_WINDOW,
-                title=f"🟠 {name} 分批减仓观察",
+                title=guarded_notification_title(guarded, name, "risk_reduce"),
                 body=guarded.text,
                 notification_body=guarded.text,
             )
@@ -7588,7 +8121,7 @@ class StockMenuBar(rumps.App):
             )
             return IntradaySignal(
                 signal_type=IntradaySignalType.EXIT_WINDOW,
-                title=f"🔴 {name} 分批卖出窗口",
+                title=guarded_notification_title(guarded, name, "normal_exit"),
                 body=guarded.text,
                 notification_body=guarded.text,
             )
@@ -7600,7 +8133,7 @@ class StockMenuBar(rumps.App):
             )
             return IntradaySignal(
                 signal_type=IntradaySignalType.T_SELL,
-                title=f"🔥 {name} 做T减仓窗口",
+                title=guarded_notification_title(guarded, name, "t_sell"),
                 body=guarded.text,
                 notification_body=guarded.text,
             )
@@ -7683,6 +8216,7 @@ class StockMenuBar(rumps.App):
 
             # ── M20 上下文（来自上一次持仓分析，15秒轮询不重算日线指标） ──
             entry = result.get("entry_structure") or {}
+            ma5 = result.get("ma5") or entry.get("ma5")
             ma20 = entry.get("ma20") or result.get("ma20")
             ma20_prev = entry.get("ma20_prev")
             closes_below_ma20 = entry.get("closes_below_ma20", 0)
@@ -7855,6 +8389,19 @@ class StockMenuBar(rumps.App):
                         "recent_market_turnovers": market_context["values"].get("recent_market_turnovers") or (),
                         "stock_volume_ratio": vr,
                         "price_change_pct": change_pct,
+                    },
+                    divergence_context={
+                        "price_location": price_location,
+                        "ma5": ma5,
+                        "ma20": ma20,
+                        "reference_support": (
+                            ma5 if price_location == "HIGH" or (ma20 and (price / ma20 - 1) * 100 >= 8)
+                            else ma20
+                        ),
+                        "bias_pct": (
+                            (price / ma20 - 1) * 100
+                            if ma20 else None
+                        ),
                     },
                 )
                 notification_body = signal.notification_body or signal.body
@@ -8079,6 +8626,12 @@ class StockMenuBar(rumps.App):
         for snapshot in snapshots:
             self.market_alert_engine.update(snapshot)
 
+        speed_correlation_alert = self.market_alert_engine.check_speed_correlation(
+            snapshots
+        )
+        if speed_correlation_alert:
+            self.market_alert_engine._pending_alerts.append(speed_correlation_alert)
+
         # ── 检查多指数共振 ──
         correlation_alert = self.market_alert_engine.check_correlation(snapshots)
         if correlation_alert:
@@ -8271,6 +8824,9 @@ class StockMenuBar(rumps.App):
             for position in self.portfolio.get("positions", []):
                 if wanted & set(self._sectors_of_holding(position.get("code"))):
                     holdings.append(position)
+        if not holdings:
+            self.log(f"非持仓龙头事件只记录不提醒：{code} {event.kind}", "INFO")
+            return
 
         if event.kind == "strong":
             # 炸板后守住高位：文案沿用「强承接」，判定逻辑见 sector_leaders.LeaderGuard。
@@ -8337,14 +8893,16 @@ class StockMenuBar(rumps.App):
                 if lines
                 else "板块龙头转弱，做T条件已释放；仍须通过15/30分钟与T+1确认。"
             )
-            try:
-                self._notify(
-                    f"📉 {name} {reason}｜做T条件恢复待确认",
-                    f"现价 {event.change_pct:+.1f}%",
-                    body,
-                )
-            except Exception as error:
-                self.log(f"发送恢复做T提醒失败: {error}", "WARNING")
+            for position in holdings:
+                stock_name = position.get("name") or position.get("code")
+                try:
+                    self._notify(
+                        f"📉 {stock_name} {reason}｜做T条件恢复待确认",
+                        f"龙头{name} {event.change_pct:+.1f}%",
+                        body,
+                    )
+                except Exception as error:
+                    self.log(f"发送恢复做T提醒失败: {error}", "WARNING")
             self.log(f"龙头{reason}: {name} {event.change_pct:+.2f}%，恢复做T", "INFO")
             return
 
@@ -8491,11 +9049,11 @@ class StockMenuBar(rumps.App):
 
     def _update_daily_report(self, results, slot):
         """生成「📦 持仓信息」。盘中覆盖重写，收盘后定稿不再动。"""
+        now = datetime.now()
         positions = self.portfolio.get("positions", [])
-        pnl = compute_pnl(positions, self.stock_data)
+        pnl = compute_pnl(positions, self.stock_data, as_of=now)
         fingerprint = portfolio_fingerprint(positions)
         quote_date = self._quote_date_of()
-        now = datetime.now()
 
         mode = decide_report_mode(now, quote_date, self._daily_report_state, fingerprint)
         if mode == "skip":

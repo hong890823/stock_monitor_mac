@@ -66,6 +66,9 @@ class AlertState:
     day_high: float = float('-inf')
     armed: bool = True  # 是否处于武装状态（可触发预警）
     last_alert_pct: Optional[float] = None  # 上次提醒时的跌幅，用于继续下探时再提醒
+    last_speed_slot: Optional[datetime] = None
+    speed_streak: int = 0
+    speed_volume_pending: Optional[Dict] = None
 
 
 class MarketAlertEngine:
@@ -87,6 +90,12 @@ class MarketAlertEngine:
             AlertLevel.DANGER: -0.8,
             AlertLevel.CRASH: -1.2,
         })
+        self.speed_observation_threshold = self.config.get(
+            'speed_observation_threshold', -0.3
+        )
+        self.speed_volume_confirm_ratio = self.config.get(
+            'speed_volume_confirm_ratio', 1.5
+        )
         self.speed_window = self.config.get('speed_window', 300)  # 5分钟
 
         # ── 量能阈值（相对同时段基线） ──
@@ -120,10 +129,12 @@ class MarketAlertEngine:
         # ── 状态跟踪 ──
         self._history: Dict[str, List[IndexSnapshot]] = {}  # code -> [snapshots]
         self._states: Dict[str, AlertState] = {}  # code -> AlertState
-        self._day_volume_baseline: Dict[str, Dict[int, List[float]]] = defaultdict(
-            lambda: defaultdict(list)
-        )  # code -> {hour*60+minute -> [历史成交额]}
+        self._volume_intervals: Dict[str, List[Tuple[datetime, float]]] = defaultdict(
+            list
+        )
+        self._volume_check_cache: Dict[Tuple[str, datetime], Optional[Dict]] = {}
         self._correlation_triggered_today = False
+        self._speed_correlation_triggered_slots: Set[datetime] = set()
         self._last_speed_check: Dict[str, datetime] = {}
         self._pending_alerts: List[MarketAlert] = []  # 待合并的通知
 
@@ -157,10 +168,6 @@ class MarketAlertEngine:
         state.day_low = min(state.day_low, snapshot.price)
         state.day_high = max(state.day_high, snapshot.price)
 
-        # 记录成交额（用于同时段基线）
-        time_key = snapshot.timestamp.hour * 60 + snapshot.timestamp.minute
-        self._day_volume_baseline[code][time_key].append(snapshot.volume)
-
         # ── 检查重新武装 ──
         self._check_rearm(snapshot, state)
 
@@ -188,9 +195,13 @@ class MarketAlertEngine:
         # 将量能信息附加到已有预警
         if volume_info and alerts:
             for alert in alerts:
-                alert.extra_info['volume_label'] = volume_info['label']
-                alert.extra_info['volume_ratio'] = volume_info['ratio']
-                alert.body += f"\n📊 {volume_info['label']}下跌（{volume_info['ratio']:.1f}倍）"
+                if 'volume_label' not in alert.extra_info:
+                    alert.extra_info['volume_label'] = volume_info['label']
+                    alert.extra_info['volume_ratio'] = volume_info['ratio']
+                    alert.body += (
+                        f"\n📊 {volume_info['label']}下跌"
+                        f"（{volume_info['ratio']:.1f}倍）"
+                    )
 
         # 加入待合并队列
         self._pending_alerts.extend(alerts)
@@ -235,7 +246,8 @@ class MarketAlertEngine:
         if snapshot.change_pct >= self.rearm_threshold:
             if state.level_triggered or not state.armed:
                 state.armed = True
-                state.level_triggered.clear()
+                for level in (AlertLevel.WARNING, AlertLevel.DANGER, AlertLevel.CRASH):
+                    state.level_triggered.discard(level.value)
                 state.confirm_count = 0
                 state.pending_level = None
                 state.last_alert_pct = None
@@ -316,9 +328,9 @@ class MarketAlertEngine:
         }[target_level]
 
         title = {
-            AlertLevel.WARNING: '大盘转弱提醒',
-            AlertLevel.DANGER: '大盘风险预警',
-            AlertLevel.CRASH: '大盘严重风险',
+            AlertLevel.WARNING: '转弱提醒',
+            AlertLevel.DANGER: '跌幅风险',
+            AlertLevel.CRASH: '严重下跌',
         }[target_level]
 
         # 构建正文（包含所有主要指数）
@@ -329,10 +341,10 @@ class MarketAlertEngine:
 
         return MarketAlert(
             level=target_level,
-            title=f"{icon} {title}",
-            body=f"{indices_text}\n市场出现持续走弱迹象，请关注仓位和止损。",
+            title=f"{icon} {snapshot.name} {title}",
+            body=f"{indices_text}\n指数跌幅达到预警阈值，请核对风险位。",
             icon=icon,
-            index_name='大盘',
+            index_name=snapshot.name,
             change_pct=change_pct,
             timestamp=snapshot.timestamp,
             alert_type='absolute',
@@ -358,9 +370,9 @@ class MarketAlertEngine:
         }[level]
 
         title = {
-            AlertLevel.WARNING: '大盘继续走弱',
-            AlertLevel.DANGER: '大盘风险加剧',
-            AlertLevel.CRASH: '大盘仍在下探',
+            AlertLevel.WARNING: '继续走弱',
+            AlertLevel.DANGER: '风险加剧',
+            AlertLevel.CRASH: '仍在下探',
         }[level]
 
         indices_text = self._format_indices_snapshot()
@@ -369,7 +381,7 @@ class MarketAlertEngine:
 
         return MarketAlert(
             level=level,
-            title=f"{icon} {title}",
+            title=f"{icon} {snapshot.name} {title}",
             body=(
                 f"{indices_text}\n"
                 + (f"{worst_text}\n" if worst_text else "")
@@ -398,121 +410,232 @@ class MarketAlertEngine:
                     worst = s
         return worst
 
+    def _speed_window_change(self, snapshot: IndexSnapshot) -> Optional[float]:
+        now = snapshot.timestamp
+        target_time = now - timedelta(seconds=self.speed_window)
+        history = self._history.get(snapshot.code, [])
+        old_snapshot = None
+        for item in history:
+            if item.timestamp <= target_time:
+                old_snapshot = item
+        if old_snapshot is None or old_snapshot.price <= 0:
+            return None
+        time_diff = (now - old_snapshot.timestamp).total_seconds()
+        if time_diff < self.speed_window * 0.8:
+            return None
+        return (snapshot.price - old_snapshot.price) / old_snapshot.price * 100
+
+    @staticmethod
+    def _speed_slot(timestamp: datetime) -> datetime:
+        return timestamp.replace(
+            minute=(timestamp.minute // 5) * 5,
+            second=0,
+            microsecond=0,
+        )
+
+    def _make_index_speed_alert(
+        self,
+        snapshot: IndexSnapshot,
+        price_change: float,
+        volume_info: Optional[Dict] = None,
+    ) -> MarketAlert:
+        volume_text = ""
+        extra_info = {
+            'speed_pct_per_min': price_change / 5,
+            'window_change': price_change,
+            'scope': 'index',
+        }
+        if volume_info:
+            volume_text = (
+                f"，{volume_info['label']}且下个5分钟未企稳"
+            )
+            extra_info.update({
+                'volume_label': volume_info['label'],
+                'volume_ratio': volume_info['ratio'],
+            })
+        return MarketAlert(
+            level=AlertLevel.WARNING,
+            title=f"⚠️ {snapshot.name} 急跌风险",
+            body=(
+                f"过去5分钟下跌 {abs(price_change):.2f}%{volume_text}；"
+                "尚非大盘风险。"
+            ),
+            icon='⚠️',
+            index_name=snapshot.name,
+            change_pct=price_change,
+            timestamp=snapshot.timestamp,
+            alert_type='speed_index_risk',
+            extra_info=extra_info,
+        )
+
     def _check_speed_alert(
         self, snapshot: IndexSnapshot, state: AlertState
     ) -> Optional[MarketAlert]:
-        """检查暴跌速度预警（5分钟窗口）"""
-        code = snapshot.code
-
-        # 节流：每分钟最多检测一次
+        """按独立5分钟窗口检查指数转弱、急跌和放量延续。"""
         now = snapshot.timestamp
-        if code in self._last_speed_check:
-            if (now - self._last_speed_check[code]).seconds < self._speed_check_interval:
-                return None
-        self._last_speed_check[code] = now
-
-        # 开盘前5分钟不检测
         if now.hour == 9 and now.minute < 35:
             return None
-
-        # 午盘开盘后重新建立基线（13:00-13:05）
         if now.hour == 13 and now.minute < 5:
             return None
 
-        # 查找5分钟前的数据
-        history = self._history.get(code, [])
-        if not history:
+        speed_slot = self._speed_slot(now)
+        if state.last_speed_slot == speed_slot:
+            return None
+        price_change = self._speed_window_change(snapshot)
+        if price_change is None:
+            return None
+        state.last_speed_slot = speed_slot
+
+        if state.speed_volume_pending and price_change < 0:
+            volume_info = state.speed_volume_pending
+            state.speed_volume_pending = None
+            state.level_triggered.add('speed_index_risk')
+            return self._make_index_speed_alert(
+                snapshot, price_change, volume_info
+            )
+        if price_change >= 0:
+            state.speed_volume_pending = None
+
+        if price_change <= self.speed_thresholds[AlertLevel.DANGER] + 1e-9:
+            state.level_triggered.add('speed_index_risk')
+            return self._make_index_speed_alert(snapshot, price_change)
+
+        if price_change <= self.speed_observation_threshold + 1e-9:
+            state.speed_streak += 1
+        else:
+            state.speed_streak = 0
+
+        volume_info = self._check_volume(snapshot)
+        if (
+            price_change <= self.speed_thresholds[AlertLevel.WARNING] + 1e-9
+            and volume_info
+            and volume_info['ratio'] >= self.speed_volume_confirm_ratio
+        ):
+            state.speed_volume_pending = volume_info
+        else:
+            state.speed_volume_pending = None
+
+        if (
+            state.speed_streak >= self.confirm_rounds
+            and 'speed_observation' not in state.level_triggered
+        ):
+            state.level_triggered.add('speed_observation')
+            return MarketAlert(
+                level=AlertLevel.INFO,
+                title=f"🔎 {snapshot.name} 5分钟转弱观察",
+                body=(
+                    f"过去5分钟下跌 {abs(price_change):.2f}%，"
+                    "连续2个窗口走弱；仅作观察。"
+                ),
+                icon='🔎',
+                index_name=snapshot.name,
+                change_pct=price_change,
+                timestamp=snapshot.timestamp,
+                alert_type='speed_observation',
+                extra_info={
+                    'window_change': price_change,
+                    'scope': 'index',
+                },
+            )
+        return None
+
+    def check_speed_correlation(
+        self, snapshots: List[IndexSnapshot]
+    ) -> Optional[MarketAlert]:
+        """只有多指数同窗急跌才升级为大盘风险。"""
+        if len(snapshots) < 2:
+            return None
+        speed_slot = self._speed_slot(max(s.timestamp for s in snapshots))
+        if speed_slot in self._speed_correlation_triggered_slots:
             return None
 
-        target_time = now - timedelta(seconds=self.speed_window)
-        old_snapshot = None
-        for s in history:
-            if s.timestamp <= target_time:
-                old_snapshot = s
-
-        if old_snapshot is None:
+        changes = []
+        for snapshot in snapshots:
+            change = self._speed_window_change(snapshot)
+            if change is not None:
+                changes.append((snapshot, change))
+        falling = [
+            (s, change) for s, change in changes if change <= -0.5 + 1e-9
+        ]
+        if len(falling) < 2:
             return None
 
-        # 检查时间戳间隔是否正常
-        time_diff = (now - old_snapshot.timestamp).total_seconds()
-        if time_diff < self.speed_window * 0.8:  # 间隔不足80%，数据不完整
-            return None
-
-        # 计算跌幅
-        if old_snapshot.price <= 0:
-            return None
-
-        price_change = (snapshot.price - old_snapshot.price) / old_snapshot.price * 100
-
-        # 检查是否触发速度预警
-        target_level = None
-        for level in [AlertLevel.CRASH, AlertLevel.DANGER, AlertLevel.WARNING]:
-            if price_change <= self.speed_thresholds[level]:
-                target_level = level
-                break
-
-        if target_level is None:
-            return None
-
-        # 检查是否已触发
-        if not state.armed:
-            return None
-
-        if target_level.value in state.level_triggered:
-            return None
-
-        # 触发
-        state.level_triggered.add(f"speed_{target_level.value}")
-
-        icon = '⚡' if target_level != AlertLevel.CRASH else '💥'
-
+        self._speed_correlation_triggered_slots.add(speed_slot)
+        worst = min(falling, key=lambda item: item[1])
+        indices_text = self._format_indices_from_snapshots(
+            [item[0] for item in falling]
+        )
         return MarketAlert(
-            level=target_level,
-            title=f"{icon} 大盘急跌预警",
-            body=f"过去5分钟内下跌 {price_change:.2f}%，速度 {price_change/5:.2f}%/分钟",
-            icon=icon,
-            index_name=snapshot.name,
-            change_pct=snapshot.change_pct,
-            timestamp=snapshot.timestamp,
-            alert_type='speed',
+            level=AlertLevel.DANGER,
+            title="🚨 大盘风险预警",
+            body=(
+                f"{indices_text}\n过去5分钟多指数同步下跌，"
+                "已升级为大盘风险。"
+            ),
+            icon='🚨',
+            index_name='多指数',
+            change_pct=worst[1],
+            timestamp=worst[0].timestamp,
+            alert_type='speed_correlation',
             extra_info={
-                'speed_pct_per_min': price_change / 5,
-                'window_change': price_change,
+                'scope': 'market',
+                'falling_count': len(falling),
+                'window_change': worst[1],
             },
         )
 
     def _check_volume(self, snapshot: IndexSnapshot) -> Optional[Dict]:
-        """检查量能（使用同时段基线），返回附加信息"""
+        """用累计成交额的5分钟增量对比近期增量，返回量能信息。"""
         code = snapshot.code
-        volume = snapshot.volume
-
-        if volume <= 0:
+        cache_key = (code, self._speed_slot(snapshot.timestamp))
+        if cache_key in self._volume_check_cache:
+            return self._volume_check_cache[cache_key]
+        if snapshot.volume <= 0:
+            self._volume_check_cache[cache_key] = None
             return None
 
-        # 获取同时段历史基线
-        time_key = snapshot.timestamp.hour * 60 + snapshot.timestamp.minute
-        historical = self._day_volume_baseline[code].get(time_key, [])
-
-        # 需要至少10个历史数据点（这里简化为用当日数据）
-        if len(historical) < 5:
+        target_time = snapshot.timestamp - timedelta(seconds=self.speed_window)
+        old_snapshot = None
+        for item in self._history.get(code, []):
+            if item.timestamp <= target_time:
+                old_snapshot = item
+        if old_snapshot is None:
+            self._volume_check_cache[cache_key] = None
             return None
 
-        avg_volume = sum(historical) / len(historical)
+        interval_volume = snapshot.volume - old_snapshot.volume
+        if interval_volume < 0:
+            self._volume_check_cache[cache_key] = None
+            return None
+
+        intervals = self._volume_intervals[code]
+        baseline_values = [
+            value for slot, value in intervals if slot < cache_key[1]
+        ][-4:]
+        if not baseline_values:
+            intervals.append((cache_key[1], interval_volume))
+            self._volume_check_cache[cache_key] = None
+            return None
+
+        avg_volume = sum(baseline_values) / len(baseline_values)
         if avg_volume <= 0:
+            self._volume_check_cache[cache_key] = None
             return None
+        volume_ratio = interval_volume / avg_volume
+        intervals.append((cache_key[1], interval_volume))
 
-        volume_ratio = volume / avg_volume
-
-        # 返回量能标签
         for threshold, label in sorted(self.volume_thresholds.items(), reverse=True):
             if volume_ratio >= threshold:
-                return {
+                result = {
                     'label': label,
                     'ratio': volume_ratio,
-                    'current': volume,
+                    'current': interval_volume,
                     'baseline': avg_volume,
                 }
+                self._volume_check_cache[cache_key] = result
+                return result
 
+        self._volume_check_cache[cache_key] = None
         return None
 
     def _check_recovery(
@@ -572,10 +695,7 @@ class MarketAlertEngine:
         falling_major = [s for s in snapshots if s.change_pct <= -0.8]
         avg_change = sum(s.change_pct for s in snapshots) / len(snapshots)
 
-        condition1 = (
-            len(falling_major) >= 2 and
-            avg_change <= -0.7
-        )
+        condition1 = len(falling_major) >= 2
 
         # 条件2：三个指数同时下跌，且至少一个跌幅达-1.2%
         all_falling = all(s.change_pct < 0 for s in snapshots)
@@ -589,13 +709,14 @@ class MarketAlertEngine:
             # 构建指数列表
             indices_text = self._format_indices_from_snapshots(snapshots)
 
-            level = AlertLevel.DANGER if avg_change <= -1.5 else AlertLevel.WARNING
-
             return MarketAlert(
-                level=level,
-                title="📉 多指数共振下跌",
-                body=f"{indices_text}\n多个主要指数同步走弱，平均跌幅 {avg_change:+.2f}%。",
-                icon='📉',
+                level=AlertLevel.DANGER,
+                title="🚨 大盘风险预警",
+                body=(
+                    f"{indices_text}\n多个主要指数日跌幅达到风险阈值，"
+                    "请核对仓位风险。"
+                ),
+                icon='🚨',
                 index_name='多指数',
                 change_pct=avg_change,
                 timestamp=datetime.now(),
@@ -643,37 +764,21 @@ class MarketAlertEngine:
         # 重新构建指数列表（使用最新数据）
         indices_text = self._format_indices_snapshot()
 
-        # 标题上的跌幅必须是全场最惨的那个指数。
-        # 否则会出现「创业板 -3.76% 的行情里，通知标题写着 -1.21%」——
-        # 用户扫一眼以为没事，报警等于没报。
-        worst = self._worst_snapshot()
-        headline_pct = worst.change_pct if worst else highest.change_pct
-        headline_name = worst.name if worst else highest.index_name
+        headline_pct = highest.change_pct
+        headline_name = highest.index_name
 
-        # 级别必须和标题跌幅对齐。标题写着「转弱」配 -3.56% 一样是误导。
         level = highest.level
-        for lv in (AlertLevel.CRASH, AlertLevel.DANGER, AlertLevel.WARNING):
-            if headline_pct <= self.absolute_thresholds[lv]:
-                if level_order.index(lv) < level_order.index(level):
-                    level = lv
-                break
-
-        if level != highest.level:
-            icon = {AlertLevel.WARNING: '📉', AlertLevel.DANGER: '🚨',
-                    AlertLevel.CRASH: '🛑'}[level]
-            title = {AlertLevel.WARNING: '大盘转弱提醒',
-                     AlertLevel.DANGER: '大盘风险预警',
-                     AlertLevel.CRASH: '大盘严重风险'}[level]
-            title = f"{icon} {title}"
-        else:
-            title = highest.title
-            icon = highest.icon
+        title = highest.title
+        icon = highest.icon
+        body = highest.body
+        if indices_text and indices_text not in body:
+            body = f"{indices_text}\n{body}"
 
         # 构建合并通知
         merged = MarketAlert(
             level=level,
             title=title,
-            body=f"{indices_text}\n市场出现持续走弱迹象，请关注仓位和止损。",
+            body=body,
             icon=icon,
             index_name=headline_name,
             change_pct=headline_pct,
@@ -730,8 +835,10 @@ class MarketAlertEngine:
         """每日开盘前重置所有状态"""
         self._states.clear()
         self._history.clear()
-        self._day_volume_baseline.clear()
+        self._volume_intervals.clear()
+        self._volume_check_cache.clear()
         self._correlation_triggered_today = False
+        self._speed_correlation_triggered_slots.clear()
         self._last_speed_check.clear()
         self._pending_alerts.clear()
 

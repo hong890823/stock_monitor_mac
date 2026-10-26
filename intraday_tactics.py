@@ -576,7 +576,7 @@ class IntradayTactics:
                 label = leader_note or "龙头封板"
                 return IntradaySignal(
                     signal_type=IntradaySignalType.T_HOLD_LEADER,
-                    title=f"📈 {name} {label}",
+                    title=f"📈 {name} {label}｜暂缓做T",
                     body=(
                         f"涨幅{change_pct:+.2f}%，{label}：跟风冲高延续概率更高，"
                         "暂缓做T，优先保留底仓观察延续；"

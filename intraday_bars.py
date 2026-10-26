@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from typing import Callable, Iterable, List, Mapping, Optional
 
+from intraday_divergence_policy import assess_intraday_divergence
+
 
 @dataclass(frozen=True)
 class TimeframeEvidence:
@@ -25,6 +27,13 @@ class TimeframeEvidence:
     risk_threshold_pct: float = 0.005
     risk_breach_pct: float = 0.0
     risk_level: str = "NORMAL"
+    divergence_state: str = "DATA_INSUFFICIENT"
+    divergence_confidence: str = "LOW"
+    divergence_reasons: tuple = ()
+    divergence_support_kind: str = "UNKNOWN"
+    divergence_support_price: Optional[float] = None
+    price_location: str = "UNKNOWN"
+    bias_pct: Optional[float] = None
 
 
 def _session_slots(quote_date: str, scale: int) -> List[datetime]:
@@ -159,9 +168,16 @@ def build_timeframe_evidence(
     now: datetime,
     quote_date: Optional[str] = None,
     historical_context: Optional[Mapping] = None,
+    bars60: Optional[Iterable[dict]] = None,
+    reference_support: Optional[float] = None,
+    ma5: Optional[float] = None,
+    ma20: Optional[float] = None,
+    price_location: Optional[str] = None,
+    bias_pct: Optional[float] = None,
 ) -> TimeframeEvidence:
     bars15 = list(bars15 or [])
     bars30 = list(bars30 or [])
+    bars60 = list(bars60 or [])
     quote_day = str(quote_date or "")[:10]
     current_day_bars15 = [
         bar for bar in bars15
@@ -235,6 +251,20 @@ def build_timeframe_evidence(
         and m15_distance_pct >= 0.003
         and m30_distance_pct >= -0.003
     )
+    divergence = assess_intraday_divergence(
+        bars15,
+        bars30,
+        bars60,
+        current_price=price,
+        support=support,
+        reference_support=reference_support,
+        ma5=ma5,
+        ma20=ma20,
+        quote_date=quote_date,
+        now=now,
+        price_location=price_location,
+        bias_pct=bias_pct,
+    )
     return TimeframeEvidence(
         m15_confirmations=confirmations,
         m30_aligned=m30_aligned,
@@ -256,6 +286,15 @@ def build_timeframe_evidence(
         risk_threshold_pct=risk_threshold_pct,
         risk_breach_pct=risk_breach_pct,
         risk_level=risk_level,
+        divergence_state=divergence.state.value,
+        divergence_confidence=divergence.confidence,
+        divergence_reasons=divergence.reasons,
+        divergence_support_kind=divergence.support_kind,
+        divergence_support_price=(
+            ma5 if divergence.support_kind == "MA5" else ma20
+        ),
+        price_location=price_location or "UNKNOWN",
+        bias_pct=bias_pct,
     )
 
 

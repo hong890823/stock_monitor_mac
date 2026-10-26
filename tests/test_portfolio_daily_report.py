@@ -856,7 +856,7 @@ class CompactPositionDetailTests(unittest.TestCase):
         self.assertIn("基本面亮红灯", lines[2])
         self.assertIn("动作：", lines[3])
         self.assertIn("风险观察", lines[3])
-        self.assertIn("不作卖出处置", lines[3])
+        self.assertIn("现在不卖", lines[3])
         self.assertIn("近20日跑输大盘8.0pp", lines[3])
         self.assertNotIn("不加仓、不摊平", "\n".join(lines))
 

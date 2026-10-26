@@ -70,6 +70,37 @@ class GuardedCopy:
     reason: str = ""
 
 
+def guarded_notification_title(
+    guarded: GuardedCopy,
+    name: str,
+    action_kind: str = "",
+    default_label: str = "",
+    separator: str = " ",
+) -> str:
+    risk_kinds = {"risk_exit", "risk_reduce", "stop", "break_support"}
+    if guarded.level == "risk_fact" or (
+        guarded.level == "observation" and action_kind in risk_kinds
+    ):
+        label = "破位风险观察"
+        icon = "⚠️"
+    elif guarded.level == "next_day":
+        label = "T+1次日处置"
+        icon = "🕒"
+    elif guarded.level == "actionable":
+        icon, label = {
+            "buy": ("📗", "买入窗口"),
+            "risk_exit": ("🔴", "风险离场"),
+            "risk_reduce": ("🟠", "分批减仓"),
+            "normal_exit": ("🔴", "分批卖出"),
+            "t_sell": ("🔥", "做T减仓"),
+        }.get(action_kind, ("📣", "执行窗口"))
+    elif guarded.reason == "观察信号" and default_label:
+        icon, label = "📦", default_label
+    else:
+        icon, label = "🔎", "条件观察"
+    return f"{icon} {name}{separator}{label}"
+
+
 def _valid_trade_date(value: Optional[str]) -> bool:
     try:
         date.fromisoformat(str(value)[:10])
@@ -224,7 +255,7 @@ def guard_actionable_copy(
             )
         return GuardedCopy(
             "risk_fact",
-            "风险观察：等待连续两根新鲜15分钟K线及历史风险级别确认，今日不作卖出处置。",
+            "风险观察：破位待确认，现在不卖。",
             reason="风险证据不足",
         )
 

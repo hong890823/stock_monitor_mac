@@ -16,7 +16,14 @@ from news_digest_policy import HeadlineSelection, SelectedHeadline, select_headl
 
 
 REFRESH_INTERVAL = timedelta(minutes=30)
-CHANNEL_LABELS = {"EASTMONEY": "东方财富", "SINA": "新浪财经"}
+CHANNEL_LABELS = {
+    "EASTMONEY": "东方财富",
+    "SINA": "新浪财经",
+    "TECHMEME": "Techmeme",
+    "INFOQ": "InfoQ",
+    "JIQIZHIXIN": "机器之心",
+    "36KR": "36氪",
+}
 
 
 @dataclass

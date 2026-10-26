@@ -67,6 +67,8 @@ def route_source(
     if limit_candidate:
         return CandidateStrategy.LIMIT_UP_CONTINUATION
     normalized = str(source or "").strip().lower()
+    if normalized == "limit":
+        return CandidateStrategy.LEADER
     if strong_candidate or normalized in {"strong", "强势延续", "强势龙头"}:
         return CandidateStrategy.LEADER
     return CandidateStrategy.PRE_BREAKOUT

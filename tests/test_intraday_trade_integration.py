@@ -2,10 +2,11 @@ import os
 import sys
 import unittest
 from datetime import datetime
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from intraday_bars import TimeframeEvidence
 from intraday_tactics import IntradaySignal, IntradaySignalType
 from stock_menubar import StockMenuBar
 
@@ -79,6 +80,30 @@ class IntradayTradeIntegrationTest(unittest.TestCase):
             "sz000737", IntradaySignalType.T_BUY, retry_after_seconds=600
         )
 
+    def test_unconfirmed_risk_title_matches_no_sell_body(self):
+        app = subject([], [], FakeLedger())
+        signal = IntradaySignal(
+            IntradaySignalType.BREAK_SUPPORT,
+            "⚠️ 北方铜业 跌破支撑",
+            "风险条件触发。",
+            "跌破12.03｜卖出",
+        )
+
+        result = app._apply_intraday_trade_policy(
+            signal, "sz000737", "北方铜业", 11.8, 12.0, 13.0,
+            now=self.now, trade_date="2026-10-20",
+            historical_context={
+                "price_location": "LOW",
+                "invalidation_price": 10.5,
+            },
+        )
+
+        self.assertEqual(result.title, "⚠️ 北方铜业 破位风险观察")
+        self.assertEqual(
+            result.notification_body,
+            "风险观察：破位待确认，现在不卖。",
+        )
+
     def test_confirmed_buy_forwards_volume_context_to_action_guard(self):
         bars15 = [
             bar("2026-10-20 10:30:00", 12.1),
@@ -110,6 +135,124 @@ class IntradayTradeIntegrationTest(unittest.TestCase):
 
         self.assertNotIn("仅观察", result.body)
         self.assertIn("小仓买", result.notification_body)
+
+    def test_nonrisk_policy_fetches_60m_and_passes_divergence_context(self):
+        bars15 = [bar("2026-10-20 10:45:00", 12.1)]
+        bars30 = [bar("2026-10-20 10:30:00", 12.1)]
+        bars60 = [bar("2026-10-20 10:30:00", 12.1)]
+        app = object.__new__(StockMenuBar)
+        app._trade_ledger = FakeLedger()
+        app._intraday_tactics = Mock()
+        app._intraday_bar_fetcher = Mock(side_effect=lambda code, scale, datalen, now: {
+            15: bars15,
+            30: bars30,
+            60: bars60,
+        }[scale])
+        app.log = Mock()
+        signal = IntradaySignal(
+            IntradaySignalType.T_BUY,
+            "📗 北方铜业 回踩接回",
+            "站回支撑后可小仓补。",
+            "小仓补",
+        )
+
+        with patch(
+            "stock_menubar.build_timeframe_evidence",
+            return_value=TimeframeEvidence(
+                m15_confirmations=2,
+                m30_aligned=True,
+                risk_confirmed=False,
+                complete=True,
+                risk_complete=True,
+                last_completed_15m="2026-10-20 10:45:00",
+                last_completed_30m="2026-10-20 10:30:00",
+                clearance_confirmed=True,
+                divergence_state="NORMAL_DIVERGENCE",
+                divergence_confidence="HIGH",
+            ),
+        ) as build:
+            app._apply_intraday_trade_policy(
+                signal, "sz000737", "北方铜业", 12.1, 12.0, 13.0,
+                now=self.now, buy_capacity_quantity=100,
+                trade_date="2026-10-20",
+                divergence_context={
+                    "price_location": "HIGH",
+                    "bias_pct": 9.0,
+                    "ma5": 12.1,
+                    "ma20": 11.8,
+                },
+                volume_inputs={
+                    "stock_volume_ratio": 1.5,
+                    "market_turnover": 130,
+                    "recent_market_turnovers": [100, 100, 100],
+                    "price_change_pct": 2.0,
+                },
+            )
+
+        self.assertEqual(app._intraday_bar_fetcher.call_count, 3)
+        self.assertEqual(build.call_args.kwargs["bars60"], bars60)
+        self.assertEqual(build.call_args.kwargs["price_location"], "HIGH")
+        self.assertEqual(build.call_args.kwargs["bias_pct"], 9.0)
+        self.assertEqual(build.call_args.kwargs["reference_support"], 12.1)
+        self.assertEqual(build.call_args.kwargs["ma5"], 12.1)
+        self.assertEqual(build.call_args.kwargs["ma20"], 11.8)
+
+    def test_optional_60m_failure_keeps_15m_and_30m_evidence(self):
+        bars15 = [
+            bar("2026-10-20 10:30:00", 12.1),
+            bar("2026-10-20 10:45:00", 12.1),
+        ]
+        bars30 = [
+            bar("2026-10-20 10:00:00", 12.1),
+            bar("2026-10-20 10:30:00", 12.1),
+        ]
+        app = object.__new__(StockMenuBar)
+        app._trade_ledger = FakeLedger()
+        app._intraday_tactics = Mock()
+
+        def fetcher(code, scale, datalen, now):
+            if scale == 60:
+                raise RuntimeError("60m unavailable")
+            return bars15 if scale == 15 else bars30
+
+        app._intraday_bar_fetcher = Mock(side_effect=fetcher)
+        app.log = Mock()
+        signal = IntradaySignal(
+            IntradaySignalType.T_BUY,
+            "📗 北方铜业 回踩接回",
+            "站回支撑后可小仓补。",
+            "小仓补",
+        )
+        with patch(
+            "stock_menubar.build_timeframe_evidence",
+            return_value=TimeframeEvidence(
+                m15_confirmations=2,
+                m30_aligned=True,
+                risk_confirmed=False,
+                complete=True,
+                risk_complete=True,
+                last_completed_15m="2026-10-20 10:45:00",
+                last_completed_30m="2026-10-20 10:30:00",
+                clearance_confirmed=True,
+                divergence_state="NORMAL_DIVERGENCE",
+            ),
+        ) as build:
+            app._apply_intraday_trade_policy(
+                signal, "sz000737", "北方铜业", 12.1, 12.0, 13.0,
+                now=self.now, buy_capacity_quantity=100,
+                trade_date="2026-10-20",
+                volume_inputs={
+                    "stock_volume_ratio": 1.5,
+                    "market_turnover": 130,
+                    "recent_market_turnovers": [100, 100, 100],
+                    "price_change_pct": 2.0,
+                },
+            )
+
+        self.assertEqual(build.call_count, 1)
+        self.assertEqual(build.call_args.args[0], bars15)
+        self.assertEqual(build.call_args.args[1], bars30)
+        self.assertEqual(build.call_args.kwargs["bars60"], [])
 
     def test_today_bought_only_risk_signal_cannot_sell_today(self):
         app = subject(

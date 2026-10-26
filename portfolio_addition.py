@@ -81,6 +81,7 @@ class AdditionRecommendation:
     position_pct_after: float
     reasons: Tuple[str, ...]
     missing: Tuple[str, ...]
+    legacy_technical_score: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -399,6 +400,16 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
     missing = list(item.missing)
     reasons = []
     try:
+        assessment = item.technical.get("technical_assessment") or item.technical.get("unified_technical_assessment") or {}
+        unified_score = assessment.get("technical_score")
+        try:
+            unified_technical_score = float(unified_score)
+            if not math.isfinite(unified_technical_score):
+                raise ValueError
+        except (TypeError, ValueError):
+            unified_technical_score = 0.0
+            assessment = {}
+            missing.append("统一技术评估待重算")
         trend_info = item.technical.get("trend_assessment") or {}
         major_trend = str(trend_info.get("major_trend") or "")
         high_info = item.technical.get("high_position") or {}
@@ -425,7 +436,7 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
 
         if missing:
             yearly_score = monthly_score = weekly_score = 0.0
-            technical_score = 0.0
+            legacy_technical_score = 0.0
         else:
             yearly_score = score_period(
                 resampled["Y"].completed, item.price, ma250
@@ -436,9 +447,14 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
             weekly_score = score_period(
                 resampled["W"].completed, item.price, ma250
             )
-            technical_score = score_technical(
+            legacy_technical_score = score_technical(
                 item.technical, yearly_score, monthly_score, weekly_score
             )
+        technical_score = unified_technical_score
+        if assessment:
+            reasons.append(f"统一技术评估：{technical_score:.0f}/100")
+        else:
+            reasons.append("统一技术评估待重算")
 
         fresh_fundamental, freshness_text = _fresh_fundamental(item.fundamental, now)
         if fresh_fundamental:
@@ -473,6 +489,10 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
             blockers.append("日线没有可执行入场结构")
         if item.technical.get("trend_weak"):
             blockers.append("日线趋势转弱")
+        if assessment.get("trend_weak") or assessment.get("level") == "风险优先":
+            blockers.append("统一技术评估风险优先，禁止新增资金")
+        if assessment and not bool(assessment.get("allows_add_position", True)):
+            blockers.append("统一技术评估不允许加仓")
         if not missing and yearly_score < 45:
             blockers.append("年K趋势偏弱")
         if not missing and monthly_score < 45:
@@ -536,6 +556,14 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
             blockers.append("综合分低于70")
         if technical_score < 65:
             blockers.append("技术分低于65")
+        if not assessment:
+            shares = 0
+        elif (
+            assessment.get("level") == "风险优先"
+            or assessment.get("trend_weak")
+            or not bool(assessment.get("allows_add_position", True))
+        ):
+            shares = 0
         if shares < LOT:
             blockers.append("参考数量不足一手")
 
@@ -568,13 +596,14 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
             yearly_score=yearly_score,
             monthly_score=monthly_score,
             weekly_score=weekly_score,
-            shares=shares if selected or bottoming else 0,
-            amount=shares * item.price if selected or bottoming else 0.0,
+            shares=shares if (selected or bottoming) and assessment else 0,
+            amount=shares * item.price if (selected or bottoming) and assessment else 0.0,
             stop_price=stop_price,
             position_pct_before=position_before,
             position_pct_after=position_after,
             reasons=tuple(reasons),
             missing=tuple(missing),
+            legacy_technical_score=legacy_technical_score,
         )
     except (TypeError, ValueError, KeyError, AttributeError) as error:
         return AdditionRecommendation(
@@ -594,6 +623,7 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
             position_pct_after=0.0,
             reasons=(f"评估失败：{error}",),
             missing=(str(error),),
+            legacy_technical_score=0.0,
         )
 
 

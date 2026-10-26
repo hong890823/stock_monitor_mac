@@ -25,6 +25,9 @@ from strong_continuation_policy import (
     assess_strong_continuation,
     strong_continuation_to_dict,
 )
+from multi_timeframe_trend import evaluate as evaluate_multi_timeframe
+from technical_assessment import TechnicalAssessmentPolicy
+from technical_trend_snapshot import TechnicalTrendSnapshot
 from volume_price import VolumePrice, VolumePriceSignal, tag as vp_tag
 from trend_assessment import build_trade_permissions, trend_assessment_to_dict, assess_trend
 
@@ -634,6 +637,69 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
         "risk_only": permissions.risk_only,
         "blockers": list(permissions.blockers),
     }
+    data_as_of = (dates[-1] if dates else "") or ""
+    data_age_days = None
+    if data_as_of:
+        try:
+            data_age_days = max(0, (datetime.now().date()
+                                    - pd.Timestamp(str(data_as_of)[:10]).date()).days)
+        except Exception:
+            data_age_days = None
+    technical_assessment_info = None
+    technical_trend_snapshot_info = None
+    technical_assessment_error = None
+    try:
+        if dates is not None and len(dates) == len(frame):
+            trend_frame = frame.copy()
+            trend_frame.insert(0, "date", dates)
+        else:
+            trend_frame = frame.copy()
+            generated_dates = pd.bdate_range(
+                end=pd.Timestamp(datetime.now().date()), periods=len(trend_frame)
+            )
+            trend_frame.insert(0, "date", generated_dates.strftime("%Y-%m-%d").tolist())
+        assessment_as_of = datetime.now().date().isoformat()
+        trend_result = evaluate_multi_timeframe(trend_frame, assessment_as_of)
+        technical_input = {
+            "price": price,
+            "price_change": price_change,
+            "data_as_of": data_as_of,
+            "data_age_days": data_age_days,
+            "ma5": ma5,
+            "ma10": ma10,
+            "ma20": ma20,
+            "ma60": ma60,
+            "support": recent20_low,
+            "resistance": recent20_high,
+            "rsi": rsi_v,
+            "macd": {"dif": dif_v, "dea": dea_v},
+            "kdj": {"k": k_v, "d": d_v},
+            "volume_ratio": unified_volume_ratio,
+            "volume_price_signal": vp_signal.name,
+            "price_position": price_position_info,
+            "volatility": {"atr": atr_v},
+            "obv_divergence": obv_divergence_info,
+            "entry_structure": entry_info,
+        }
+        assessment = TechnicalAssessmentPolicy.evaluate(
+            technical_input,
+            trend_result.week_trend,
+            trend_result.month_trend,
+        )
+        snapshot = TechnicalTrendSnapshot.from_assessment(
+            code=code,
+            name=name,
+            as_of=trend_result.as_of,
+            assessment=assessment,
+            weekly_trend=trend_result.week_trend,
+            monthly_trend=trend_result.month_trend,
+        )
+        technical_assessment_info = asdict(assessment)
+        technical_trend_snapshot_info = asdict(snapshot)
+        technical_trend_snapshot_info["weekly_trend"] = snapshot.weekly_trend.value
+        technical_trend_snapshot_info["monthly_trend"] = snapshot.monthly_trend.value
+    except Exception as error:
+        technical_assessment_error = f"{type(error).__name__}: {error}"
     # 操作建议与入场结构对齐：结构优先于笼统的评分话术
     if entry.state.name != "NO_STRUCTURE" or entry.trend_weak:
         action = entry.action
@@ -710,6 +776,20 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
         "kdj": {"k": k_v, "d": d_v, "j": j_v},
         "chip": chip,
         "score": score,
+        "legacy_score": score,
+        "technical_assessment": technical_assessment_info,
+        "technical_trend_snapshot": technical_trend_snapshot_info,
+        "weekly_trend": (
+            (technical_trend_snapshot_info or {}).get("weekly_trend", "MISSING")
+        ),
+        "monthly_trend": (
+            (technical_trend_snapshot_info or {}).get("monthly_trend", "MISSING")
+        ),
+        **(
+            {"technical_assessment_error": technical_assessment_error}
+            if technical_assessment_error is not None
+            else {}
+        ),
         "signals": signals,
         "action": action,
         "entry_structure": entry_info,

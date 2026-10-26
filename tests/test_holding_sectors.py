@@ -15,11 +15,13 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from sector_leaders import (
     HoldingSectorStore,
+    LeaderEvent,
     LeaderGuard,
     Phase,
     SectorLeaderStore,
@@ -333,6 +335,41 @@ class FirstRoundLabelUpdateTests(unittest.TestCase):
         StockMenuBar._check_sector_leaders(self.app)
         self.assertIn("sh600487", self.app._leader_quote_cache)
 
+
+class LeaderReminderScopeTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.app = FakeApp(self.dir)
+        self.app._handle_leader_event = StockMenuBar._handle_leader_event
+        self.app._holding_sector_names_for_leaders = lambda: []
+        self.app._leader_guard = SimpleNamespace(is_suppressing=lambda _code: False)
+        self.app._notify = Mock()
+
+    def test_non_holding_leader_fade_does_not_notify(self):
+        event = LeaderEvent(
+            kind="faded", code="sz999999", name="非持仓龙头",
+            phase=Phase.FADED, change_pct=8.0,
+        )
+        StockMenuBar._handle_leader_event(self.app, event)
+        self.app._notify.assert_not_called()
+
+    def test_non_holding_leader_event_notifies_only_related_holding(self):
+        self.app._holding_sector_names_for_leaders = lambda: ["通信设备"]
+        self.app._holding_sector_store.set_sectors("sh600522", ["通信设备"])
+        self.app._leader_store.set_leaders(
+            "通信设备", [{"code": "sz999999", "name": "非持仓龙头"}]
+        )
+        self.app._leader_guard = SimpleNamespace(is_suppressing=lambda _code: False)
+        self.app.stock_data = {"sh600522": {"price": 45.0, "change_pct": 3.0}}
+        self.app._safe_float = lambda value, default=0: float(value or default)
+        self.app._current_trade_date = lambda _code, _live: "2026-10-14"
+        event = LeaderEvent(
+            kind="faded", code="sz999999", name="非持仓龙头",
+            phase=Phase.FADED, change_pct=8.0,
+        )
+        StockMenuBar._handle_leader_event(self.app, event)
+        self.assertEqual(self.app._notify.call_count, 1)
+        self.assertIn("中天科技", self.app._notify.call_args.args[0])
 
 class LeaderEntryTitleTests(unittest.TestCase):
     """菜单条目标题：涨跌幅与成交额都来自行情缓存（实时优先），相位来自状态机。"""

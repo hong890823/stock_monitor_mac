@@ -39,19 +39,16 @@ class EntryReviewIntegrationTests(unittest.TestCase):
         self.assertGreater(event["evidence"]["ma20"], 0)
         self.assertEqual(event["policy"]["version"], "daily-paper-v1")
 
-    def test_notification_failure_keeps_signal_and_retry_does_not_duplicate(self):
+    def test_notification_failure_keeps_popup_and_does_not_duplicate(self):
         service = self.attach()
         self.run_round(0)
         self.run_round(1)
         self.run_round(2, sent=False)
         service.process_pending()
         with EntryReviewStore(service.db_path) as store:
-            self.assertEqual(store.events()[0]["delivery"], "failed")
-        self.run_round(3)
-        service.process_pending()
-        with EntryReviewStore(service.db_path) as store:
             self.assertEqual(len(store.events()), 1)
             self.assertEqual(store.events()[0]["delivery"], "sent")
+        self.assertEqual(len(self.banners), 1)
 
     def test_addon_error_does_not_change_alert_success_or_retry_state(self):
         service = SimpleNamespace(record=Mock(side_effect=OSError("review unavailable")))
@@ -72,7 +69,7 @@ class EntryReviewIntegrationTests(unittest.TestCase):
         self.assertEqual(len(self.banners), 1)
         self.assertIsNone(self.app._observation_entry_last_error)
 
-    def test_receipt_write_failure_does_not_erase_review_event(self):
+    def test_receipt_write_failure_records_failed_delivery_without_losing_event(self):
         service = self.attach()
         self.run_round(0)
         self.run_round(1)
@@ -80,7 +77,7 @@ class EntryReviewIntegrationTests(unittest.TestCase):
             self.run_round(2)
         service.process_pending()
         with EntryReviewStore(service.db_path) as store:
-            self.assertEqual(store.events()[0]["delivery"], "sent")
+            self.assertEqual(store.events()[0]["delivery"], "failed")
 
     def test_disabled_addon_leaves_notifications_and_pool_identical(self):
         service = self.attach()

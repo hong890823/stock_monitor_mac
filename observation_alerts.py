@@ -7,6 +7,7 @@ import math
 from capital_flow import flow_direction, is_fresh
 from continuation_hold_policy import format_continuation_hold_info
 from entry_structure import compute_entry_input, evaluate
+from intraday_divergence_policy import BREACH_TOLERANCE
 from intraday_tactics import limit_pct_for_board
 from observation_pool import completed_bars
 from strong_continuation_policy import format_strong_risk
@@ -50,7 +51,8 @@ class ObservationEntryTracker:
     def acknowledge(self, alert):
         self._sent.add((alert["date"], alert["code"]))
 
-    def evaluate(self, *, record, bars, quote, benchmark_bars, benchmark_quote, flow, now):
+    def evaluate(self, *, record, bars, quote, benchmark_bars, benchmark_quote, flow, now,
+                 divergence_evidence=None):
         code = record["code"]
         date = now.strftime("%Y-%m-%d")
         if self._date != date:
@@ -64,7 +66,12 @@ class ObservationEntryTracker:
                 or record.get("observation_days", 0) < 2 or record.get("data_status") != "已复核"):
             self.reset(code)
             return None
-        if (record.get("last_entry_alert", {}).get("date") == date or (date, code) in self._sent):
+        receipt = record.get("last_entry_alert") or {}
+        delivered_today = (
+            receipt.get("date") == date
+            and receipt.get("delivery_status", "sent") == "sent"
+        )
+        if delivered_today or (date, code) in self._sent:
             return None
         permissions = record.get("trade_permissions") or {}
         if permissions.get("allow_normal_buy") is not True:
@@ -85,6 +92,40 @@ class ObservationEntryTracker:
                     or flow.session != "intraday" or not math.isfinite(flow.net_yi)
                     or flow_direction(flow) != "inflow"):
                 raise ValueError("未取得新鲜的个股净流入证据")
+            divergence_state = (
+                divergence_evidence.get("divergence_state")
+                if isinstance(divergence_evidence, dict)
+                else getattr(divergence_evidence, "divergence_state", None)
+            )
+            divergence_complete = (
+                divergence_evidence.get("complete")
+                if isinstance(divergence_evidence, dict)
+                else getattr(divergence_evidence, "complete", False)
+            )
+            if divergence_complete is not True:
+                raise ValueError("15/30分钟正常分歧证据未完成")
+            if divergence_state != "NORMAL_DIVERGENCE":
+                raise ValueError("盘中尚未确认正常分歧")
+            support_kind = (
+                divergence_evidence.get("divergence_support_kind")
+                if isinstance(divergence_evidence, dict)
+                else getattr(divergence_evidence, "divergence_support_kind", None)
+            )
+            if support_kind not in {"MA5", "MA20"}:
+                raise ValueError("正常分歧关键均线证据缺失")
+            support_price = (
+                divergence_evidence.get("divergence_support_price")
+                if isinstance(divergence_evidence, dict)
+                else getattr(divergence_evidence, "divergence_support_price", None)
+            )
+            try:
+                support_price = float(support_price)
+            except (TypeError, ValueError):
+                raise ValueError("正常分歧关键均线价格缺失")
+            if not math.isfinite(support_price) or support_price <= 0:
+                raise ValueError("正常分歧关键均线价格无效")
+            if live["price"] < support_price * (1 - BREACH_TOLERANCE):
+                raise ValueError("现价未守住正常分歧关键线")
             history = completed_bars(bars, now)
             market_history = completed_bars(benchmark_bars, now)
             if len(history) < 25 or len(market_history) < 25:
@@ -108,7 +149,7 @@ class ObservationEntryTracker:
                 volume_ratio=volume_ratio, benchmark_ok=market_live["price"] >= market_ma20,
             )
             entry = evaluate(entry_input)
-            if not entry.can_buy or entry.trend_weak or live["price"] < entry_input.ma20:
+            if not entry.can_buy or entry.trend_weak:
                 raise ValueError("当前回踩未站稳或入场结构不成立")
         except (ValueError, TypeError, KeyError, AttributeError, ZeroDivisionError):
             self.reset(code)
@@ -139,24 +180,29 @@ class ObservationEntryTracker:
         )
         high_line = f"高位结构：{high.get('state') or '数据不足'}"
         hold_line = format_continuation_hold_info(record.get("continuation_hold") or {})
+        divergence_line = (
+            f"盘中分歧：正常分歧，关键线{support_kind}（{support_price:.2f}）"
+        )
         body = (
             f"{trend_line}\n{high_line}\n"
             + (f"{hold_line}\n" if hold_line else "")
+            + f"{divergence_line}\n"
             +
-            f"已观察{record['observation_days']}个完整交易日；回踩上行M20（{entry_input.ma20:.2f}）后站稳，"
+            f"已观察{record['observation_days']}个完整交易日；盘中买点已确认，回踩{support_kind}（{support_price:.2f}）后站稳，"
             f"连续{len(samples)}次、跨{int(span // 60)}分钟观察未继续走低。\n"
             f"折算量比{volume_ratio:.2f}；平台分钟资金净流入连续为正，最新{flow.net_yi:.3f}亿，出现承接迹象。\n"
-            f"失效参考{entry.stop_price:.2f}；跌回M20下方或资金转弱需重新判断，不追离回踩区。"
+            f"失效参考{entry.stop_price:.2f}；跌回{support_kind}下方或资金转弱需重新判断，不追离回踩区。"
         )
         popup_body = (f"{trend_line}\n{high_line}\n"
                       + (f"{hold_line}\n" if hold_line else "")
+                      + f"{divergence_line}\n"
                       +
-                      f"回踩M20 {entry_input.ma20:.2f} 后站稳，{len(samples)}次/{int(span // 60)}分钟确认\n"
+                      f"买点确认：回踩{support_kind} {support_price:.2f} 后站稳，{len(samples)}次/{int(span // 60)}分钟确认\n"
                       f"资金连续净流入，最新{flow.net_yi:.3f}亿，出现承接迹象\n"
-                      f"失效参考{entry.stop_price:.2f}；跌回M20下方需重新判断")
+                      f"失效参考{entry.stop_price:.2f}；跌回{support_kind}下方需重新判断")
         return {"code": code, "date": date, "at": now.isoformat(timespec="seconds"),
                 "name": record["name"], "sources": list(record.get("sources", [])),
-                "strategy_version": "observation-pullback-v2",
+                "strategy_version": "observation-pullback-v3-normal-divergence",
                 "evidence": {
                     "estimated_limit_price": float(estimated_limit),
                     "limit_buffer_pct": float(self.LIMIT_BUFFER * 100),
@@ -173,9 +219,13 @@ class ObservationEntryTracker:
                     "samples": [{"quote_at": sample["quote_stamp"].isoformat(timespec="seconds"),
                                  "flow_at": sample["flow_stamp"].isoformat(timespec="seconds"),
                                  "price": sample["price"], "net_yi": sample["net_yi"]} for sample in samples],
+                    "divergence_state": divergence_state,
+                    "divergence_support_kind": support_kind,
+                    "divergence_support_price": support_price,
+                    "confirmation_state": "BUY_POINT_CONFIRMED",
                 },
                 "first_observed_date": record["first_observed_date"], "price": live["price"],
-                "title": f"🔔 观察池·{record['name']}回踩企稳",
+                "title": f"🔔 观察池·{record['name']}买点确认",
                 "subtitle": f"{record.get('name') or '该股票'} 现价{live['price']:.2f}",
                 "body": body, "popup_body": popup_body, "stop_price": entry.stop_price,
                 "flow_at": flow.as_of.isoformat(timespec="seconds")}

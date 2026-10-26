@@ -101,6 +101,8 @@ def evaluate_trade_action(
             return _wait("15/30分钟站稳距离不足，仅观察，不执行买入。")
         if evidence.last_bar_rejected:
             return _wait("15分钟K线出现明显上影拒绝，仅观察，不执行买入。")
+        if evidence.divergence_state in {"BREAKDOWN_RISK", "BREAKDOWN_CONFIRMED"}:
+            return _wait("盘中结构已进入破位风险，否决正常分歧买入，仅观察。")
         if bool(_value(volume_context, "blowoff_risk", False)):
             return _wait("上涨放量但出现冲高回落迹象，量价证据冲突，仅观察，不执行买入。")
         if _value(volume_context, "stock_volume_confirming", None) is not True:
@@ -115,9 +117,14 @@ def evaluate_trade_action(
         return TradeDecision(
             action=DecisionAction.BUY_SMALL,
             message=(
-                f"15/30分钟条件已确认，可小仓买入约{buy_quantity}股；"
-                f"失效价{invalidation:.2f}，重新跌破则停止执行；"
-                "今日新增仓位受A股T+1限制，当日不可卖出。"
+                (
+                    "盘中正常分歧已确认；"
+                    if evidence.divergence_state == "NORMAL_DIVERGENCE"
+                    else ""
+                )
+                + f"15/30分钟条件已确认，可小仓买入约{buy_quantity}股；"
+                + f"失效价{invalidation:.2f}，重新跌破则停止执行；"
+                + "今日新增仓位受A股T+1限制，当日不可卖出。"
             ),
             max_buy_quantity=buy_quantity,
             invalidation_price=invalidation,

@@ -3,6 +3,7 @@
 """持仓监控的本地分析逻辑，不负责网络请求或 UI。"""
 
 from datetime import datetime
+import math
 
 from deep_loss_policy import (
     deep_loss_threshold_pct,
@@ -26,6 +27,68 @@ from volume_price import VolumePrice, tag as vp_tag
 
 
 _tactics = IntradayTactics()
+
+
+def _name_sort_key(value):
+    name = str(value or "")
+    try:
+        from pypinyin import lazy_pinyin
+        return tuple(lazy_pinyin(name))
+    except Exception:
+        pass
+    chinese_order = "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥"
+    if name and name[0] in chinese_order:
+        return (chinese_order.index(name[0]), name)
+    return (len(chinese_order), name)
+
+
+def highest_priority_action(results):
+    rows = []
+    for index, result in enumerate(results or []):
+        try:
+            quantity = float(result.get("quantity") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(quantity) or quantity <= 0:
+            continue
+        signal = str(result.get("signal") or "")
+        action = str(result.get("action") or "")
+        entry_setup = result.get("entry_setup") or {}
+        combined = " ".join((
+            signal,
+            action,
+            str(result.get("continuation_state") or ""),
+            str(result.get("entry_state") or ""),
+        ))
+        if "减仓风险" in signal:
+            priority = 0
+        elif any(word in combined for word in ("退出", "清仓", "减仓", "高位减仓")):
+            priority = 1
+        elif "趋势转弱" in combined:
+            priority = 2
+        elif "持有" in signal or "止盈" in signal:
+            priority = 3
+        elif (
+            "买入确认" in signal
+            or "买入观察" in signal
+            or bool(entry_setup.get("can_buy"))
+            or bool(result.get("entry_can_buy"))
+        ):
+            priority = 4
+        else:
+            priority = 5
+        display_name = str(result.get("name") or result.get("code") or "")
+        rows.append((
+            priority,
+            _name_sort_key(display_name),
+            display_name,
+            signal or action,
+            index,
+        ))
+    if not rows:
+        return None
+    _, _, name, decision, _ = min(rows, key=lambda row: (row[0], row[1], row[4]))
+    return f"最高优先级操作：{name}｜{decision}"
 
 def _add_note(price, quantity, total_capital, available_capital, initial_entry_pct, max_position_pct):
     add_qty = suggested_add_quantity(
@@ -376,6 +439,7 @@ def evaluate_position(position, technical, live_data, portfolio, fundamental_hea
         "entry_can_buy": entry_can_buy,
         "trade_permissions": trade_permissions,
         "trend_weak": trend_weak,
+        "ma5": technical.get("ma5"),
         "ma20": entry_info.get("ma20", technical.get("ma20")),
         "ma20_prev": entry_info.get("ma20_prev"),
         "closes_below_ma20": entry_info.get("closes_below_ma20", 0),

@@ -1,10 +1,12 @@
 from datetime import datetime, timedelta
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import threading
-from types import SimpleNamespace
+import time
+from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pandas as pd
 
@@ -12,6 +14,7 @@ from observation_alerts import ObservationEntryTracker
 from stock_menubar import StockMenuBar
 from tests.test_observation_alerts import observed_pool, quote, flow
 from tests.test_observation_pool import _bars
+from tests.test_intraday_divergence_policy import bar, rising_bars
 
 
 class ObservationAlertIntegrationTests(unittest.TestCase):
@@ -25,6 +28,7 @@ class ObservationAlertIntegrationTests(unittest.TestCase):
         self.app._observation_refresh_lock = threading.Lock()
         self.app._observation_entry_lock = threading.Lock()
         self.app._observation_entry_tracker = ObservationEntryTracker()
+        self.app._observation_entry_popup_retry = set()
         self.app._observation_entry_context_date = "2026-10-14"
         self.app._observation_entry_histories = {"sh600001": _bars("2026-10-13")}
         self.app._observation_entry_benchmark = _bars("2026-10-13")
@@ -32,10 +36,20 @@ class ObservationAlertIntegrationTests(unittest.TestCase):
         self.app._observation_entry_last_error = None
         self.app.log = lambda *args: None
         self.app._dispatch_to_main = lambda callback: callback()
+        self.app._observation_popup_timeout = 0.05
         self.notifications = []
         self.banners = []
         # 屏幕打断统一走告警对话框（旧置顶横幅 alert_popup 已废弃）
-        self.app._show_alert_dialog = lambda *args, **kwargs: self.banners.append(args)
+        def show_dialog(*args, **kwargs):
+            self.banners.append(args)
+            on_shown = kwargs.get("on_shown")
+            if on_shown:
+                on_shown()
+            on_finished = kwargs.get("on_finished")
+            if on_finished:
+                on_finished()
+
+        self.app._show_alert_dialog = show_dialog
         self.app._popup_should_show = lambda *args, **kwargs: True
 
     def run_round(self, minute, sent=True, stock_price=None):
@@ -51,8 +65,75 @@ class ObservationAlertIntegrationTests(unittest.TestCase):
 
         with patch.object(self.app, "get_stock_data", side_effect=get_quote), \
              patch("stock_menubar.fetch_stock_flow_snapshot", return_value=flow(now)), \
+             patch.object(self.app, "_build_observation_divergence_evidence", create=True, return_value=SimpleNamespace(
+                 complete=True,
+                 divergence_state="NORMAL_DIVERGENCE",
+                 divergence_confidence="HIGH",
+                 divergence_support_kind="MA20",
+                 divergence_support_price=11.0,
+                 divergence_reasons=("价格守住MA20",),
+             )), \
              patch.object(self.app, "_notify", side_effect=notify):
             self.app._check_observation_entry_alerts(now)
+
+    def test_divergence_evidence_fetches_15_30_60_and_uses_daily_position(self):
+        app = StockMenuBar.__new__(StockMenuBar)
+        calls = []
+        rows = {
+            15: [
+                bar("2026-10-20 10:30:00", 12.2, 12.35, 110),
+                bar("2026-10-20 10:45:00", 12.35, 12.25, 80),
+                bar("2026-10-20 11:00:00", 12.25, 12.3, 70),
+            ],
+            30: [
+                bar("2026-10-20 10:00:00", 12.0, 12.2, 220),
+                bar("2026-10-20 10:30:00", 12.2, 12.4, 240),
+                bar("2026-10-20 11:00:00", 12.4, 12.2, 90),
+            ],
+            60: rising_bars(60),
+        }
+
+        def fetch(_code, scale, _datalen, _now):
+            calls.append(scale)
+            return rows[scale]
+
+        app._intraday_bar_fetcher = fetch
+        with patch("stock_menubar.build_timeframe_evidence") as build:
+            build.return_value = SimpleNamespace(
+                complete=True,
+                divergence_state="NORMAL_DIVERGENCE",
+                divergence_support_kind="MA20",
+                divergence_support_price=11.0,
+            )
+            app._build_observation_divergence_evidence(
+                "sh600001", 12.3, _bars("2026-10-19"),
+                datetime(2026, 10, 20, 11, 1),
+            )
+        self.assertEqual(set(calls), {15, 30, 60})
+        self.assertIn(
+            build.call_args.kwargs["reference_support"],
+            {build.call_args.kwargs["ma5"], build.call_args.kwargs["ma20"]},
+        )
+
+    def test_bias_uses_ma20_and_selects_ma5_for_extended_mid_position(self):
+        app = StockMenuBar.__new__(StockMenuBar)
+        history = []
+        for index in range(30):
+            date = (datetime(2026, 9, 1) + timedelta(days=index)).strftime("%Y-%m-%d")
+            history.append({
+                "date": date, "open": 9.5, "high": 12.0, "low": 8.0,
+                "close": 9.5, "volume": 100,
+            })
+        app._intraday_bar_fetcher = lambda _code, _scale, _length, _now: []
+        with patch("stock_menubar.build_timeframe_evidence") as build:
+            build.return_value = SimpleNamespace(complete=True)
+            app._build_observation_divergence_evidence(
+                "sh600001", 10.5, history, datetime(2026, 10, 20, 11)
+            )
+        kwargs = build.call_args.kwargs
+        self.assertGreaterEqual(kwargs["bias_pct"], 8)
+        self.assertEqual(kwargs["price_location"], "MID")
+        self.assertEqual(kwargs["reference_support"], kwargs["ma5"])
 
     def test_limit_stock_stays_observed_and_notifies_only_after_new_confirmation(self):
         with patch('observation_alerts.evaluate', return_value=SimpleNamespace(
@@ -83,15 +164,139 @@ class ObservationAlertIntegrationTests(unittest.TestCase):
         self.assertIn("资金", self.notifications[0][0][2])
         self.assertIn("最近买点提醒", (Path(self.directory.name) / "_screen_observation.txt").read_text())
 
-    def test_failed_delivery_can_retry_and_is_not_marked_as_sent(self):
+    def test_popup_is_delivered_even_when_system_notification_fails(self):
         self.run_round(0)
         self.run_round(1)
         self.run_round(2, sent=False)
-        self.assertNotIn("last_entry_alert", self.app.observation_pool.records["sh600001"])
-        self.assertEqual(len(self.banners), 0)
-        self.run_round(3)
-        self.assertEqual(len(self.notifications), 2)
         self.assertIn("last_entry_alert", self.app.observation_pool.records["sh600001"])
+        self.assertEqual(len(self.banners), 1)
+        self.assertEqual(len(self.notifications), 1)
+
+    def test_popup_dispatch_failure_is_retried_before_system_notification(self):
+        self.run_round(0)
+        self.run_round(1)
+        with patch.object(self.app, "_dispatch_to_main", side_effect=RuntimeError("main unavailable")):
+            self.run_round(2)
+        receipt = self.app.observation_pool.records["sh600001"]["last_entry_alert"]
+        self.assertEqual(receipt["delivery_status"], "pending")
+        self.assertEqual(self.notifications, [])
+        self.run_round(3)
+        receipt = self.app.observation_pool.records["sh600001"]["last_entry_alert"]
+        self.assertEqual(receipt["delivery_status"], "sent")
+        self.assertEqual(len(self.banners), 1)
+        self.assertEqual(len(self.notifications), 1)
+
+    def test_async_popup_creation_failure_does_not_notify_or_mark_sent(self):
+        self.run_round(0)
+        self.run_round(1)
+        with patch.object(
+            self.app, "_show_alert_dialog",
+            side_effect=RuntimeError("NSAlert creation failed"),
+        ):
+            self.run_round(2)
+        receipt = self.app.observation_pool.records["sh600001"]["last_entry_alert"]
+        self.assertEqual(receipt["delivery_status"], "pending")
+        self.assertEqual(self.notifications, [])
+        self.assertEqual(self.banners, [])
+
+    def test_popup_confirmation_waits_for_modal_execution(self):
+        events = []
+
+        class FakeAlert:
+            @classmethod
+            def alloc(cls):
+                return cls()
+
+            def init(self):
+                return self
+
+            def setMessageText_(self, _value):
+                pass
+
+            def setInformativeText_(self, _value):
+                pass
+
+            def setAlertStyle_(self, _value):
+                pass
+
+            def addButtonWithTitle_(self, _value):
+                pass
+
+            def runModal(self):
+                events.append("modal")
+
+        appkit = ModuleType("AppKit")
+        appkit.NSAlert = FakeAlert
+        appkit.NSAlertStyleCritical = 1
+        appkit.NSAlertStyleInformational = 2
+        appkit.NSAlertStyleWarning = 3
+        self.app._run_on_main_once = lambda fn, tag=None: fn()
+        with patch.dict(sys.modules, {"AppKit": appkit}):
+            StockMenuBar._show_alert_dialog(
+                self.app,
+                "买点确认", "测试", "正文", "info",
+                on_shown=lambda: events.append("shown"),
+                on_finished=lambda: events.append("finished"),
+            )
+        self.assertEqual(events, ["shown", "modal", "finished"])
+
+    def test_modal_block_longer_than_schedule_timeout_still_counts_as_delivered(self):
+        self.app._observation_popup_timeout = 0.01
+
+        def blocking_popup(_alert, on_shown=None, on_finished=None, on_failed=None):
+            on_shown()
+            time.sleep(0.05)
+            on_finished()
+
+        with patch.object(self.app, "_show_observation_entry_popup", side_effect=blocking_popup):
+            self.assertTrue(self.app._deliver_observation_entry_popup({
+                "title": "买点确认", "subtitle": "测试", "body": "正文",
+            }))
+
+    def test_modal_failure_after_ready_does_not_block_retry(self):
+        self.app._observation_popup_timeout = 0.01
+
+        def failing_popup(_alert, on_shown=None, on_finished=None, on_failed=None):
+            on_shown()
+            on_failed(RuntimeError("modal failed"))
+
+        with patch.object(self.app, "_show_observation_entry_popup", side_effect=failing_popup):
+            self.assertFalse(self.app._deliver_observation_entry_popup({
+                "title": "买点确认", "subtitle": "测试", "body": "正文",
+            }))
+
+    def test_persisted_pending_without_in_process_retry_is_not_replayed(self):
+        self.run_round(0)
+        self.run_round(1)
+        with patch.object(self.app, "_deliver_observation_entry_popup", return_value=False):
+            self.run_round(2)
+        self.app._observation_entry_popup_retry.clear()
+        self.run_round(3)
+        self.assertEqual(self.banners, [])
+        self.assertEqual(self.notifications, [])
+
+    def test_candidate_alert_requires_normal_divergence(self):
+        for minute in (0, 1, 2):
+            now = self.now + timedelta(minutes=minute)
+
+            def get_quote(code):
+                return quote(now, 11.3 if code == "sh000001" else 11.15)
+
+            with patch.object(self.app, "get_stock_data", side_effect=get_quote), \
+                 patch("stock_menubar.fetch_stock_flow_snapshot", return_value=flow(now)), \
+                 patch.object(self.app, "_build_observation_divergence_evidence", return_value=SimpleNamespace(
+                     complete=True,
+                     divergence_state="BREAKDOWN_RISK",
+                     divergence_confidence="MEDIUM",
+                     divergence_support_kind="MA20",
+                     divergence_support_price=11.0,
+                     divergence_reasons=("跌破MA20",),
+                 )), \
+                 patch.object(self.app, "_notify") as notify:
+                self.app._check_observation_entry_alerts(now)
+        notify.assert_not_called()
+        self.assertEqual(self.notifications, [])
+        self.assertEqual(self.banners, [])
 
     def test_closed_session_does_not_fetch_or_send_and_resets_streak(self):
         with patch.object(self.app, "get_stock_data", side_effect=AssertionError("must not fetch after close")):
@@ -122,13 +327,13 @@ class ObservationAlertIntegrationTests(unittest.TestCase):
                 self.run_round(minute)
         self.assertEqual(len(self.notifications), 1)
 
-    def test_buy_alert_does_not_replace_an_existing_risk_banner(self):
-        # 刚弹过风险对话框（冷却窗口内）：观察提醒不打断
+    def test_buy_alert_popup_is_required_and_ignores_general_cooldown(self):
+        # 刚弹过风险对话框也要展示买点确认，保证非持仓候选的确认弹框必达。
         self.app._popup_should_show = lambda *args, **kwargs: False
         for minute in (0, 1, 2):
             self.run_round(minute)
         self.assertEqual(len(self.notifications), 1)
-        self.assertEqual(len(self.banners), 0)
+        self.assertEqual(len(self.banners), 1)
 
     def test_scheduler_throttles_checks_and_does_not_run_during_lunch(self):
         class InlineThread:
@@ -147,11 +352,12 @@ class ObservationAlertIntegrationTests(unittest.TestCase):
             self.app._maybe_check_observation_entries(self.now.replace(hour=12))
         self.assertEqual(len(checks), 2)
 
-    def test_persist_failure_is_visible_without_repeating_successful_delivery(self):
+    def test_receipt_write_failure_defers_delivery_until_storage_recovers(self):
         self.run_round(0)
         self.run_round(1)
         with patch.object(self.app.observation_pool, "_save", side_effect=OSError("disk full")):
             self.run_round(2)
         self.assertIn("disk full", self.app._observation_entry_last_error)
+        self.assertEqual(self.notifications, [])
         self.run_round(3)
         self.assertEqual(len(self.notifications), 1)

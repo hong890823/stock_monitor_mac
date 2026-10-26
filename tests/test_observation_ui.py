@@ -43,6 +43,12 @@ class ObservationUiTests(unittest.TestCase):
         self.assertEqual(result["buy_count"], 0)
         self.assertTrue(result["badges"]["sh600001"].startswith("🟡"))
 
+    def test_pending_popup_is_not_shown_as_successful_buy_alert(self):
+        item = record(alert=True)
+        item["last_entry_alert"]["delivery_status"] = "pending"
+        result = view(item)
+        self.assertEqual(result["buy_count"], 0)
+
     def test_exited_or_pending_stocks_are_not_highlighted_as_buy_points(self):
         for status in ("eliminated", "expired", "ready"):
             item = record(status=status, alert=True)
@@ -80,6 +86,22 @@ class ObservationUiTests(unittest.TestCase):
         self.assertEqual(indicator_color(title), "gray")
         self.assertEqual(indicator_color(result["badges"]["sh600002"]), "blue")
         self.assertEqual(indicator_color("⚪【观察中】测试 | 10.00"), "gray")
+
+    def test_candidate_score_breakdown_uses_real_component_points(self):
+        stock = {
+            "code": "sh600001",
+            "technical_assessment": {"technical_score": 72},
+            "technical_trend_snapshot": {"weekly_trend": "上行", "monthly_trend": "震荡"},
+            "candidate_composite_score": 68,
+            "candidate_score_breakdown": {
+                "technical_points": 25,
+                "sector_points": 28,
+                "role_points": 10,
+                "confidence_points": 5,
+            },
+        }
+        title = decorate_stock("测试", stock, view(record()))
+        self.assertIn("候选 68/100（技25/35 主28/35 角10/20 信5/10）", title)
 
     def test_missing_or_corrupt_pool_is_explicit_and_never_highlights(self):
         self.assertEqual(build_observation_view(None, NOW)["focus_lines"], [])

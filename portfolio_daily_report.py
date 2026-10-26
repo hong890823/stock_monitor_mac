@@ -22,9 +22,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
 import json
 import math
+from datetime import datetime, time
 from typing import Any, Dict, List, Optional
 
 from deep_loss_policy import (
@@ -45,6 +47,7 @@ from market_evidence import (
 from continuation_hold_policy import format_continuation_hold_info
 from strong_continuation_policy import format_strong_risk
 from trade_action_guard import guard_actionable_copy
+from portfolio_analysis import highest_priority_action
 
 # ── 口径常量 ──────────────────────────────────────────────
 
@@ -182,13 +185,50 @@ def _ceil_half(n: int) -> int:
 
 # ── 盈亏（从 stock_menubar._build_daily_pnl 抽出，语义不变）──
 
-def compute_pnl(positions, quotes) -> Dict[str, Any]:
+def _quote_is_fresh(live: Mapping[str, Any], as_of: Optional[datetime]) -> bool:
+    if as_of is None:
+        return True
+    quote_date = str(live.get("date") or "")[:10]
+    if not quote_date:
+        return True
+    if quote_date != as_of.date().isoformat():
+        return False
+
+    quote_time = str(live.get("time") or "")[:8]
+    if not quote_time:
+        return True
+    try:
+        quote_at = datetime.combine(
+            as_of.date(),
+            time.fromisoformat(quote_time),
+        )
+    except ValueError:
+        return False
+
+    if quote_at > as_of.replace(tzinfo=None):
+        return False
+    age_seconds = (as_of.replace(tzinfo=None) - quote_at).total_seconds()
+    now_time = as_of.time()
+    if time(11, 30) <= now_time < time(13, 0):
+        return quote_at.time() >= time(11, 30)
+    if now_time >= time(15, 0):
+        return quote_at.time() >= time(15, 0)
+    if now_time >= time(13, 0):
+        return quote_at.time() >= time(13, 0) and age_seconds <= 300
+    return age_seconds <= 300
+
+
+def compute_pnl(
+    positions,
+    quotes,
+    as_of: Optional[datetime] = None,
+) -> Dict[str, Any]:
     """持仓今日盈亏（相对昨收）与浮动盈亏（相对成本）。
 
     口径：
     - 只统计实际持仓（quantity>0）；观察股数量填 0，不参与盈亏。
-    - 缺行情的票不计入合计与 day_base，单独计数 —— 被当成 0 盈亏静默加总，
-      合计会偏低，比显示「--」更糟。
+    - 缺行情或行情过期的票不计入合计与 day_base，单独计数；存在缺口时合计返回
+      None，避免把部分组合的旧数或小计当成完整盈亏。
     - 成本为 0（未填）时不算浮动盈亏，避免把市值当成利润。
     - day_base = Σ(q×prev_close)，与 today_total 是同一集合，是组合涨跌幅的分母。
     """
@@ -211,7 +251,7 @@ def compute_pnl(positions, quotes) -> Dict[str, Any]:
         live = (quotes or {}).get(code) or {}
         price = _safe_float(live.get("price"), 0.0)
         prev_close = _safe_float(live.get("prev_close"), 0.0)
-        if price <= 0 or prev_close <= 0:
+        if price <= 0 or prev_close <= 0 or not _quote_is_fresh(live, as_of):
             rows.append({
                 "code": code, "name": name, "quantity": quantity, "cost": cost,
                 "price": 0.0, "prev_close": 0.0, "pct": None,
@@ -235,10 +275,11 @@ def compute_pnl(positions, quotes) -> Dict[str, Any]:
             float_total += floating
             float_ready = True
 
+    complete = missing == 0
     return {
         "rows": rows,
-        "today_total": today_total,
-        "float_total": float_total if float_ready else None,
+        "today_total": today_total if complete else None,
+        "float_total": float_total if complete and float_ready else None,
         "day_base": day_base,
         "missing": missing,
         "watched_only": watched_only,
@@ -913,6 +954,7 @@ def build_overview(results, pnl, market) -> Dict[str, Any]:
             "float_total": pnl.get("float_total"),
             "day_base": pnl.get("day_base"),
             "today_pct": portfolio_pct,
+            "missing": pnl.get("missing"),
             "winners": winners, "losers": losers, "flat": flat,
             "sum_abs_today": sum_abs_today,
             "top_drag": top_drag, "top_boost": top_boost,
@@ -950,6 +992,7 @@ def build_overview(results, pnl, market) -> Dict[str, Any]:
         "actions": build_actions(results, pnl),
         "cautions": [],
     }
+    overview["highest_priority_action"] = highest_priority_action(results)
     overview["cautions"] = build_cautions(overview)
     overview["conclusion"] = build_conclusion(overview)
     return overview
@@ -1335,6 +1378,9 @@ def format_daily_report(
         f"持仓 {n} 只｜观察 {overview.get('n_watched', 0)} 只｜"
         f"缺行情 {overview.get('n_missing', 0)} 只",
     ]
+    highest = overview.get("highest_priority_action") or highest_priority_action(results)
+    if highest:
+        lines.extend(["", "今日要点", f"  {highest}"])
 
     market_context = format_market_context_section(overview)
     if market_context:
@@ -1446,6 +1492,8 @@ def format_daily_report(
     lines.extend([""])
     lines.extend(format_addition_section(addition, evaluations, meta))
     lines.extend(["", "五、优先处理"])
+    if highest:
+        lines.append(f"  {highest}")
     if not actions:
         lines.append("  无需处理的持仓（观察股或缺行情不进清单）。")
     else:
@@ -1715,6 +1763,8 @@ def menu_title(overview, meta) -> str:
     if n <= 0:
         return "📦 持仓信息  （未配置持仓）"
     today_pct = p.get("today_pct")
+    if p.get("today_total") is None:
+        return "📦 持仓信息  行情不足"
     total = _fmt_amount(p.get("today_total"))
     pct_text = f"｜{today_pct:+.2f}%" if today_pct is not None else ""
     return f"📦 持仓信息  {total}{pct_text}"
@@ -1751,14 +1801,21 @@ def format_menu_summary(overview, meta) -> List[str]:
     risk_break = int(t.get("risk_break") or 0)
     deep_loss = int(t.get("deep_loss") or 0)
     cross = int(t.get("deep_and_break") or 0)
+    missing = int(p.get("missing") or 0)
     if risk_break == 0 and deep_loss == 0:
         lines.append("无破位/深套风险，维持观察")
     else:
         lines.append(
             f"⚠ 破位 {risk_break}｜深套 {deep_loss}"
             + (f"（交叉 {cross}）" if cross else "")
-            + f"｜浮亏 {_fmt_wan(p.get('float_total') or 0)}"
+            + (
+                f"｜浮亏 {_fmt_wan(p.get('float_total'))}"
+                if p.get("float_total") is not None
+                else "｜浮亏 数据不足"
+            )
         )
+    if missing:
+        lines.append(f"⚠ 缺行情或行情过期 {missing} 只，盈亏未按旧数显示")
 
     for index, item in enumerate(actions[:2]):
         prefix = "先处理" if index == 0 else "其次"

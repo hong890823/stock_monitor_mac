@@ -79,13 +79,36 @@ class IntradayNotificationTests(unittest.TestCase):
         subject._send_portfolio_notification(result)
 
         subject._notify.assert_any_call(
-            "⚠️ 中天科技 跌破支撑",
+            "⚠️ 中天科技 破位风险观察",
             "现价 30.00",
-            "风险观察：等待连续两根新鲜15分钟K线及历史风险级别确认，今日不作卖出处置。",
+            "风险观察：破位待确认，现在不卖。",
         )
         logs = "\n".join(call.args[0] for call in subject.log.call_args_list)
         self.assertIn("支撑30.50｜反抽不站回减约600股", logs)
         self.assertIn("完整策略说明", logs)
+
+    def test_state_risk_title_matches_no_sell_body(self):
+        """未达到卖出处置时，标题不能继续叫「减仓风险」。"""
+        subject = object.__new__(StockMenuBar)
+        subject._portfolio_signals = {}
+        subject._notify = Mock()
+        subject.log = Mock()
+
+        subject._send_portfolio_notification({
+            "code": "sh600522",
+            "name": "中天科技",
+            "price": 30.0,
+            "signal": "减仓风险",
+            "quantity": 2000,
+            "sellable_quantity": 2000,
+            "trade_date": "2026-10-23",
+        })
+
+        subject._notify.assert_called_once_with(
+            "⚠️ 中天科技·破位风险观察",
+            "现价 30.00",
+            "风险观察：破位待确认，现在不卖。",
+        )
 
     def test_portfolio_state_notification_cannot_bypass_guard(self):
         subject = object.__new__(StockMenuBar)
@@ -104,7 +127,7 @@ class IntradayNotificationTests(unittest.TestCase):
         })
 
         subject._notify.assert_called_once_with(
-            "📦 中天科技·冲高做T",
+            "🔎 中天科技·条件观察",
             "现价 30.00",
             "仅观察：双周期条件或当日可卖批次不足，不做T、不执行减仓或波段操作。",
         )
@@ -146,6 +169,7 @@ class IntradayNotificationTests(unittest.TestCase):
         )
 
         self.assertEqual(signal.signal_type, IntradaySignalType.T_HOLD_LEADER)
+        self.assertEqual(signal.title, "📈 中天科技 龙头封板｜暂缓做T")
         body = signal.notification_body
         self.assertNotIn("\n", body)
         self.assertLessEqual(len(body), 36)

@@ -80,6 +80,8 @@ class DailyReportMenuTests(unittest.TestCase):
     def _render(self, results, positions, quotes, index_pct=-1.0, mode="final"):
         app = StockMenuBar.__new__(StockMenuBar)   # 不跑 __init__，避免拉起 AppKit
         app._portfolio_info_menu_item = _FakeMenuItem("📦 持仓信息")
+        app.portfolio = {"positions": positions}
+        app.stock_data = dict(quotes)
         pnl = compute_pnl(positions, quotes)
         overview = build_overview(results, pnl, {"index_pct": index_pct})
         app._last_daily_report = {
@@ -123,6 +125,100 @@ class DailyReportMenuTests(unittest.TestCase):
         self.assertIn("+100", item.title)
         self.assertIn("+10.00%", item.title)
 
+    def test_menu_pnl_uses_live_quotes_not_cached_report_snapshot(self):
+        """菜单金额随行情刷新，不能一直显示半小时报告快照的旧数。"""
+        positions = [pos(quantity=100, cost=10)]
+        cached_quotes = {"sh600118": quote(11, 10)}
+        live_quotes = {"sh600118": quote(12, 10)}
+
+        item = self._render(
+            [result(quantity=100, cost=10, price=11)],
+            positions,
+            cached_quotes,
+        )
+        app = StockMenuBar.__new__(StockMenuBar)
+        app._portfolio_info_menu_item = item
+        app.portfolio = {"positions": positions}
+        app.stock_data = live_quotes
+        app._last_daily_report = {
+            "overview": build_overview(
+                [result(quantity=100, cost=10, price=11)],
+                compute_pnl(positions, cached_quotes),
+                {"index_pct": -1.0},
+            ),
+            "meta": {"mode": "final", "generated_at": "2026-10-23 14:03",
+                     "quote_date": "2026-10-23"},
+            "text": "…",
+        }
+
+        with mock.patch.object(stock_menubar, "rumps", _FakeRumps):
+            app._update_daily_report_menu()
+
+        self.assertIn("+200", app._portfolio_info_menu_item.title)
+        self.assertIn("+20.00%", app._portfolio_info_menu_item.title)
+
+    def test_stale_quote_is_not_shown_as_current_pnl(self):
+        """行情时间明显过期时宁可显示数据不足，也不显示旧盈亏。"""
+        positions = [pos(quantity=100, cost=10)]
+        stale_quote = quote(11, 10)
+        stale_quote.update({
+            "date": "2026-10-23",
+            "time": "13:23:00",
+        })
+        app = StockMenuBar.__new__(StockMenuBar)
+        app._portfolio_info_menu_item = _FakeMenuItem("📦 持仓信息")
+        app.portfolio = {"positions": positions}
+        app.stock_data = {"sh600118": stale_quote}
+        app._last_daily_report = {
+            "overview": build_overview(
+                [result(quantity=100, cost=10)],
+                compute_pnl(positions, {"sh600118": stale_quote}),
+                {"index_pct": -1.0},
+            ),
+            "meta": {"mode": "盘中", "generated_at": "2026-10-23 14:28",
+                     "quote_date": "2026-10-23"},
+            "text": "…",
+        }
+
+        with mock.patch.object(
+            stock_menubar,
+            "datetime",
+            mock.Mock(now=mock.Mock(return_value=datetime(2026, 10, 23, 14, 28))),
+        ), mock.patch.object(stock_menubar, "rumps", _FakeRumps):
+            app._update_daily_report_menu()
+
+        self.assertNotIn("+100", app._portfolio_info_menu_item.title)
+        self.assertIn("行情不足", app._portfolio_info_menu_item.title)
+
+    def test_pnl_quote_refresh_uses_batch_quotes_when_full_fetch_is_blocked(self):
+        """持仓盈亏行情不能被逐股慢请求拖住，批量快照要能独立更新。"""
+        positions = [pos(quantity=100, cost=10)]
+        app = StockMenuBar.__new__(StockMenuBar)
+        app.portfolio = {"positions": positions}
+        app.stock_data = {"sh600118": quote(11, 10)}
+        app._pnl_quote_refresh_lock = threading.Lock()
+        app._sina_batch_quote = mock.Mock(return_value=[{
+            "code": "sh600118",
+            "name": "中国卫星",
+            "price": 12.0,
+            "prev": 10.0,
+            "pct": 20.0,
+            "date": "2026-10-23",
+            "time": "14:36:00",
+        }])
+        app._dispatch_to_main = mock.Mock()
+
+        app._refresh_pnl_quote_cache()
+
+        pnl = compute_pnl(
+            positions,
+            app.stock_data,
+            as_of=datetime(2026, 10, 23, 14, 36, 10),
+        )
+        self.assertAlmostEqual(pnl["today_total"], 200.0)
+        self.assertEqual(app.stock_data["sh600118"]["prev_close"], 10.0)
+        app._dispatch_to_main.assert_called_once()
+
     def test_info_lines_respect_budget(self):
         results = [result(code=f"c{i}", name=f"股{i}", cost=100, price=50, atr_pct=4.2,
                           signal="减仓风险") for i in range(8)]
@@ -135,16 +231,23 @@ class DailyReportMenuTests(unittest.TestCase):
                 and c.title.strip()]
         self.assertLessEqual(len(info), MENU_SUMMARY_MAX_LINES)
 
-    def test_no_cache_state_has_open_action_and_hint(self):
+    def test_no_cache_state_shows_live_pnl_without_waiting_for_report(self):
+        """重启后报告缓存为空也必须能显示实时盈亏，不能卡在半小时槽位提示。"""
         app = StockMenuBar.__new__(StockMenuBar)
         app._portfolio_info_menu_item = _FakeMenuItem("📦 持仓信息")
+        app.portfolio = {"positions": [pos(quantity=100, cost=10)]}
+        app.stock_data = {"sh600118": quote(12, 10)}
         app._last_daily_report = None
         with mock.patch.object(stock_menubar, "rumps", _FakeRumps):
             app._update_daily_report_menu()
+
+        self.assertIn("+200", app._portfolio_info_menu_item.title)
+        self.assertIn("+20.00%", app._portfolio_info_menu_item.title)
         titles = [c.title for c in app._portfolio_info_menu_item.children
                   if isinstance(c, _FakeMenuItem)]
         self.assertEqual(titles[0], "📄 打开完整报告")
-        self.assertTrue(any("等待" in t for t in titles))
+        self.assertTrue(any("技术报告" in t for t in titles))
+        self.assertFalse(any("等待盘中刷新槽位" in t for t in titles))
 
     def test_padding_row_present_for_stable_menu_width(self):
         item = self._one_holding()

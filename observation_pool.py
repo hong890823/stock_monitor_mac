@@ -13,6 +13,7 @@ from continuation_hold_policy import (
     continuation_hold_to_dict,
     format_continuation_hold_info,
 )
+from candidate_ranking_policy import CandidateRankingPolicy
 from candidate_state_policy import (
     CandidateReviewInput,
     CandidateState,
@@ -31,7 +32,11 @@ import tempfile
 from entry_structure import Ma20Slope, VolumeState, compute_entry_input, evaluate
 from high_position_policy import HighPositionInput, assess_high_position, high_position_to_dict
 from promotion_environment_policy import PromotionEnvironmentInput, evaluate_environment
-from observation_ui import build_observation_view, decorate_stock
+from observation_ui import (
+    _candidate_sort_key,
+    build_observation_view,
+    decorate_stock,
+)
 from strong_continuation_policy import (
     StrongContinuationInput,
     assess_strong_continuation,
@@ -42,6 +47,8 @@ from trend_assessment import (
     build_trade_permissions,
     trend_assessment_to_dict,
 )
+from technical_assessment import TechnicalAssessmentPolicy
+from multi_timeframe_trend import evaluate as evaluate_multi_timeframe
 
 import pandas as pd
 
@@ -77,7 +84,7 @@ class ObservationPool:
     }
     SOURCE_LABELS = {
         "strict": "严格", "relaxed": "宽松", "five_confirmed": "513确认",
-        "five_waiting": "513观察", "strong": "强势延续",
+        "five_waiting": "513观察", "strong": "强势延续", "limit": "涨停池",
     }
     def __init__(self, state_path=None):
         self.state_path = Path(state_path) if state_path else None
@@ -137,6 +144,7 @@ class ObservationPool:
             "last_confirmation_at": None,
             "confirmation_started_at": None,
             "limit_streak": None,
+            "open_count": None,
             "seal_quality_score": None,
             "seal_quality_coverage_pct": None,
             "data_coverage": None,
@@ -155,6 +163,12 @@ class ObservationPool:
             "environment_evidence": [],
             "environment_gate_reason": None,
             "_environment_blocked": False,
+            "technical_assessment": None,
+            "technical_trend_snapshot": None,
+            "mainline_evidence": None,
+            "candidate_role_evidence": None,
+            "candidate_score_breakdown": None,
+            "candidate_composite_score": None,
         }
         for key, value in defaults.items():
             normalized.setdefault(key, value)
@@ -210,6 +224,7 @@ class ObservationPool:
             "entry_destination": ObservationPool.STRATEGY_DESTINATIONS[strategy],
             "confirmation_rounds": 0, "last_confirmation_at": None,
             "confirmation_started_at": None, "limit_streak": hit.get("limit_streak"),
+            "open_count": hit.get("open_count"),
             "seal_quality_score": hit.get("seal_quality_score"),
             "seal_quality_coverage_pct": hit.get("seal_quality_coverage_pct"),
             "data_coverage": hit.get("data_coverage"),
@@ -228,7 +243,17 @@ class ObservationPool:
         }
 
     @staticmethod
-    def _assess(bars, benchmark, strong_candidate=False):
+    def _assess(
+        bars,
+        benchmark,
+        strong_candidate=False,
+        *,
+        technical_assessment=None,
+        technical_trend_snapshot=None,
+        mainline_evidence=None,
+        candidate_role_evidence=None,
+    ):
+        snapshot_provided = technical_trend_snapshot is not None
         date = bars[-1]["date"]
         market = [bar for bar in benchmark if bar["date"] <= date]
         benchmark_ok = None
@@ -310,7 +335,7 @@ class ObservationPool:
         ma10 = sum(bar["close"] for bar in bars[-10:]) / 10
         ma20 = sum(bar["close"] for bar in bars[-20:]) / 20
         ma20_prev = sum(bar["close"] for bar in bars[-21:-1]) / 20
-        bias_pct = (bars[-1]["close"] - ma5) / ma5 * 100 if ma5 else 0.0
+        bias_pct = (bars[-1]["close"] - ma20) / ma20 * 100 if ma20 else 0.0
         breakout_reference = max(bar["close"] for bar in bars[:-5]) if len(bars) > 5 else None
         recent_lows = [bar["low"] for bar in bars[-3:]]
         previous_lows = [bar["low"] for bar in bars[-6:-3]]
@@ -353,6 +378,92 @@ class ObservationPool:
             and strong_result.eligible_candidate
             and high_result.state.value not in {"高位派发风险", "二波候选"}
         )
+        trend_info = trend_assessment_to_dict(trend_result)
+        multi_trend = None
+        try:
+            multi_trend = evaluate_multi_timeframe(pd.DataFrame(bars), date)
+        except (TypeError, ValueError, KeyError):
+            multi_trend = None
+        technical_input = {
+            "price": bars[-1]["close"],
+            "price_change": (
+                (bars[-1]["close"] / bars[-2]["close"] - 1) * 100
+                if len(bars) >= 2 and bars[-2]["close"] else 0
+            ),
+            "ma5": ma5,
+            "ma10": ma10,
+            "ma20": ma20,
+            "ma60": sum(bar["close"] for bar in bars[-60:]) / min(60, len(bars)),
+            "support": min(bar["low"] for bar in bars[-20:]),
+            "resistance": max(bar["high"] for bar in bars[-20:]),
+            "rsi": None,
+            "macd": {},
+            "kdj": {},
+            "volume_ratio": volume_ratio,
+            "volume_price_signal": "",
+            "price_position": {"location_key": price_location},
+            "volatility": {"atr": sum(true_ranges) / len(true_ranges) if true_ranges else None},
+            "entry_structure": {
+                "trend_assessment": trend_info,
+                "trend_weak": entry.trend_weak,
+            },
+        }
+        if technical_assessment is None:
+            try:
+                technical_assessment = asdict(TechnicalAssessmentPolicy.evaluate(
+                    technical_input,
+                    (
+                        ObservationPool._trend_value(technical_trend_snapshot, "weekly_trend")
+                        if snapshot_provided
+                        else multi_trend.week_trend
+                    ) if multi_trend is not None or snapshot_provided else None,
+                    (
+                        ObservationPool._trend_value(technical_trend_snapshot, "monthly_trend")
+                        if snapshot_provided
+                        else multi_trend.month_trend
+                    ) if multi_trend is not None or snapshot_provided else None,
+                ))
+            except (TypeError, ValueError, KeyError):
+                technical_assessment = None
+        if technical_trend_snapshot is None and technical_assessment is not None:
+            technical_trend_snapshot = {
+                "code": "", "name": "", "as_of": date,
+                "technical_score": technical_assessment.get("technical_score", 0),
+                "trend_points": technical_assessment.get("trend_points", 0),
+                "structure_points": technical_assessment.get("structure_points", 0),
+                "momentum_points": technical_assessment.get("momentum_points", 0),
+                "risk_points": technical_assessment.get("risk_points", 0),
+                "weekly_trend": (
+                    multi_trend.week_trend.value
+                    if multi_trend is not None else "MISSING"
+                ),
+                "monthly_trend": (
+                    multi_trend.month_trend.value
+                    if multi_trend is not None else "MISSING"
+                ),
+                "trend_weak": bool(technical_assessment.get("trend_weak", False)),
+                "allows_add_position": bool(technical_assessment.get("allows_add_position", False)),
+                "primary_advice": technical_assessment.get("primary_advice", ""),
+                "advice_reason": technical_assessment.get("reason", ""),
+                "_generated": True,
+            }
+        elif technical_trend_snapshot is not None:
+            technical_trend_snapshot = dict(technical_trend_snapshot)
+            technical_trend_snapshot.setdefault("weekly_trend", "MISSING")
+            technical_trend_snapshot.setdefault("monthly_trend", "MISSING")
+        mainline_info = (
+            dict(mainline_evidence)
+            if isinstance(mainline_evidence, dict)
+            else mainline_evidence.to_dict()
+            if hasattr(mainline_evidence, "to_dict")
+            else {}
+        )
+        ranking_evidence = dict(candidate_role_evidence or {})
+        ranking = CandidateRankingPolicy.score(
+            technical_score=(technical_assessment or {}).get("technical_score", 0),
+            mainline=mainline_info,
+            **ranking_evidence,
+        )
         score = sum((entry.ma20_slope == Ma20Slope.UP, entry.volume_state == VolumeState.SHRINK,
                      entry.can_buy, benchmark_ok is True))
         reason = "；".join(filter(None, (
@@ -361,7 +472,23 @@ class ObservationPool:
             "；".join(entry.blockers or entry.reasons) or entry.state_label,
             "；".join(strong_result.reasons or strong_result.blockers),
             format_continuation_hold_info(hold_info),
+            (technical_assessment or {}).get("reason"),
+            mainline_info.get("reason"),
         )))
+        technical_level = str((technical_assessment or {}).get("level") or "")
+        snapshot_trends = {
+            str((technical_trend_snapshot or {}).get("weekly_trend") or "MISSING").upper(),
+            str((technical_trend_snapshot or {}).get("monthly_trend") or "MISSING").upper(),
+        }
+        if technical_level == "风险优先":
+            can_enter = False
+            reason = "风险优先：统一技术评估已触发风险门控；" + reason
+        if bool((technical_assessment or {}).get("trend_weak")):
+            can_enter = False
+            reason = "趋势转弱：禁止候选晋级；" + reason
+        if snapshot_provided and "MISSING" in snapshot_trends:
+            can_enter = False
+            reason = "数据不足，等待完整周期；" + reason
         if benchmark_ok is None:
             reason = "大盘同日完整日线暂缺，等待复核；" + reason
         return {"date": date, "price": bars[-1]["close"], "score": score,
@@ -387,7 +514,24 @@ class ObservationPool:
                     "blockers": list(permissions.blockers),
                 },
                 "trend_mode": trend_result.conflict.name,
-                "missing_data": list(trend_result.missing_data) + list(high_result.missing_data)}
+                "missing_data": list(trend_result.missing_data) + list(high_result.missing_data),
+                "technical_assessment": technical_assessment,
+                "technical_trend_snapshot": technical_trend_snapshot,
+                "mainline_evidence": mainline_info,
+                "candidate_role_evidence": dict(ranking_evidence),
+                "candidate_score_breakdown": ranking.breakdown.to_dict(),
+                "candidate_composite_score": ranking.breakdown.total,
+            }
+
+    @staticmethod
+    def _trend_value(snapshot, key):
+        from multi_timeframe_trend import PeriodTrend
+        value = (snapshot or {}).get(key, "MISSING")
+        value = getattr(value, "value", value)
+        try:
+            return PeriodTrend(str(value).upper())
+        except (TypeError, ValueError):
+            return PeriodTrend.MISSING
 
     @staticmethod
     def required_confirmation_rounds(limit_streak):
@@ -505,7 +649,9 @@ class ObservationPool:
             "can_enter", "benchmark_ok", "trend_assessment", "high_position",
             "trade_permissions", "trend_mode", "missing_data", "strong_continuation",
             "strong_state", "risk_line", "risk_price", "strong_risk_confirmed",
-            "continuation_hold",
+            "continuation_hold", "technical_assessment", "technical_trend_snapshot",
+            "mainline_evidence", "candidate_role_evidence", "candidate_score_breakdown",
+            "candidate_composite_score",
         ) if key in latest})
         record["last_reviewed_date"] = latest["date"]
         record["observation_days"] = len(history)
@@ -566,6 +712,30 @@ class ObservationPool:
             else:
                 reason = latest["reason"]
 
+        technical_risk = (
+            str((latest.get("technical_assessment") or {}).get("level") or "") == "风险优先"
+            or bool((latest.get("technical_assessment") or {}).get("trend_weak"))
+            or {
+                str((latest.get("technical_trend_snapshot") or {}).get("weekly_trend") or "").upper(),
+                str((latest.get("technical_trend_snapshot") or {}).get("monthly_trend") or "").upper(),
+            } & {"WEAK"}
+        )
+        missing_trend = {
+            str((latest.get("technical_trend_snapshot") or {}).get("weekly_trend") or "").upper(),
+            str((latest.get("technical_trend_snapshot") or {}).get("monthly_trend") or "").upper(),
+        } & {"MISSING"}
+        if technical_risk and state != CandidateState.ELIMINATED.value:
+            state = CandidateState.OBSERVING.value
+            record["can_enter"] = False
+            reason = "风险优先：统一技术评估或趋势门控阻断候选晋级；" + reason
+        elif (
+            missing_trend
+            and not (latest.get("technical_trend_snapshot") or {}).get("_generated")
+            and state != CandidateState.ELIMINATED.value
+        ):
+            state = CandidateState.OBSERVING.value
+            record["can_enter"] = False
+            reason = "数据不足，等待完整周期；" + reason
         record["state"] = state
         status = self._legacy_status(state)
         if state == CandidateState.OBSERVING.value and len(history) == 1:
@@ -579,12 +749,64 @@ class ObservationPool:
             record["closed_date"] = latest["date"]
         latest.update(status=status, decision=reason)
 
-    def review(self, hits, at=None, *, histories=None, benchmark=None, names=None):
+    def review(
+        self,
+        hits,
+        at=None,
+        *,
+        histories=None,
+        benchmark=None,
+        names=None,
+        candidate_evidence=None,
+    ):
         if self.load_error:
             raise ValueError(self.load_error)
         at = at or datetime.now()
-        date = at.strftime("%Y-%m-%d")
         histories, names = histories or {}, names or {}
+        candidate_evidence = candidate_evidence or {}
+        try:
+            market = completed_bars(benchmark, at)
+        except (ValueError, TypeError, KeyError):
+            market = []
+        raw_dates = {
+            str(row.get("date", ""))[:10]
+            for row in (benchmark or [])
+            if isinstance(row, dict)
+        }
+        candidate_bar_dates = []
+        for hit in hits:
+            code = str(hit.get("code") or "").lower()
+            rows = histories.get(code) or []
+            raw_dates.update(
+                str(row.get("date", ""))[:10]
+                for row in rows
+                if isinstance(row, dict)
+            )
+            try:
+                bars = completed_bars(rows, at)
+            except (ValueError, TypeError, KeyError):
+                bars = []
+            if bars:
+                candidate_bar_dates.append(bars[-1]["date"])
+        minute_of_day = at.hour * 60 + at.minute
+        in_or_after_session = minute_of_day >= 570 or minute_of_day >= 900
+        if (
+            at.weekday() < 5
+            and in_or_after_session
+            and at.strftime("%Y-%m-%d") in raw_dates
+        ):
+            date = at.strftime("%Y-%m-%d")
+        elif market:
+            date = market[-1]["date"]
+        elif candidate_bar_dates:
+            date = max(candidate_bar_dates)
+        else:
+            date = at.strftime("%Y-%m-%d")
+        current_limit_codes = {
+            str(hit.get("code") or "").lower()
+            for hit in hits
+            if hit.get("source") == "limit"
+        }
         records = deepcopy(self.records)
         for hit in hits:
             code = str(hit.get("code") or "").lower()
@@ -609,13 +831,39 @@ class ObservationPool:
             source = hit.get("source", "relaxed")
             if source in self.SOURCE_LABELS and source not in record["sources"]:
                 record["sources"].append(source)
-        try:
-            market = completed_bars(benchmark, at)
-        except (ValueError, TypeError, KeyError):
-            market = []
+            if source == "limit":
+                for key in (
+                    "limit_streak", "open_count", "seal_quality_score",
+                    "seal_quality_coverage_pct", "data_coverage",
+                ):
+                    if key in hit:
+                        record[key] = hit.get(key)
+                if hit.get("related_sectors"):
+                    record["related_sectors"] = list(hit.get("related_sectors"))
+                record["continuous_observation"] = True
+                record["limit_up_blocked"] = True
+                record["last_limit_seal_event"] = dict(
+                    hit.get("last_limit_seal_event") or {},
+                    sealed=True,
+                    date=date,
+                )
+                strategy = route_source(
+                    source,
+                    limit_candidate=bool(hit.get("limit_candidate")),
+                ).value
+                record["strategy"] = strategy
+                record["entry_destination"] = self.STRATEGY_DESTINATIONS[strategy]
         for code, record in records.items():
             if record["status"] not in self.ACTIVE_STATUSES:
                 continue
+            if code not in current_limit_codes:
+                record["limit_up_blocked"] = False
+                if record.get("last_limit_seal_event"):
+                    record["last_limit_seal_event"] = dict(
+                        record["last_limit_seal_event"],
+                        sealed=False,
+                        closed_date=date,
+                    )
             record["name"] = names.get(code) or record["name"]
             if "ST" in record["name"].upper() or "退" in record["name"]:
                 record.update(status="eliminated", reason="名称出现ST或退市标记，淘汰观察", data_status="已复核", closed_date=date)
@@ -629,9 +877,14 @@ class ObservationPool:
                         continue
                     if record["last_reviewed_date"] and bar["date"] < record["last_reviewed_date"]:
                         continue
+                    evidence = candidate_evidence.get(code) or {}
                     assessment = self._assess(
                         bars[:index + 1], market,
                         strong_candidate="strong" in record.get("sources", []),
+                        technical_assessment=evidence.get("technical_assessment"),
+                        technical_trend_snapshot=evidence.get("technical_trend_snapshot"),
+                        mainline_evidence=evidence.get("mainline_evidence"),
+                        candidate_role_evidence=evidence.get("candidate_role_evidence"),
                     )
                     previous_permissions = record.get("trade_permissions") or {}
                     if (
@@ -679,7 +932,18 @@ class ObservationPool:
         if not record or record["first_observed_date"] != alert["first_observed_date"]:
             return
         records = deepcopy(self.records)
-        records[alert["code"]]["last_entry_alert"] = dict(alert)
+        records[alert["code"]]["last_entry_alert"] = dict(alert, delivery_status="sent")
+        self.records = records
+        self._save(records)
+
+    def stage_entry_alert(self, alert):
+        if self.load_error:
+            raise ValueError(self.load_error)
+        record = self.records.get(alert["code"])
+        if not record or record["first_observed_date"] != alert["first_observed_date"]:
+            return
+        records = deepcopy(self.records)
+        records[alert["code"]]["last_entry_alert"] = dict(alert, delivery_status="pending")
         self._save(records)
         self.records = records
 
@@ -751,8 +1015,10 @@ class ObservationPool:
                  "晋级复用入场规则；数据异常待复核，不按扫描缺席淘汰"]
         labels = {"ready": "日线候选·等待回踩确认", "observing": "继续观察", "eliminated": "已淘汰", "expired": "观察到期"}
         for status, label in labels.items():
-            group = sorted((record for record in records if record["status"] == status),
-                           key=lambda record: record.get("last_reviewed_date") or record["first_observed_date"], reverse=True)
+            group = sorted(
+                (record for record in records if record["status"] == status),
+                key=_candidate_sort_key,
+            )
             lines.append(f"{label} · {len(group)}只")
             for record in group[:limit]:
                 price = f"{record['price']:.2f}" if record["price"] is not None else "--"
@@ -762,7 +1028,7 @@ class ObservationPool:
                 lines.append(f"入池{record['first_observed_date']} {sources} | 数据{review_date} | {record['reason']}")
                 if record["data_status"] != "已复核":
                     lines.append(record["data_status"])
-                if record.get("last_entry_alert"):
+                if record.get("last_entry_alert") and record["last_entry_alert"].get("delivery_status", "sent") == "sent":
                     alert = record["last_entry_alert"]
                     lines.append(f"最近买点提醒 {alert['at']} | 当时触发价{alert['price']:.2f}（非当前买点）")
                 if status == "ready" and record["stop_price"]:
@@ -779,7 +1045,7 @@ class ObservationPool:
         lines.append("\n逐日复核")
         for record in self.records.values():
             lines.append(f"\n{record['name']}({record['code']})")
-            if record.get("last_entry_alert"):
+            if record.get("last_entry_alert") and record["last_entry_alert"].get("delivery_status", "sent") == "sent":
                 lines.append(record["last_entry_alert"]["body"])
             for snapshot in record["history"]:
                 decision = snapshot.get("decision") or snapshot.get("reason") or record.get("reason") or "已复核"

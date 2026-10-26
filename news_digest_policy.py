@@ -13,6 +13,7 @@ from market_news_client import NewsItem
 
 
 class NewsCategory(str, Enum):
+    TECHNOLOGY = "TECHNOLOGY"
     MACRO_POLICY = "MACRO_POLICY"
     SECTOR_INDUSTRY = "SECTOR_INDUSTRY"
     COMPANY_EVENT = "COMPANY_EVENT"
@@ -21,6 +22,7 @@ class NewsCategory(str, Enum):
     @property
     def label(self) -> str:
         return {
+            NewsCategory.TECHNOLOGY: "科技",
             NewsCategory.MACRO_POLICY: "宏观/政策",
             NewsCategory.SECTOR_INDUSTRY: "行业板块",
             NewsCategory.COMPANY_EVENT: "公司事件",
@@ -30,6 +32,7 @@ class NewsCategory(str, Enum):
     @property
     def priority(self) -> int:
         return {
+            NewsCategory.TECHNOLOGY: 4,
             NewsCategory.MACRO_POLICY: 3,
             NewsCategory.SECTOR_INDUSTRY: 2,
             NewsCategory.COMPANY_EVENT: 1,
@@ -49,6 +52,11 @@ class HeadlineSelection:
     detail: tuple[SelectedHeadline, ...]
 
 
+TECHNOLOGY_KEYWORDS = (
+    "人工智能", "ai", "大模型", "芯片", "半导体", "算力", "gpu", "cpu", "机器人",
+    "自动驾驶", "云计算", "数据中心", "量子", "软件", "开源", "网络安全", "消费电子",
+    "手机", "操作系统", "数据库", "saas", "英伟达", "台积电", "光刻",
+)
 MACRO_KEYWORDS = (
     "央行", "国务院", "财政部", "发改委", "证监会", "降准", "降息", "lpr", "pmi", "cpi", "ppi",
     "社融", "信贷", "关税", "汇率", "货币政策", "财政政策", "宏观经济", "稳增长", "逆周期",
@@ -67,13 +75,21 @@ def _normalize_title(title: str) -> str:
     return re.sub(r"\s+", " ", str(title or "")).strip()
 
 
+def _contains_keyword(normalized: str, keyword: str) -> bool:
+    if keyword.isascii() and keyword.isalnum():
+        return re.search(rf"\b{re.escape(keyword)}\b", normalized) is not None
+    return keyword in normalized
+
+
 def classify_title(title: str) -> NewsCategory:
     normalized = _normalize_title(title).lower()
-    if any(keyword.lower() in normalized for keyword in MACRO_KEYWORDS):
+    if any(_contains_keyword(normalized, keyword.lower()) for keyword in TECHNOLOGY_KEYWORDS):
+        return NewsCategory.TECHNOLOGY
+    if any(_contains_keyword(normalized, keyword.lower()) for keyword in MACRO_KEYWORDS):
         return NewsCategory.MACRO_POLICY
-    if any(keyword.lower() in normalized for keyword in SECTOR_KEYWORDS):
+    if any(_contains_keyword(normalized, keyword.lower()) for keyword in SECTOR_KEYWORDS):
         return NewsCategory.SECTOR_INDUSTRY
-    if any(keyword.lower() in normalized for keyword in COMPANY_KEYWORDS):
+    if any(_contains_keyword(normalized, keyword.lower()) for keyword in COMPANY_KEYWORDS):
         return NewsCategory.COMPANY_EVENT
     return NewsCategory.MARKET_GENERAL
 

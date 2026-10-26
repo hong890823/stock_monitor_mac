@@ -198,6 +198,11 @@ class CandidateSelectionTests(unittest.TestCase):
                 "entry_can_buy": True,
                 "trend_weak": False,
                 "entry_stop_price": 9.5,
+                "technical_assessment": {
+                    "technical_score": 80,
+                    "level": "较强待确认",
+                    "allows_add_position": True,
+                },
                 "trend_assessment": {"major_trend": "筑底阶段"},
                 "high_position": {"state": "非高位"},
                 "trade_permissions": {
@@ -302,6 +307,11 @@ class CandidateSelectionTests(unittest.TestCase):
                 "trend_weak": False,
                 "entry_stop_price": 26.6,
                 "weekly_stop_price": 26.4,
+                "technical_assessment": {
+                    "technical_score": 80,
+                    "level": "较强待确认",
+                    "allows_add_position": True,
+                },
             },
             fundamental=snapshot,
         )

@@ -17,8 +17,11 @@ class ObservationUiIntegrationTests(unittest.TestCase):
                                             "sh600098": record("sh600098", "ready")}
         self.app.indicator_data = []
         self.app.relaxed_indicator_data = []
+        self.app.strong_candidate_data = []
         self.app.five_one_three_data = []
         self.app.five_one_three_stats = {}
+        self.app._limit_stocks = {"up": [], "down": []}
+        self.app._limit_stocks_at = None
         self.app.indicator_results_stale = False
         self.app.indicator_results_stale_at = None
         self.app._last_intraday_indicator_at = None
@@ -43,6 +46,26 @@ class ObservationUiIntegrationTests(unittest.TestCase):
         alert_heading = "📋 今日提醒记录 · 1只（历史记录，非当前买点）"
         self.assertIn(alert_heading, titles)
         self.assertIn("sh600099", titles[titles.index(alert_heading) + 1])
+
+    def test_limit_up_pool_is_visible_before_observation_review(self):
+        self.app._limit_stocks = {
+            "up": [{
+                "code": "sh600000",
+                "name": "涨停股",
+                "price": 10.0,
+                "change_pct": 10.0,
+                "source": "EASTMONEY_LIMIT_POOL",
+                "limit_streak": 2,
+                "open_count": 0,
+                "seal_to_turnover_pct": 20.0,
+            }],
+            "down": [],
+        }
+
+        titles = self.titles()
+
+        self.assertIn("涨停板（1只）", titles)
+        self.assertTrue(any("涨停股(sh600000)" in title for title in titles))
 
     def test_buy_point_below_screen_limit_is_promoted_and_decorated(self):
         self.app.indicator_data = [dict(code=f"sh{600000 + index}", name=f"普通{index}", price=10, rsi=20, k=20, d=15) for index in range(35)]

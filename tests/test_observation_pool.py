@@ -125,6 +125,39 @@ class ObservationPoolTests(unittest.TestCase):
         self.assertEqual(len(record["history"]), 1)
         self.assertEqual(record["status"], "observing")
 
+    def test_weekend_review_uses_latest_completed_trading_bar_date(self):
+        pool = ObservationPool()
+        bars = _bars("2026-10-23")
+
+        pool.review(
+            [_hit("limit", "周末涨停股")],
+            datetime(2026, 10, 25, 20, 30),
+            histories={"sh600001": bars},
+            benchmark=_bars("2026-10-23"),
+        )
+
+        record = pool.records["sh600001"]
+        self.assertEqual(record["first_observed_date"], "2026-10-23")
+        self.assertEqual(record["last_reviewed_date"], "2026-10-23")
+        self.assertEqual(record["data_status"], "已复核")
+        self.assertEqual(record["history"][0]["date"], "2026-10-23")
+
+    def test_intraday_limit_hit_is_observed_today_without_counting_incomplete_bar(self):
+        pool = ObservationPool()
+        bars = _bars("2026-10-14")
+
+        pool.review(
+            [_hit("limit", "盘中涨停股")],
+            datetime(2026, 10, 14, 10, 30),
+            histories={"sh600001": bars},
+            benchmark=_bars("2026-10-14"),
+        )
+
+        record = pool.records["sh600001"]
+        self.assertEqual(record["first_observed_date"], "2026-10-14")
+        self.assertEqual(record["observation_days"], 0)
+        self.assertEqual(record["history"], [])
+
     def test_incomplete_current_bar_cannot_promote(self):
         pool = ObservationPool()
         self.review(pool, "2026-10-13", hits=[_hit()])

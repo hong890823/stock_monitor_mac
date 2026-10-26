@@ -13,6 +13,7 @@ def _today_alert(record, at):
         if (alert["date"] == at.date().isoformat() == stamp.date().isoformat()
                 and stamp <= at and alert["code"] == record["code"]
                 and alert["first_observed_date"] == record["first_observed_date"]
+                and alert.get("delivery_status", "sent") == "sent"
                 and math.isfinite(price) and price > 0):
             return alert
     except (ValueError, TypeError, KeyError):
@@ -65,6 +66,11 @@ def _item_for(record, at):
         "strategy": strategy,
         "entry_destination": destination,
         "score": record.get("score", 0),
+        "technical_assessment": record.get("technical_assessment"),
+        "technical_trend_snapshot": record.get("technical_trend_snapshot"),
+        "candidate_score_breakdown": record.get("candidate_score_breakdown"),
+        "candidate_composite_score": record.get("candidate_composite_score"),
+        "mainline_evidence": record.get("mainline_evidence"),
         "price": record.get("price"),
         "stop_price": record.get("stop_price"),
         "risk_line": record.get("risk_line"),
@@ -137,10 +143,12 @@ def build_observation_view(pool, at=None, page=1, expanded=False):
     lines.extend(withdrawn)
     lines.append("涨停附近只观察、不发新买点提醒；回落后须重新确认结构与承接，不是开板即买点")
     lines.append(f"🟡 日线候选 · {len(ready)}只（待盘中确认，不代表现在可买）")
-    for record in sorted(ready, key=lambda item: (item.get("last_reviewed_date") or "", item["code"]), reverse=True)[:8]:
+    for record in sorted(ready, key=_candidate_sort_key)[:8]:
         lines.append(f"🟡 {record['name']}({record['code']}) | 等待回踩确认 | 日线{record.get('last_reviewed_date') or '--'}")
     if len(ready) > 8:
         lines.append(f"其余{len(ready) - 8}只候选见「🔎 持续观察池」，尚未触发盘中买点")
+    for destination in grouped:
+        grouped[destination] = sorted(grouped[destination], key=_candidate_sort_key)
     for destination, rows in grouped.items():
         if rows:
             label = _canonical_destination(rows[0]["strategy"]).split(" / ", 1)[-1]
@@ -152,6 +160,7 @@ def build_observation_view(pool, at=None, page=1, expanded=False):
     view["page_count"] = max(1, math.ceil(total / page_size))
     view["page"] = min(view["page"], view["page_count"])
     start = (view["page"] - 1) * page_size
+    active_items.sort(key=_candidate_sort_key)
     view["items"] = active_items[start:start + page_size]
     view["focus_lines"] = lines
     return view
@@ -173,7 +182,39 @@ def decorate_stock(text, stock, view):
     if not view["has_pool"]:
         return text
     badge = view["badges"].get(stock.get("code"), "⚪【筛选命中·未确认】")
-    return f"{badge} {text}"
+    assessment = stock.get("technical_assessment") or {}
+    snapshot = stock.get("technical_trend_snapshot") or {}
+    if not assessment:
+        return f"{badge} {text}｜统一评估待重算"
+    breakdown = stock.get("candidate_score_breakdown") or {}
+    mainline = stock.get("mainline_evidence") or {}
+    trend_text = (
+        f"｜技术 {assessment.get('technical_score', 0)}/100"
+        f"｜周K{snapshot.get('weekly_trend', '数据不足')}"
+        f"｜月K{snapshot.get('monthly_trend', '数据不足')}"
+    )
+    candidate_text = (
+        f"｜候选 {stock.get('candidate_composite_score', 0)}/100"
+        f"（技{breakdown.get('technical_points', 0)}/35"
+        f" 主{breakdown.get('sector_points', 0)}/35"
+        f" 角{breakdown.get('role_points', 0)}/20"
+        f" 信{breakdown.get('confidence_points', 0)}/10）"
+    )
+    mainline_text = ""
+    if mainline:
+        mainline_text = (
+            f"｜主线最近 {mainline.get('strong_days', 0)}/"
+            f"{mainline.get('evaluated_days', 0)} {mainline.get('label', '')}"
+        )
+    return f"{badge} {text}{trend_text}{candidate_text}{mainline_text}"
+
+
+def _candidate_sort_key(item):
+    try:
+        score = float(item.get("candidate_composite_score"))
+    except (TypeError, ValueError):
+        score = -1.0
+    return (-score, str(item.get("name") or ""), str(item.get("code") or ""))
 
 
 def indicator_color(text):

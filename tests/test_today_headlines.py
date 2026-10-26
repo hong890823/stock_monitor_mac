@@ -7,8 +7,14 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from market_news_client import NewsItem, fetch_today, parse_eastmoney, parse_sina
-from news_digest_policy import NewsCategory, select_headlines
+import market_news_client
+from market_news_client import (
+    NewsItem,
+    fetch_today,
+    parse_eastmoney,
+    parse_sina,
+)
+from news_digest_policy import NewsCategory, classify_title, select_headlines
 from today_headlines import TodayHeadlinesState, format_headlines, load_state, save_state
 
 
@@ -33,9 +39,25 @@ class NewsSelectionTests(unittest.TestCase):
             item("旧闻", 0, source="新华社", channel="SINA", day=22),
         ]
         selection = select_headlines(rows, datetime(2026, 10, 23, 12, 0))
-        self.assertEqual(selection.detail[0].category, NewsCategory.MACRO_POLICY)
+        self.assertEqual(selection.detail[0].category, NewsCategory.TECHNOLOGY)
         self.assertEqual(len(selection.detail), 4)
-        self.assertEqual(selection.card[0].item.publisher_source, "第一财经")
+        self.assertEqual(selection.card[0].item.title, "半导体行业订单增加")
+
+    def test_select_prioritizes_high_value_technology_news(self):
+        self.assertTrue(hasattr(NewsCategory, "TECHNOLOGY"))
+        rows = [
+            item("央行发布政策", 4),
+            item("英伟达发布新一代AI芯片", 3),
+            item("机器人行业获得重大订单", 2),
+        ]
+        selection = select_headlines(rows, datetime(2026, 10, 23, 12, 0))
+        self.assertEqual(selection.detail[0].category, NewsCategory.TECHNOLOGY)
+        self.assertEqual(selection.detail[1].category, NewsCategory.TECHNOLOGY)
+        self.assertEqual(selection.detail[2].category, NewsCategory.MACRO_POLICY)
+
+    def test_technology_english_keywords_use_word_boundaries(self):
+        self.assertEqual(classify_title("Daily market update"), NewsCategory.MARKET_GENERAL)
+        self.assertEqual(classify_title("NVIDIA AI platform update"), NewsCategory.TECHNOLOGY)
 
     def test_card_and_detail_limits(self):
         rows = [item(f"央行新闻{i}", i) for i in range(25)]
@@ -72,23 +94,58 @@ class NewsClientTests(unittest.TestCase):
         self.assertEqual(rows[0].publisher_source, "财联社")
         self.assertEqual(rows[0].fetch_channel, "SINA")
 
-    def test_fetch_uses_sina_only_when_eastmoney_has_no_today_items(self):
+    def test_parse_rss_feed_preserves_source_channel_and_url(self):
+        self.assertTrue(hasattr(market_news_client, "parse_feed"))
+        payload = """<?xml version="1.0"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>AI 芯片进入新一轮竞争</title>
+            <pubDate>Fri, 23 Oct 2026 10:03:00 +0800</pubDate>
+            <link>https://example.com/tech</link>
+            <category>人工智能</category>
+          </item>
+        </channel></rss>
+        """
+        rows = market_news_client.parse_feed(
+            payload,
+            publisher_source="Techmeme",
+            fetch_channel="TECHMEME",
+        )
+        self.assertEqual(rows[0].title, "AI 芯片进入新一轮竞争")
+        self.assertEqual(rows[0].published_at, datetime(2026, 10, 23, 10, 3))
+        self.assertEqual(rows[0].publisher_source, "Techmeme")
+        self.assertEqual(rows[0].fetch_channel, "TECHMEME")
+        self.assertEqual(rows[0].url, "https://example.com/tech")
+
+    def test_fetch_merges_financial_and_technology_sources(self):
         east = json.dumps({"data": {"list": [{
-            "title": "旧闻", "showtime": "2026-10-22 10:00:00", "media": "A"
+            "title": "公司披露业绩", "showtime": "2026-10-23 10:01:00", "media": "A"
         }]}})
         sina = json.dumps({"result": {"data": [{
-            "title": "今日新闻", "ctime": "2026-10-23 10:00:00", "media_name": "B"
+            "title": "行业订单增加", "ctime": "2026-10-23 10:02:00", "media_name": "B"
         }]}})
+        tech = """<rss version="2.0"><channel><item>
+          <title>AI 芯片进入新一轮竞争</title>
+          <pubDate>Fri, 23 Oct 2026 10:03:00 +0800</pubDate>
+          <link>https://example.com/tech</link>
+        </item></channel></rss>"""
         calls = []
 
         def fetcher(url, **kwargs):
             calls.append(url)
-            return east if "eastmoney" in url else sina
+            if "eastmoney" in url:
+                return east
+            if "sina" in url:
+                return sina
+            return tech
 
         rows = fetch_today(datetime(2026, 10, 23, 12), fetcher=fetcher)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(rows[0].fetch_channel, "SINA")
-        self.assertEqual(rows[0].publisher_source, "B")
+        self.assertGreaterEqual(len(calls), 4)
+        self.assertEqual(
+            {row.fetch_channel for row in rows},
+            {"EASTMONEY", "SINA", "TECHMEME", "INFOQ", "JIQIZHIXIN", "36KR"},
+        )
+        self.assertEqual(len(rows), 6)
 
 
 class TodayHeadlinesStateTests(unittest.TestCase):

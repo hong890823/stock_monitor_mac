@@ -125,7 +125,7 @@ class TradeDateAuthorityTest(unittest.TestCase):
         self.assertEqual(result.signal_type, IntradaySignalType.NEXT_DAY_REVIEW)
         self.assertIn("行情日期缺失", result.notification_body)
         self.assertIn("风险事实", result.notification_body)
-        self.assertIn("次一交易日", result.notification_body)
+        self.assertIn("下一交易日", result.notification_body)
 
 
 if __name__ == "__main__":

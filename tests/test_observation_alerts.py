@@ -45,9 +45,18 @@ class ObservationEntryTests(unittest.TestCase):
 
     def check(self, minute=0, **overrides):
         now = self.now + timedelta(minutes=minute)
+        price = overrides.pop("price", 11.15 + minute * 0.005)
         kwargs = dict(record=self.pool.records["sh600001"], bars=self.bars,
-                      quote=quote(now, 11.15 + minute * 0.005), benchmark_bars=self.bars,
-                      benchmark_quote=quote(now, 11.3), flow=flow(now), now=now)
+                      quote=quote(now, price), benchmark_bars=self.bars,
+                      benchmark_quote=quote(now, 11.3), flow=flow(now), now=now,
+                      divergence_evidence=SimpleNamespace(
+                          complete=True,
+                          divergence_state="NORMAL_DIVERGENCE",
+                          divergence_confidence="HIGH",
+                          divergence_support_kind="MA20",
+                          divergence_support_price=11.0,
+                          divergence_reasons=("价格守住MA20",),
+                      ))
         kwargs.update(overrides)
         return self.tracker.evaluate(**kwargs)
 
@@ -56,13 +65,44 @@ class ObservationEntryTests(unittest.TestCase):
         self.assertIsNone(self.check(1))
         alert = self.check(2)
         self.assertIsNotNone(alert)
-        self.assertIn("回踩企稳", alert["title"])
+        self.assertIn("买点确认", alert["title"])
         self.assertEqual(alert["subtitle"], "测试股份 现价11.16")
         self.assertNotIn("sh600001", alert["subtitle"])
         self.assertIn("资金", alert["body"])
         self.assertIn("失效", alert["body"])
         self.assertEqual(alert["code"], "sh600001")
         self.assertAlmostEqual(alert["price"], 11.16)
+
+    def test_support_tolerance_allows_normal_divergence_below_exact_line(self):
+        support = SimpleNamespace(
+            complete=True,
+            divergence_state="NORMAL_DIVERGENCE",
+            divergence_confidence="HIGH",
+            divergence_support_kind="MA20",
+            divergence_support_price=11.0,
+            divergence_reasons=("价格守住MA20容忍带",),
+        )
+        with patch("observation_alerts.evaluate", return_value=SimpleNamespace(
+                can_buy=True, trend_weak=False, stop_price=10)):
+            self.assertIsNone(self.check(0, price=10.965, divergence_evidence=support))
+            self.assertIsNone(self.check(1, price=10.965, divergence_evidence=support))
+            self.assertIsNotNone(self.check(2, price=10.965, divergence_evidence=support))
+
+    def test_price_below_support_tolerance_blocks_alert(self):
+        support = SimpleNamespace(
+            complete=True,
+            divergence_state="NORMAL_DIVERGENCE",
+            divergence_confidence="HIGH",
+            divergence_support_kind="MA20",
+            divergence_support_price=11.0,
+            divergence_reasons=("价格守住MA20容忍带",),
+        )
+        with patch("observation_alerts.evaluate", return_value=SimpleNamespace(
+                can_buy=True, trend_weak=False, stop_price=10)):
+            for minute in (0, 1, 2):
+                self.assertIsNone(self.check(
+                    minute, price=10.93, divergence_evidence=support,
+                ))
 
     def test_alert_body_starts_with_trend_then_high_position(self):
         self.check(0)
@@ -83,6 +123,57 @@ class ObservationEntryTests(unittest.TestCase):
 
         for minute in (0, 1, 2):
             self.assertIsNone(self.check(minute, record=record))
+
+    def test_breakdown_or_missing_divergence_blocks_alert(self):
+        states = ("BREAKDOWN_RISK", "BREAKDOWN_CONFIRMED", "DATA_INSUFFICIENT", None)
+        for state in states:
+            with self.subTest(state=state):
+                self.tracker = ObservationEntryTracker()
+                evidence = SimpleNamespace(
+                    complete=True,
+                    divergence_state=state,
+                    divergence_confidence="LOW",
+                    divergence_support_kind="MA20",
+                    divergence_support_price=11.0,
+                    divergence_reasons=("测试",),
+                )
+                for minute in (0, 1, 2):
+                    self.assertIsNone(self.check(minute, divergence_evidence=evidence))
+
+    def test_high_position_uses_ma5_without_requiring_ma20(self):
+        evidence = SimpleNamespace(
+            complete=True,
+            divergence_state="NORMAL_DIVERGENCE",
+            divergence_confidence="HIGH",
+            divergence_support_kind="MA5",
+            divergence_support_price=11.1,
+            divergence_reasons=("价格守住MA5",),
+        )
+        with patch("observation_alerts.compute_entry_input", return_value=SimpleNamespace(ma20=12.0)), \
+             patch("observation_alerts.evaluate", return_value=SimpleNamespace(
+                 can_buy=True, trend_weak=False, stop_price=10.0,
+             )):
+            self.assertIsNone(self.check(0, divergence_evidence=evidence))
+            self.assertIsNone(self.check(1, divergence_evidence=evidence))
+            self.assertIsNotNone(self.check(2, divergence_evidence=evidence))
+
+    def test_price_below_selected_support_does_not_confirm_buy_point(self):
+        evidence = SimpleNamespace(
+            complete=True,
+            divergence_state="NORMAL_DIVERGENCE",
+            divergence_confidence="HIGH",
+            divergence_support_kind="MA20",
+            divergence_support_price=11.18,
+            divergence_reasons=("价格守住MA20",),
+        )
+        with patch("observation_alerts.compute_entry_input", return_value=SimpleNamespace(ma20=11.18)), \
+             patch("observation_alerts.evaluate", return_value=SimpleNamespace(
+                 can_buy=True, trend_weak=False, stop_price=10.0,
+             )):
+            for minute in (0, 1, 2):
+                self.assertIsNone(self.check(
+                    minute, price=11.10, divergence_evidence=evidence,
+                ))
 
     def test_limit_and_near_limit_prices_block_even_with_valid_structure(self):
         for code, price in (("sh600001", 12.41), ("sh600001", 12.35),
@@ -201,6 +292,18 @@ class ObservationEntryTests(unittest.TestCase):
             for minute in (3, 4, 5):
                 self.assertIsNone(self.check(minute))
             self.assertIn("最近买点提醒", self.pool.report())
+
+    def test_receipt_save_failure_keeps_in_memory_success_without_replay(self):
+        self.check(0)
+        self.check(1)
+        alert = self.check(2)
+        with patch.object(self.pool, "_save", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.pool.record_entry_alert(alert)
+        self.assertEqual(
+            self.pool.records[alert["code"]]["last_entry_alert"]["delivery_status"],
+            "sent",
+        )
 
     def test_next_day_requires_new_confirmation_and_can_notify_again(self):
         self.check(0)

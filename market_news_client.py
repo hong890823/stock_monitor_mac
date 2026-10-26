@@ -5,9 +5,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from email.utils import parsedate_to_datetime
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
 import requests
@@ -21,6 +24,12 @@ EASTMONEY_URL = (
 SINA_URL = (
     "https://feed.mix.sina.com.cn/api/roll/get"
     "?pageid=153&lid=2516&k=&num=50&page=1"
+)
+TECH_FEED_SOURCES = (
+    ("TECHMEME", "Techmeme", "https://techmeme.com/feed.xml"),
+    ("INFOQ", "InfoQ", "https://www.infoq.com/feed/"),
+    ("JIQIZHIXIN", "机器之心", "https://www.jiqizhixin.com/rss"),
+    ("36KR", "36氪", "https://36kr.com/feed"),
 )
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -89,6 +98,13 @@ def _parse_timestamp(value: Any) -> Optional[datetime]:
         if raw > 0:
             return datetime.fromtimestamp(raw, tz=SHANGHAI).replace(tzinfo=None)
     except (ValueError, OverflowError, OSError):
+        pass
+    try:
+        parsed = parsedate_to_datetime(text)
+        if parsed.tzinfo:
+            parsed = parsed.astimezone(SHANGHAI).replace(tzinfo=None)
+        return parsed
+    except (TypeError, ValueError, OverflowError):
         pass
     for pattern in (
         "%Y-%m-%d %H:%M:%S",
@@ -180,6 +196,76 @@ def parse_sina(text: str) -> list[NewsItem]:
     )
 
 
+def _local_name(tag: Any) -> str:
+    return str(tag or "").rsplit("}", 1)[-1]
+
+
+def _child_text(row: ET.Element, names: Sequence[str]) -> Optional[str]:
+    wanted = {name.casefold() for name in names}
+    for child in row:
+        if _local_name(child.tag).casefold() in wanted:
+            value = "".join(child.itertext()).strip()
+            if value:
+                return value
+    return None
+
+
+def _feed_link(row: ET.Element) -> Optional[str]:
+    fallback = None
+    for child in row:
+        if _local_name(child.tag).casefold() != "link":
+            continue
+        value = _normalize_url(child.attrib.get("href") or child.text)
+        if not value:
+            continue
+        if child.attrib.get("rel", "alternate") == "alternate":
+            return value
+        fallback = fallback or value
+    return fallback
+
+
+def parse_feed(
+    text: str,
+    *,
+    publisher_source: str,
+    fetch_channel: str,
+) -> list[NewsItem]:
+    root = ET.fromstring(str(text or ""))
+    root_name = _local_name(root.tag).casefold()
+    if root_name == "rss":
+        channel = next(
+            (child for child in root if _local_name(child.tag).casefold() == "channel"),
+            None,
+        )
+        rows = (
+            [child for child in channel or [] if _local_name(child.tag).casefold() == "item"]
+        )
+    elif root_name == "feed":
+        rows = [child for child in root if _local_name(child.tag).casefold() == "entry"]
+    else:
+        raise ValueError("新闻响应不是 RSS/Atom")
+
+    items = []
+    for row in rows:
+        title = _child_text(row, ("title",))
+        published_at = _parse_timestamp(
+            _child_text(row, ("pubDate", "published", "updated", "date", "time"))
+        )
+        if not title or published_at is None:
+            continue
+        items.append(
+            NewsItem(
+                title=re.sub(r"\s+", " ", title).strip(),
+                published_at=published_at,
+                publisher_source=publisher_source,
+                fetch_channel=fetch_channel,
+                url=_feed_link(row),
+                raw_category=_child_text(row, ("category", "topic")),
+            )
+        )
+    return items
+
+
 def _local_date(value: datetime, now: datetime) -> bool:
     current = now.astimezone(SHANGHAI) if now.tzinfo else now
     candidate = value.astimezone(SHANGHAI) if value.tzinfo else value
@@ -199,25 +285,56 @@ def fetch_today(
 ) -> list[NewsItem]:
     now = now or datetime.now(SHANGHAI)
     fetcher = fetcher or _default_fetcher
+    sources = [
+        (
+            EASTMONEY_URL,
+            {"Referer": "https://finance.eastmoney.com/"},
+            parse_eastmoney,
+        ),
+        (
+            SINA_URL,
+            {"Referer": "https://finance.sina.com.cn/"},
+            parse_sina,
+        ),
+    ]
+    sources.extend(
+        (
+            url,
+            {"Referer": f"https://{url.split('/')[2]}/"},
+            lambda text, channel=channel, publisher=publisher: parse_feed(
+                text,
+                publisher_source=publisher,
+                fetch_channel=channel,
+            ),
+        )
+        for channel, publisher, url in TECH_FEED_SOURCES
+    )
+
+    def fetch_source(
+        source: tuple[str, dict[str, str], Callable[[str], list[NewsItem]]]
+    ) -> tuple[list[NewsItem], Optional[Exception]]:
+        url, headers, parser = source
+        try:
+            return parser(fetcher(url, headers=headers)), None
+        except (
+            requests.RequestException,
+            ValueError,
+            TypeError,
+            ET.ParseError,
+        ) as error:
+            return [], error
+
     errors = []
+    collected = []
+    with ThreadPoolExecutor(max_workers=len(sources)) as executor:
+        for items, error in executor.map(fetch_source, sources):
+            collected.extend(items)
+            if error is not None:
+                errors.append(error)
 
-    try:
-        east_items = parse_eastmoney(
-            fetcher(EASTMONEY_URL, headers={"Referer": "https://finance.eastmoney.com/"})
-        )
-        today_items = [item for item in east_items if _local_date(item.published_at, now)]
-        if today_items:
-            return today_items
-    except (requests.RequestException, ValueError, TypeError, json.JSONDecodeError) as error:
-        errors.append(error)
-
-    try:
-        sina_items = parse_sina(
-            fetcher(SINA_URL, headers={"Referer": "https://finance.sina.com.cn/"})
-        )
-        return [item for item in sina_items if _local_date(item.published_at, now)]
-    except (requests.RequestException, ValueError, TypeError, json.JSONDecodeError) as error:
-        errors.append(error)
+    today_items = [item for item in collected if _local_date(item.published_at, now)]
+    if today_items:
+        return today_items
 
     if errors:
         raise MarketNewsError("今日要闻请求失败") from errors[-1]
