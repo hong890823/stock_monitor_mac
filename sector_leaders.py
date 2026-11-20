@@ -93,8 +93,8 @@ class Tick:
     name: str = ""
     price: float = 0.0
     prev_close: float = 0.0
-    ask1_vol: float = 0.0      # 卖一量；0 表示卖一为空
-    ask1_price: float = 0.0    # 卖一价；0 表示卖一为空
+    ask1_vol: Optional[float] = None    # 卖一量；0 = 空，None = 数据缺失
+    ask1_price: Optional[float] = None  # 卖一价；0 = 空，None = 数据缺失
     amount: float = 0.0        # 累计成交额（元）
     volume: float = 0.0        # 累计成交量（股）
 
@@ -340,10 +340,13 @@ class LeaderGuard:
         # 贴涨停价（留半分钱容差）；远超涨停价的多为无涨跌幅新股，不当作封板
         if not (limit - 0.005 <= tick.price <= limit + 0.005):
             return False
-        # 卖一为空才算封死；卖一价为负（异常/哨兵）视为未知，不认定封死
-        if tick.ask1_price < 0:
+        # 卖一价/量必须同时为 0 才算封死；缺失或负值（异常/哨兵）视为未知，
+        # 不能因为字段缺失就判封板（会让做T被误抑制、并产出假封板事件）。
+        if tick.ask1_price is None or tick.ask1_vol is None:
             return False
-        return tick.ask1_vol <= 0 or tick.ask1_price <= 0
+        if tick.ask1_price < 0 or tick.ask1_vol < 0:
+            return False
+        return tick.ask1_vol == 0 and tick.ask1_price == 0
 
     def _is_strong_hold(self, tick: Tick) -> bool:
         """强承接：守在涨停价下方 2pp 以内 **且** 站稳分时均价线。"""

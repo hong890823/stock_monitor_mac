@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+from datetime import datetime
 from unittest.mock import Mock
 
 
@@ -11,6 +12,27 @@ from stock_menubar import StockMenuBar
 
 
 class IntradayNotificationTests(unittest.TestCase):
+    def test_market_open_window_ends_at_1500(self):
+        self.assertTrue(StockMenuBar._is_market_open(datetime(2026, 10, 29, 9, 30)))
+        self.assertTrue(StockMenuBar._is_market_open(datetime(2026, 10, 29, 14, 59)))
+        self.assertFalse(StockMenuBar._is_market_open(datetime(2026, 10, 29, 11, 30)))
+        self.assertFalse(StockMenuBar._is_market_open(datetime(2026, 10, 29, 15, 0)))
+        self.assertFalse(StockMenuBar._is_market_open(datetime(2026, 10, 29, 16, 0)))
+        self.assertFalse(StockMenuBar._is_market_open(datetime(2026, 10, 31, 10, 0)))
+
+    def test_notification_is_skipped_after_market_close(self):
+        subject = object.__new__(StockMenuBar)
+        subject.log = Mock()
+        subject._notify_via_usernotifications = Mock()
+
+        sent = subject._notify(
+            "盘中信号", "现价 30.00", "破位待确认",
+            at=datetime(2026, 10, 29, 16, 0),
+        )
+
+        self.assertFalse(sent)
+        subject._notify_via_usernotifications.assert_not_called()
+
     def test_shallow_break_notification_is_one_clear_action(self):
         signal = IntradayTactics().evaluate(
             code="sh600522",
@@ -88,7 +110,9 @@ class IntradayNotificationTests(unittest.TestCase):
         self.assertIn("完整策略说明", logs)
 
     def test_state_risk_title_matches_no_sell_body(self):
-        """未达到卖出处置时，标题不能继续叫「减仓风险」。"""
+        """未达到卖出处置时，标题不能继续叫「减仓风险/减仓评估」。"""
+        from portfolio_priority import today
+
         subject = object.__new__(StockMenuBar)
         subject._portfolio_signals = {}
         subject._notify = Mock()
@@ -101,16 +125,21 @@ class IntradayNotificationTests(unittest.TestCase):
             "signal": "减仓风险",
             "quantity": 2000,
             "sellable_quantity": 2000,
-            "trade_date": "2026-10-23",
+            "support": 30.5,
+            "ma20": 31.0,
+            "trade_date": today(),
+            "data_as_of": today(),
+            "priority_evidence": {},
         })
 
         subject._notify.assert_called_once_with(
-            "⚠️ 中天科技·破位风险观察",
+            "中天科技·风险待确认",
             "现价 30.00",
-            "风险观察：破位待确认，现在不卖。",
+            "跌破支撑待确认，暂不加仓，观察能否收回；不等于立即卖出",
         )
 
     def test_portfolio_state_notification_cannot_bypass_guard(self):
+        """行情日期陈旧时状态通知只能给失败安全文案，不得出现任何动作指令。"""
         subject = object.__new__(StockMenuBar)
         subject._portfolio_signals = {}
         subject._notify = Mock()
@@ -127,12 +156,14 @@ class IntradayNotificationTests(unittest.TestCase):
         })
 
         subject._notify.assert_called_once_with(
-            "🔎 中天科技·条件观察",
+            "中天科技·风险待确认",
             "现价 30.00",
-            "仅观察：双周期条件或当日可卖批次不足，不做T、不执行减仓或波段操作。",
+            "行情或技术数据缺失/日期不一致，先刷新核实，不据此生成买卖动作",
         )
 
     def test_portfolio_trend_weak_uses_next_checkpoint(self):
+        from portfolio_priority import today
+
         subject = object.__new__(StockMenuBar)
         subject._portfolio_signals = {}
         subject._notify = Mock()
@@ -143,12 +174,17 @@ class IntradayNotificationTests(unittest.TestCase):
             "name": "中天科技",
             "price": 30.0,
             "signal": "趋势转弱观察",
+            "support": 28.0,
+            "ma20": 31.0,
+            "trade_date": today(),
+            "data_as_of": today(),
+            "priority_evidence": {},
         })
 
         subject._notify.assert_called_once_with(
-            "📦 中天科技·趋势转弱观察",
+            "中天科技·风险待确认",
             "现价 30.00",
-            "M20失守｜暂不加仓，等收回确认",
+            "趋势转弱，暂不加仓，观察能否重新站稳；跌破均线不等于触发卖出",
         )
 
     def test_leader_hold_notification_is_one_clear_action(self):

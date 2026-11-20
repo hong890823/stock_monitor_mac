@@ -40,6 +40,7 @@ from fundamentals import (
     scan_announcements,
 )
 from fundamentals import Announcement  # noqa: F401  类型标注用
+from market_news_client import ImportantNews, fetch_wallstreetcn_important
 
 # 每只股票新闻条数上限（喂给 AI 的输入规模，不是展示上限）。
 NEWS_LIMIT = 8
@@ -75,21 +76,33 @@ _AI_SYSTEM_PROMPT = (
 
 # ── 纯计算（无 IO，可测） ──────────────────────────────────────────
 
+def _window_start(ref: date) -> date:
+    """窗口起点：上一交易日；周一/节后首日回退到最近工作日。
+
+    A 股大量减持/立案/业绩公告在周五盘后至周末发布，按自然日只取
+    ref-1 会让周一报告完全漏掉这些公告。
+    """
+    start = ref - timedelta(days=1)
+    while start.weekday() >= 5:
+        start -= timedelta(days=1)
+    return start
+
+
 def two_day_start(ref_date: str) -> str:
-    """近两日窗口起点：ref_date 前一个自然日。"""
+    """近两日窗口起点：上一交易日（跳过周末）。"""
     ref = _parse_date_safe(str(ref_date))
     if ref is None:
         return str(ref_date)[:10]
-    return (ref - timedelta(days=1)).strftime("%Y-%m-%d")
+    return _window_start(ref).strftime("%Y-%m-%d")
 
 
 def date_in_two_day_window(date_str: str, ref_date: str) -> bool:
-    """date_str（YYYY-MM-DD…）是否落在 [ref-1, ref] 两天内。"""
+    """date_str 是否落在 [上一交易日, ref] 窗口内。"""
     day = _parse_date_safe(str(date_str))
     ref = _parse_date_safe(str(ref_date))
     if day is None or ref is None:
         return False
-    return (ref - timedelta(days=1)) <= day <= ref
+    return _window_start(ref) <= day <= ref
 
 
 # 每只股票公告条数上限：两日的公告大多 <12 条，超出按接口顺序（最新在前）截断。
@@ -149,6 +162,42 @@ def news_events_from_lines(lines: List[str], ref_date: str) -> List[dict]:
         if title:
             events.append({"source": "新闻", "date": day, "title": title})
     return events
+
+
+def _match_text(value: Any) -> str:
+    return re.sub(r"[^\w\u4e00-\u9fff]+", "", str(value or "").casefold())
+
+
+def wallstreetcn_holding_leads(
+    items: List[ImportantNews], positions: List[dict], ref_date: str,
+) -> Dict[str, List[dict]]:
+    """本地按实际持仓名或六码代码匹配媒体快讯，不生成任何方向性结论。"""
+    leads = {
+        str(position.get("code") or ""): []
+        for position in positions or [] if position.get("code")
+    }
+    for item in items or []:
+        day = item.published_at.strftime("%Y-%m-%d")
+        if not date_in_two_day_window(day, ref_date):
+            continue
+        searchable = _match_text(" ".join((item.title, *item.channels)))
+        for position in positions or []:
+            code = str(position.get("code") or "")
+            if not code:
+                continue
+            plain_code = "".join(re.findall(r"\d", code))[-6:]
+            name = _match_text(position.get("name"))
+            matched_name = len(name) >= 2 and name in searchable
+            matched_code = len(plain_code) == 6 and plain_code in searchable
+            if not (matched_name or matched_code):
+                continue
+            leads.setdefault(code, []).append({
+                "title": item.title,
+                "published_at": item.published_at.strftime("%Y-%m-%d %H:%M"),
+                "url": item.url,
+                "channels": list(item.channels),
+            })
+    return leads
 
 
 def fallback_direction(events: List[dict]) -> Optional[str]:
@@ -274,10 +323,12 @@ def fetch_news_events(code: str, ref_date: str) -> List[dict]:
     return news_events_from_lines(fetch_news(code, limit=NEWS_LIMIT), ref_date)
 
 
-def _default_chat_fn(messages: List[dict]) -> str:
+def _default_chat_fn(messages: List[dict], project_dir: str = ".") -> str:
     from ai_analysis import chat_completion, load_config
 
-    config = load_config(".")
+    # 必须用程序自己的 log_dir，而不是启动时的 cwd；从 ~ 启动时
+    # cwd 找不到项目内 ai_config.json，会静默降级为关键词口径。
+    config = load_config(project_dir)
     return chat_completion(messages, config, temperature=0.2, max_tokens=6000, timeout=120.0)
 
 
@@ -287,7 +338,8 @@ class NewsImpactService:
     """近两日利好/利空判定服务。get_impacts 是唯一入口，失败不抛、返回降级结果。
 
     state 结构（log_dir/news_impact_state.json，原子写）：
-      day / final_refreshed / events{code: [...]} / impacts[...] / ai_error
+      day / final_refreshed / events{code: [...]} / impacts[...] / ai_error /
+      wallstreetcn_leads{available, by_code, error}
     """
 
     def __init__(
@@ -297,7 +349,10 @@ class NewsImpactService:
         chat_fn: Optional[Callable[[List[dict]], str]] = None,
     ) -> None:
         self._state_path = os.path.join(log_dir, STATE_FILE_NAME)
-        self._chat_fn = chat_fn or _default_chat_fn
+        self._project_dir = log_dir
+        self._chat_fn = chat_fn or (
+            lambda messages: _default_chat_fn(messages, self._project_dir)
+        )
         self._log = log or (lambda message, level="INFO": None)
         self._state = self._load_state()
 
@@ -324,6 +379,10 @@ class NewsImpactService:
         need_refresh = (
             cached_day != day
             or cached_codes != set(wanted)
+            or "wallstreetcn_leads" not in state
+            # AI 首次失败后当天要允许下一轮恢复，不能把关键词降级结果
+            # 一直锁到收盘。
+            or bool(state.get("ai_error"))
             or (final_refresh and not state.get("final_refreshed"))
         )
         if need_refresh:
@@ -332,6 +391,13 @@ class NewsImpactService:
             self._save_state(state)
         impacts = state.get("impacts")
         return list(impacts) if isinstance(impacts, list) else None
+
+    def get_wallstreetcn_leads(self) -> Optional[dict]:
+        """返回独立的媒体线索结果，绝不混入利好/利空 AI 判定。"""
+        leads = self._state.get("wallstreetcn_leads")
+        if not isinstance(leads, dict):
+            return None
+        return json.loads(json.dumps(leads, ensure_ascii=False))
 
     # ── 内部 ──
 
@@ -352,18 +418,50 @@ class NewsImpactService:
                 if cached:
                     events.extend(e for e in cached if e.get("source") == "公告")
             try:
-                events.extend(fetch_news_events(code, day))
+                fresh_news = fetch_news_events(code, day)
             except Exception as error:
+                fresh_news = []
                 self._log(f"近两日利好利空: {name} 新闻取数失败: {error}", "WARNING")
+            if fresh_news:
+                events.extend(fresh_news)
+            elif cached:
+                # 终刷/重试时新闻接口失败或返回空，不能把上午已判定的
+                # 新闻证据丢掉；沿用缓存新闻，避免 AI 结论被降级固化。
+                events.extend(
+                    e for e in cached if e.get("source") == "新闻"
+                )
             events_by_code[code] = {"name": name, "events": events}
 
         impacts, ai_error = self._judge(events_by_code)
+        try:
+            wallstreetcn_leads = {
+                "available": True,
+                "by_code": wallstreetcn_holding_leads(
+                    fetch_wallstreetcn_important(),
+                    [
+                        {"code": code, "name": name}
+                        for code, name in wanted.items()
+                    ],
+                    day,
+                ),
+                "names": dict(wanted),
+                "error": None,
+            }
+        except Exception as error:
+            self._log(f"华尔街见闻重要快讯取数失败: {error}", "WARNING")
+            wallstreetcn_leads = {
+                "available": False,
+                "by_code": {},
+                "names": dict(wanted),
+                "error": str(error),
+            }
         return {
             "day": day,
             "final_refreshed": final_refresh,
             "events": {code: info["events"] for code, info in events_by_code.items()},
             "impacts": impacts,
             "ai_error": ai_error,
+            "wallstreetcn_leads": wallstreetcn_leads,
         }
 
     def _judge(self, events_by_code: Dict[str, dict]) -> tuple:

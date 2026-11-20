@@ -63,18 +63,38 @@ class ObservationPoolV3Tests(unittest.TestCase):
             self.assertEqual(record["related_sectors"], [])
             self.assertEqual(record["risk_evidence"], [])
 
-    def test_save_round_trip_uses_version_three(self):
+    def test_save_round_trip_uses_current_version(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "pool.json"
             path.write_text(json.dumps(legacy_payload()), encoding="utf-8")
             pool = ObservationPool(path)
             pool._save(pool.records)
             payload = json.loads(path.read_text(encoding="utf-8"))
-            self.assertEqual(payload["version"], 3)
-            self.assertFalse(payload["config"]["promotion_environment_gate_enabled"])
+            self.assertEqual(payload["version"], 4)
+            self.assertTrue(payload["config"]["promotion_environment_gate_enabled"])
             loaded = ObservationPool(path)
             self.assertIsNone(loaded.load_error)
             self.assertEqual(loaded.records["sh600000"]["state"], "OBSERVING")
+
+    def test_null_risk_facts_are_migrated_instead_of_treated_as_clear(self):
+        payload = legacy_payload()
+        record = payload["records"]["sh600000"]
+        record.update(
+            risk_facts=None,
+            risk_level=None,
+            price=9.8,
+            technical_assessment={"trend_weak": True, "level": "风险优先"},
+            trend_assessment={
+                "evidence": {"ma20": 10.2, "closes_below_ma20": 3},
+            },
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pool.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            pool = ObservationPool(path)
+        record = pool.records["sh600000"]
+        self.assertEqual(record["risk_level"], "high")
+        self.assertIn("有效跌破M20", record["risk_summary"])
 
     def test_required_rounds_follow_limit_streak(self):
         self.assertEqual(ObservationPool.required_confirmation_rounds(2), 2)
@@ -87,7 +107,8 @@ class ObservationPoolV3Tests(unittest.TestCase):
             "first_observed_date": "2026-10-20", "status": "observing",
             "strategy": CandidateStrategy.PRE_BREAKOUT.value,
             "state": CandidateState.OBSERVING.value,
-            "observation_dates": [], "weak_dates": [], "history": [],
+            "observation_dates": ["2026-10-22", "2026-10-23"],
+            "weak_dates": [], "history": [],
         }
         first = pool.observe_candidate_sample(
             "sh600001", datetime(2026, 10, 23, 10, 0),
@@ -108,7 +129,9 @@ class ObservationPoolV3Tests(unittest.TestCase):
             "first_observed_date": "2026-10-20", "status": "observing",
             "strategy": CandidateStrategy.LIMIT_UP_CONTINUATION.value,
             "state": CandidateState.OBSERVING.value,
-            "limit_streak": 3, "observation_dates": [], "weak_dates": [], "history": [],
+            "limit_streak": 3,
+            "observation_dates": ["2026-10-22", "2026-10-23"],
+            "weak_dates": [], "history": [],
         }
         current = pool.records["sh600002"]
         for minute in (0, 20, 40):

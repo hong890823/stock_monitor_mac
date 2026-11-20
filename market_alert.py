@@ -96,6 +96,11 @@ class MarketAlertEngine:
         self.speed_volume_confirm_ratio = self.config.get(
             'speed_volume_confirm_ratio', 1.5
         )
+        # 急跌确认的"未企稳"门槛：上一窗挂起 pending 后，下一窗跌幅仍
+        # 需 ≤ 该值才算急跌延续（默认 -0.1%）；高于它视为已企稳。
+        self.speed_continuation_min_pct = self.config.get(
+            'speed_continuation_min_pct', -0.1
+        )
         self.speed_window = self.config.get('speed_window', 300)  # 5分钟
 
         # ── 量能阈值（相对同时段基线） ──
@@ -110,12 +115,16 @@ class MarketAlertEngine:
         self.recovery_min_drop = self.config.get('recovery_min_drop', -0.8)  # 此前至少跌0.8%
 
         # ── 多指数共振条件 ──
-        self.correlation_conditions = self.config.get('correlation_conditions', {
+        # 与默认值合并，允许用户只覆盖个别键；默认值与历史硬编码行为一致。
+        self.correlation_conditions = {
             'min_falling_count': 2,      # 至少2个指数下跌
             'min_falling_pct': -0.8,     # 每个跌幅至少-0.8%
             'min_avg_pct': -0.7,         # 平均跌幅至少-0.7%
             'severe_single_pct': -1.2,   # 或单个指数跌幅达-1.2%
-        })
+        }
+        self.correlation_conditions.update(
+            self.config.get('correlation_conditions') or {}
+        )
 
         # ── 重新武装阈值 ──
         self.rearm_threshold = self.config.get('rearm_threshold', -0.6)
@@ -400,6 +409,13 @@ class MarketAlertEngine:
             },
         )
 
+    def _level_for_pct(self, change_pct: float) -> Optional[AlertLevel]:
+        """按绝对跌幅阈值反推应报级别；用于合并通知与标题对齐。"""
+        for level in (AlertLevel.CRASH, AlertLevel.DANGER, AlertLevel.WARNING):
+            if change_pct <= self.absolute_thresholds[level] + 1e-9:
+                return level
+        return None
+
     def _worst_snapshot(self) -> Optional[IndexSnapshot]:
         """当前跌幅最深的指数快照。"""
         worst = None
@@ -423,6 +439,9 @@ class MarketAlertEngine:
         time_diff = (now - old_snapshot.timestamp).total_seconds()
         if time_diff < self.speed_window * 0.8:
             return None
+        # 午休/断网/睡眠后的“跨中断涨跌”不是过去 5 分钟速度。
+        if time_diff > self.speed_window * 1.2:
+            return None
         return (snapshot.price - old_snapshot.price) / old_snapshot.price * 100
 
     @staticmethod
@@ -439,6 +458,23 @@ class MarketAlertEngine:
         price_change: float,
         volume_info: Optional[Dict] = None,
     ) -> MarketAlert:
+        # 级别映射（对齐文档语义）：文档约定 DANGER/CRASH 才走时效性打断
+        # （置顶横幅 + 音效）。单指数急跌本质是风险的先行信号而非大盘
+        # 风险本身，因此仅普通急跌档保持 WARNING（普通通知，不打断）；
+        # 当 5 分钟跌幅达到 speed_thresholds 的 CRASH 值（默认 -1.2%，即
+        # 文档的"严重风险/系统性风险"档）时才升到 CRASH 级别，让通知侧
+        # 按 urgent 通道打断。介于 WARNING 与 CRASH 之间的跌幅不升
+        # DANGER——单指数急跌不足以定性"大盘风险"，保守取 WARNING。
+        if price_change <= self.speed_thresholds[AlertLevel.CRASH] + 1e-9:
+            level = AlertLevel.CRASH
+            icon = '🛑'
+            title = f"🛑 {snapshot.name} 严重急跌"
+            tail_text = "急跌幅度已达严重档，请立即核对风险位。"
+        else:
+            level = AlertLevel.WARNING
+            icon = '⚠️'
+            title = f"⚠️ {snapshot.name} 急跌风险"
+            tail_text = "尚非大盘风险。"
         volume_text = ""
         extra_info = {
             'speed_pct_per_min': price_change / 5,
@@ -454,13 +490,13 @@ class MarketAlertEngine:
                 'volume_ratio': volume_info['ratio'],
             })
         return MarketAlert(
-            level=AlertLevel.WARNING,
-            title=f"⚠️ {snapshot.name} 急跌风险",
+            level=level,
+            title=title,
             body=(
                 f"过去5分钟下跌 {abs(price_change):.2f}%{volume_text}；"
-                "尚非大盘风险。"
+                f"{tail_text}"
             ),
-            icon='⚠️',
+            icon=icon,
             index_name=snapshot.name,
             change_pct=price_change,
             timestamp=snapshot.timestamp,
@@ -486,14 +522,19 @@ class MarketAlertEngine:
             return None
         state.last_speed_slot = speed_slot
 
-        if state.speed_volume_pending and price_change < 0:
-            volume_info = state.speed_volume_pending
-            state.speed_volume_pending = None
-            state.level_triggered.add('speed_index_risk')
-            return self._make_index_speed_alert(
-                snapshot, price_change, volume_info
-            )
-        if price_change >= 0:
+        if state.speed_volume_pending is not None:
+            # 急跌确认的"未企稳"门槛：旧逻辑只要 price_change < 0（哪怕
+            # -0.01%）就触发"急跌延续"，微跌噪声也打断用户。改为下一窗
+            # 仍明显下跌（≤ speed_continuation_min_pct，默认 -0.1%）才算
+            # 未企稳；高于该值（微跌或反弹）视为已企稳，清除 pending
+            # 且不发提醒。
+            if price_change <= self.speed_continuation_min_pct + 1e-9:
+                volume_info = state.speed_volume_pending
+                state.speed_volume_pending = None
+                state.level_triggered.add('speed_index_risk')
+                return self._make_index_speed_alert(
+                    snapshot, price_change, volume_info
+                )
             state.speed_volume_pending = None
 
         if price_change <= self.speed_thresholds[AlertLevel.DANGER] + 1e-9:
@@ -554,8 +595,12 @@ class MarketAlertEngine:
             change = self._speed_window_change(snapshot)
             if change is not None:
                 changes.append((snapshot, change))
+        # 用 speed_thresholds[WARNING] 而非硬编码 -0.5，与 _check_speed_alert
+        # 的口径保持一致（配置改速度阈值时此处同步生效）。
+        warning_speed = self.speed_thresholds[AlertLevel.WARNING]
         falling = [
-            (s, change) for s, change in changes if change <= -0.5 + 1e-9
+            (s, change) for s, change in changes
+            if change <= warning_speed + 1e-9
         ]
         if len(falling) < 2:
             return None
@@ -602,6 +647,11 @@ class MarketAlertEngine:
         if old_snapshot is None:
             self._volume_check_cache[cache_key] = None
             return None
+        gap = (snapshot.timestamp - old_snapshot.timestamp).total_seconds()
+        if gap > self.speed_window * 1.2:
+            # 数据中断后的累计量差不是 5 分钟量能，不能拿来比基线。
+            self._volume_check_cache[cache_key] = None
+            return None
 
         interval_volume = snapshot.volume - old_snapshot.volume
         if interval_volume < 0:
@@ -609,6 +659,8 @@ class MarketAlertEngine:
             return None
 
         intervals = self._volume_intervals[code]
+        # 用最近 4 个已记录槽位作基线；至少 1 个即可判定（开盘初期量能
+# 变化本身就是信号）。跨午休/断网造成的长间隔已在上方 gap 检查中剔除。
         baseline_values = [
             value for slot, value in intervals if slot < cache_key[1]
         ][-4:]
@@ -684,22 +736,39 @@ class MarketAlertEngine:
         )
 
     def check_correlation(self, snapshots: List[IndexSnapshot]) -> Optional[MarketAlert]:
-        """检查多指数共振（合并通知）"""
+        """检查多指数共振（合并通知）。
+
+        阈值读 self.correlation_conditions（min_falling_count /
+        min_falling_pct / min_avg_pct / severe_single_pct），默认值与
+        策略文档一致：≥2 个指数跌幅 ≤-0.8% 且均值 ≤-0.7%，或全跌且
+        其一 ≤-1.2%。
+        """
         if self._correlation_triggered_today:
             return None
 
         if len(snapshots) < 2:
             return None
 
-        # 条件1：至少2个指数跌幅达-0.8%，且平均跌幅达-0.7%
-        falling_major = [s for s in snapshots if s.change_pct <= -0.8]
+        # 条件1：至少 min_falling_count 个指数跌幅达 min_falling_pct，
+        # 且快照平均涨跌幅达 min_avg_pct（此前 avg_change 只展示不参与判定，
+        # 与 docstring 声称的口径不符，这里改为真正参与判定）。
+        conditions = self.correlation_conditions
+        falling_major = [
+            s for s in snapshots
+            if s.change_pct <= conditions['min_falling_pct']
+        ]
         avg_change = sum(s.change_pct for s in snapshots) / len(snapshots)
 
-        condition1 = len(falling_major) >= 2
+        condition1 = (
+            len(falling_major) >= conditions['min_falling_count']
+            and avg_change <= conditions['min_avg_pct']
+        )
 
-        # 条件2：三个指数同时下跌，且至少一个跌幅达-1.2%
+        # 条件2：三个指数同时下跌，且至少一个跌幅达 severe_single_pct
         all_falling = all(s.change_pct < 0 for s in snapshots)
-        has_severe = any(s.change_pct <= -1.2 for s in snapshots)
+        has_severe = any(
+            s.change_pct <= conditions['severe_single_pct'] for s in snapshots
+        )
 
         condition2 = all_falling and has_severe and len(snapshots) >= 3
 
@@ -709,14 +778,19 @@ class MarketAlertEngine:
             # 构建指数列表
             indices_text = self._format_indices_from_snapshots(snapshots)
 
+            level = (
+                AlertLevel.DANGER
+                if avg_change <= -1.5 else AlertLevel.WARNING
+            )
+            icon = '🚨' if level == AlertLevel.DANGER else '📉'
             return MarketAlert(
-                level=AlertLevel.DANGER,
-                title="🚨 大盘风险预警",
+                level=level,
+                title=f"{icon} 大盘风险预警",
                 body=(
                     f"{indices_text}\n多个主要指数日跌幅达到风险阈值，"
                     "请核对仓位风险。"
                 ),
-                icon='🚨',
+                icon=icon,
                 index_name='多指数',
                 change_pct=avg_change,
                 timestamp=datetime.now(),
@@ -771,6 +845,45 @@ class MarketAlertEngine:
         title = highest.title
         icon = highest.icon
         body = highest.body
+
+        # 标题跌幅必须取本轮最惨的触发项，而不是“最高级别里先入队的那只”。
+        # 绝对跌幅合并时取全场最惨指数；速度/量能类则取本轮 change_pct 最负的
+        # 那条告警，不能拿它的速度跌幅去套绝对跌幅阈值。
+        absolute_alerts = [
+            item for item in self._pending_alerts
+            if item.alert_type == 'absolute'
+        ]
+        if absolute_alerts:
+            worst = self._worst_snapshot()
+            if worst is not None:
+                headline_pct = worst.change_pct
+                headline_name = worst.name
+                derived = self._level_for_pct(worst.change_pct)
+                rank = {
+                    AlertLevel.INFO: 0, AlertLevel.WARNING: 1,
+                    AlertLevel.DANGER: 2, AlertLevel.CRASH: 3,
+                }
+                if derived is not None and rank[derived] > rank.get(level, 0):
+                    level = derived
+                    icon = {AlertLevel.WARNING: '📉', AlertLevel.DANGER: '🚨',
+                            AlertLevel.CRASH: '🛑'}[level]
+                    label = {AlertLevel.WARNING: '转弱提醒', AlertLevel.DANGER: '跌幅风险',
+                             AlertLevel.CRASH: '严重下跌'}[level]
+                    title = f"{icon} {worst.name} {label}"
+                elif worst.name != highest.index_name:
+                    title = f"{icon} {worst.name} {highest.title.split(' ')[-1]}"
+        else:
+            headline_alert = min(
+                self._pending_alerts, key=lambda item: item.change_pct
+            )
+            if headline_alert is not highest:
+                headline_pct = headline_alert.change_pct
+                headline_name = headline_alert.index_name
+                level = headline_alert.level
+                title = headline_alert.title
+                icon = headline_alert.icon
+                body = headline_alert.body
+
         if indices_text and indices_text not in body:
             body = f"{indices_text}\n{body}"
 

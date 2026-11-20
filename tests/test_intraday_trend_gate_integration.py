@@ -144,8 +144,9 @@ class IntradayTrendGateTests(unittest.TestCase):
         )
 
     def test_down_major_rebound_copy_says_rebound_not_uptrend(self):
+        # 口径统一（文档 §四.3）：非持仓不产生突破类信号，改用持仓参数验证文案。
         signal = IntradayTactics().evaluate(
-            **intraday_params(price=12.2, change_pct=2.0, volume_ratio=1.5),
+            **intraday_params(price=12.2, change_pct=2.0, volume_ratio=1.5, quantity=500),
             trade_permissions=risk_only(),
             trend=trend(MajorTrend.DOWN, ShortTrend.REBOUND, TrendConflict.DOWN_MAJOR_REBOUND),
         )

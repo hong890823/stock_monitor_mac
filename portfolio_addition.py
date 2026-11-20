@@ -8,8 +8,17 @@ from typing import Any, Literal, Mapping, Optional, Tuple
 
 import pandas as pd
 
+from sector_leaders import effective_limit_pct, limit_up_price as compute_limit_up_price
+
 
 LOT = 100
+
+# 亏损季哨兵值：当季净利 ≤ 0 时 profit_yoy 无定义（None），quarter_trends 用
+# 该极端负增长哨兵记录该季，使「最近两季双降」否决用真实最近两季判定（否则
+# 亏损季被跳过、窗口回退到更早季度）。真实 profit_yoy 数学上恒 > -100，
+# 因此 <= 该值即无歧义地表示「亏损季」。fundamental_health 侧用
+# net_profit<=0 直接判定，不依赖此常量（保持提醒链 import 轻量）。
+LOSS_QUARTER_SENTINEL = -100.0
 
 
 @dataclass(frozen=True)
@@ -44,6 +53,9 @@ class FundamentalSnapshot:
     risks: Tuple[str, ...] = ()
     notes: Tuple[str, ...] = ()
     quarter_trends: Tuple[Tuple[float, float], ...] = ()
+    # analyzed_at 是财报报告期；fetched_at 是实际抓取时间。30 天新鲜度
+    # 必须看抓取时间，否则季报发布一个月后所有评估都会被误判过期。
+    fetched_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -54,7 +66,8 @@ class HoldingAssessmentInput:
     cost: float
     price: float
     total_capital: float
-    available_capital: float
+    # None=未填（未知，不封顶）；0=真实无现金（不给数量）。
+    available_capital: Optional[float]
     max_position_pct: float
     daily_history: pd.DataFrame
     technical: Mapping[str, Any]
@@ -82,6 +95,16 @@ class AdditionRecommendation:
     reasons: Tuple[str, ...]
     missing: Tuple[str, ...]
     legacy_technical_score: float = 0.0
+    # 筑底阶段轻仓试错（2026-10）：不进入正常加仓排名（selected 恒 False），
+    # 报告侧用 probe 单独展示，避免把试错包装成普通买入/加仓。
+    probe: bool = False
+    probe_cap_amount: Optional[float] = None
+    passed_checks: Tuple[str, ...] = ()
+    signal_blockers: Tuple[str, ...] = ()
+    data_issues: Tuple[str, ...] = ()
+    capital_issues: Tuple[str, ...] = ()
+    assessment_error: bool = False
+    diagnostics_available: bool = False
 
 
 @dataclass(frozen=True)
@@ -93,6 +116,71 @@ class ResampledHistory:
 
 def clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
     return max(low, min(high, float(value)))
+
+
+def snapshot_from_result(
+    result: Any,
+    analyzed_at: str,
+    health_level: str,
+    fetched_at: str = "",
+) -> FundamentalSnapshot:
+    """FundamentalResult → FundamentalSnapshot（加仓链快照转换）。
+
+    供 PortfolioAdditionService 与 fundamental_health.publish_shared 共用
+    （双缓存统一：一次抓取同时写提醒链内存缓存与本快照）。
+    """
+    quarters = list(getattr(result, "quarters", []) or [])
+    quarter_trends = []
+    for quarter in quarters:
+        revenue = getattr(quarter, "revenue_yoy", None)
+        profit = getattr(quarter, "profit_yoy", None)
+        if profit is None:
+            profit = getattr(quarter, "net_profit_yoy", None)
+        if profit is None:
+            net_profit = getattr(quarter, "net_profit", None)
+            if isinstance(net_profit, (int, float)) and not isinstance(net_profit, bool) and net_profit <= 0:
+                # 亏损季（含由盈转亏）同比无定义：记哨兵值让该季参与
+                # 「最近两季」判定，避免 quarter_trends[-2:] 窗口回退错位。
+                profit = LOSS_QUARTER_SENTINEL
+        if revenue is not None and profit is not None:
+            quarter_trends.append((float(revenue), float(profit)))
+    latest = quarters[-1] if quarters else None
+    revenue_yoy = getattr(latest, "revenue_yoy", None) if latest else None
+    profit_yoy = getattr(latest, "profit_yoy", None) if latest else None
+    if latest and profit_yoy is None:
+        profit_yoy = getattr(latest, "net_profit_yoy", None)
+    risks = []
+    for risk in list(getattr(result, "risks", []) or []):
+        # GOOD 级是正面确认项（净现金为正/现金流落袋等），不是风险；
+        # 混进 risks 会让 portfolio_addition 的治理分反向扣分——基本面越好扣越狠
+        level = getattr(risk, "level", None)
+        if getattr(level, "name", "") == "GOOD":
+            continue
+        text = str(getattr(risk, "text", "") or "")
+        if text:
+            risks.append(text)
+    return FundamentalSnapshot(
+        analyzed_at=analyzed_at,
+        score=int(getattr(result, "score", 0)),
+        health_level=health_level,
+        revenue_yoy=None if revenue_yoy is None else float(revenue_yoy),
+        profit_yoy=None if profit_yoy is None else float(profit_yoy),
+        deduct_ratio=getattr(result, "deduct_ratio", None),
+        gross_margin=getattr(result, "gross_margin", None),
+        net_margin=getattr(result, "net_margin", None),
+        ocf_to_profit=getattr(result, "ocf_to_profit", None),
+        roe=getattr(result, "roe", None),
+        current_pe=getattr(result, "current_pe", None),
+        current_pb=getattr(result, "current_pb", None),
+        pe_percentile=getattr(result, "pe_percentile", None),
+        pb_percentile=getattr(result, "pb_percentile", None),
+        fair_low=getattr(result, "fair_low", None),
+        fair_high=getattr(result, "fair_high", None),
+        risks=tuple(risks),
+        notes=tuple(str(note) for note in list(getattr(result, "notes", []) or [])),
+        quarter_trends=tuple(quarter_trends),
+        fetched_at=fetched_at,
+    )
 
 
 def _valid_history(history: pd.DataFrame) -> pd.DataFrame:
@@ -228,6 +316,9 @@ def fundamental_blockers(
     if snapshot.health_level == "ALERT":
         blockers.append("基本面等级为 ALERT")
     trends = tuple(snapshot.quarter_trends or ())
+    if trends and trends[-1][1] <= LOSS_QUARTER_SENTINEL:
+        # 亏损季哨兵：最近一季单季亏损（由盈转亏口径），业绩变脸。
+        blockers.append("最近一季单季亏损（由盈转亏），业绩变脸")
     if len(trends) >= 2 and all(
         revenue_yoy <= -20 and profit_yoy <= -20
         for revenue_yoy, profit_yoy in trends[-2:]
@@ -318,7 +409,7 @@ def suggest_add_quantity(
     price: float,
     stop_price: float,
     total_capital: float,
-    available_capital: float,
+    available_capital: Optional[float],
     current_value: float,
     max_position_pct: float,
 ) -> int:
@@ -329,6 +420,17 @@ def suggest_add_quantity(
         return 0
     if total_capital <= 0 or current_value < 0 or max_position_pct <= 0:
         return 0
+    # 可用资金口径（2026-10 双义修复）：None=未填（未知，不拿未知数据绕过
+    # 仓位上限）；数值 0（或负数）= 真实无现金，不输出买入数量。
+    if available_capital is not None:
+        try:
+            available_capital = float(available_capital)
+            if not math.isfinite(available_capital):
+                available_capital = None
+        except (TypeError, ValueError):
+            available_capital = None
+        if available_capital is not None and available_capital <= 0:
+            return 0
     distance = max((price - stop_price) / price, 0.01)
     if distance > 0.10:
         return 0
@@ -336,7 +438,7 @@ def suggest_add_quantity(
     max_value = total_capital * max_position_pct / 100.0
     cap_shares = max(0.0, max_value - current_value) / price
     shares = min(risk_shares, cap_shares)
-    if math.isfinite(float(available_capital)) and available_capital > 0:
+    if available_capital is not None and available_capital > 0:
         shares = min(shares, available_capital / price)
     return int(shares // LOT) * LOT
 
@@ -369,7 +471,9 @@ def _fresh_fundamental(snapshot, now) -> Tuple[bool, str]:
     if snapshot is None:
         return False, "基本面快照缺失"
     try:
-        analyzed_at = datetime.fromisoformat(snapshot.analyzed_at)
+        analyzed_at = datetime.fromisoformat(
+        snapshot.fetched_at or snapshot.analyzed_at
+    )
     except (TypeError, ValueError):
         return False, "基本面分析日期无效"
     if analyzed_at.tzinfo is not None:
@@ -382,7 +486,7 @@ def _fresh_fundamental(snapshot, now) -> Tuple[bool, str]:
         return False, "基本面分析日期在未来"
     if age_days > 30:
         return False, "基本面快照超过30天"
-    return True, f"基本面分析于{snapshot.analyzed_at[:10]}"
+    return True, f"基本面抓取于{(snapshot.fetched_at or snapshot.analyzed_at)[:10]}"
 
 
 def _range_position_60(frame: pd.DataFrame, price: float) -> Optional[float]:
@@ -396,9 +500,45 @@ def _range_position_60(frame: pd.DataFrame, price: float) -> Optional[float]:
     return (price - low) / (high - low)
 
 
+def _capital_issues(item: HoldingAssessmentInput, stop_price: float) -> Tuple[str, ...]:
+    issues = []
+    total_valid = math.isfinite(item.total_capital) and item.total_capital > 0
+    if not total_valid:
+        issues.append("总资金未设置或无效，无法计算风险预算；请核实资金配置")
+    cash = item.available_capital
+    if cash is None:
+        issues.append("可用资金未填写，参考数量未按现金封顶，执行前需核实")
+    else:
+        try:
+            cash = float(cash)
+        except (TypeError, ValueError):
+            cash = float("nan")
+        if not math.isfinite(cash):
+            issues.append("可用资金配置无效，参考数量未按现金封顶，执行前需核实")
+        elif cash <= 0:
+            issues.append("可用资金设置为0或负数，不安排数量；配置值不代表已核实账户余额")
+        elif item.price > 0 and cash < item.price * LOT:
+            issues.append("按可用资金配置不足买入一手")
+    if not math.isfinite(item.max_position_pct) or item.max_position_pct <= 0:
+        issues.append("单股仓位上限未设置或无效")
+    elif total_valid and item.price > 0:
+        remaining = item.total_capital * item.max_position_pct / 100 - item.quantity * item.price
+        if remaining <= 0:
+            issues.append("单股仓位已达上限，无新增空间")
+        elif remaining < item.price * LOT:
+            issues.append("单股剩余仓位空间不足一手")
+    if total_valid and 0 < stop_price < item.price:
+        distance = max((item.price - stop_price) / item.price, .01)
+        if distance <= .10 and item.total_capital * .005 / (item.price * distance) < LOT:
+            issues.append("按现有止损距离和总资金计算的风险预算不足一手")
+    return tuple(issues)
+
+
 def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecommendation:
     missing = list(item.missing)
     reasons = []
+    passed_checks = []
+    data_issues = []
     try:
         assessment = item.technical.get("technical_assessment") or item.technical.get("unified_technical_assessment") or {}
         unified_score = assessment.get("technical_score")
@@ -417,6 +557,8 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
         permissions = item.technical.get("trade_permissions") or {}
         major_down = major_trend in {"DOWN", "大趋势向下"}
         bottoming = major_trend in {"BOTTOMING", "筑底阶段"}
+        probe_allowed = False
+        probe_cap_amount = None
         history = _valid_history(item.daily_history)
         history = history[history["date"] <= pd.Timestamp(now)]
         if len(history) < 250:
@@ -438,6 +580,7 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
             yearly_score = monthly_score = weekly_score = 0.0
             legacy_technical_score = 0.0
         else:
+            passed_checks.append("日线、MA250及年/月/周完整周期数据齐备")
             yearly_score = score_period(
                 resampled["Y"].completed, item.price, ma250
             )
@@ -459,25 +602,44 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
         fresh_fundamental, freshness_text = _fresh_fundamental(item.fundamental, now)
         if fresh_fundamental:
             reasons.append(freshness_text)
+            passed_checks.append(freshness_text)
             fundamental_score = score_fundamental(item.fundamental, item.price)
             blockers = list(fundamental_blockers(item.fundamental, item.price))
+            if "基本面合理估值区间缺失" in blockers:
+                data_issues.append("基本面合理估值区间缺失")
+            if not blockers:
+                passed_checks.append("基本面未触发否决条件")
         else:
             fundamental_score = 0.0
             blockers = [freshness_text]
+            data_issues.append(freshness_text)
 
         stop_price = trusted_stop_price(item.technical, item.price)
         if stop_price <= 0:
             blockers.append("可信止损位缺失")
+            data_issues.append("可信止损位缺失")
         elif (item.price - stop_price) / item.price > 0.10:
             blockers.append("止损距离超过10%")
+        else:
+            passed_checks.append("可信止损距离不超过10%")
 
         range_position = _range_position_60(history, item.price)
         if range_position is not None and range_position >= 0.85:
             blockers.append("近60日区间位置达到85%以上")
         elif range_position is not None:
             reasons.append(f"近60日区间位置{range_position * 100:.0f}%")
+            passed_checks.append("近60日区间位置低于85%")
 
         limit_up_price = item.technical.get("limit_up_price")
+        if limit_up_price is None:
+            # 生产技术数据不直接给 limit_up_price；用昨收 + 板块涨跌停幅度补算，
+            # 否则“现价处于涨停价附近不得新增”是永远不触发的死门。
+            previous_close = (
+                (item.technical.get("opening") or {}).get("previous_close")
+            )
+            limit_up_price = compute_limit_up_price(
+                previous_close, effective_limit_pct(item.code)
+            )
         if (
             limit_up_price is not None
             and math.isfinite(float(limit_up_price))
@@ -487,6 +649,8 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
 
         if not item.technical.get("entry_can_buy"):
             blockers.append("日线没有可执行入场结构")
+        else:
+            passed_checks.append("日线入场结构通过")
         if item.technical.get("trend_weak"):
             blockers.append("日线趋势转弱")
         if assessment.get("trend_weak") or assessment.get("level") == "风险优先":
@@ -497,6 +661,8 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
             blockers.append("年K趋势偏弱")
         if not missing and monthly_score < 45:
             blockers.append("月K趋势偏弱")
+        if not missing and yearly_score >= 45 and monthly_score >= 45:
+            passed_checks.append("年K、月K趋势分均不低于45")
 
         composite_score = clamp(
             technical_score * 0.60 + fundamental_score * 0.40
@@ -516,6 +682,7 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
         elif bottoming:
             high_safe = high_state in {"", "NOT_HIGH", "非高位", "SECOND_WAVE_CONFIRMED", "二波确认"}
             probe_allowed = bool(permissions.get("allow_probe", False)) and high_safe
+            probe_cap_amount = None
             if not probe_allowed:
                 blockers.append("筑底阶段只允许观察，暂不安排轻仓试错")
                 shares = 0
@@ -528,12 +695,19 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
                         / 100.0
                         * 0.25
                     )
+                probe_cap_amount = cap_amount
                 cap_shares = int(cap_amount // item.price // LOT) * LOT if item.price > 0 else 0
-                available_shares = (
-                    int(item.available_capital // item.price // LOT) * LOT
-                    if item.price > 0 and item.available_capital > 0 else 0
-                )
-                shares = min(shares, cap_shares, available_shares)
+                # 可用资金 None=未知（不封顶）；数值 0=真实无现金（试错也不安排）。
+                if item.available_capital is None:
+                    cash_shares = cap_shares
+                elif item.available_capital <= 0:
+                    cash_shares = 0
+                else:
+                    cash_shares = (
+                        int(item.available_capital // item.price // LOT) * LOT
+                        if item.price > 0 else 0
+                    )
+                shares = min(shares, cap_shares, cash_shares)
                 reasons.append("筑底阶段仅安排不超过初始仓位金额25%的轻仓试错")
         else:
             high_blocked = high_state in {
@@ -556,6 +730,10 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
             blockers.append("综合分低于70")
         if technical_score < 65:
             blockers.append("技术分低于65")
+        elif assessment:
+            passed_checks.append("统一技术分不低于65")
+        if composite_score >= 70:
+            passed_checks.append("综合分不低于70")
         if not assessment:
             shares = 0
         elif (
@@ -567,7 +745,34 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
         if shares < LOT:
             blockers.append("参考数量不足一手")
 
+        capital_issues = list(_capital_issues(item, stop_price))
+        if bottoming and probe_allowed and probe_cap_amount is not None and item.price > 0:
+            if probe_cap_amount < item.price * LOT:
+                capital_issues.append("筑底试错金额上限不足一手")
+        data_issues = list(dict.fromkeys(missing + data_issues))
+        signal_blockers = [reason for reason in blockers if reason not in data_issues]
+        if high_state in {"MISSING", "数据不足"}:
+            data_issues.append("高位结构数据不足，新增资金门控待确认")
+            high_blocker = f"高位结构不允许新增资金：{high_state}"
+            if high_blocker in signal_blockers:
+                signal_blockers.remove(high_blocker)
+        unavailable_scores = []
+        if not assessment:
+            unavailable_scores.append("技术分低于65")
+            data_issues.append("统一技术分待重算，未判定分数是否达标")
+        if not assessment or not fresh_fundamental:
+            unavailable_scores.append("综合分低于70")
+            data_issues.append("综合分依赖的数据未齐备，未判定分数是否达标")
+        signal_blockers = [reason for reason in signal_blockers if reason not in unavailable_scores]
+        if "参考数量不足一手" in signal_blockers and (
+            capital_issues or data_issues or len(signal_blockers) > 1
+        ):
+            signal_blockers.remove("参考数量不足一手")
+
         selected = not missing and not blockers and not bottoming and not major_down
+        # 筑底轻仓试错：selected 保持 False（不进正常加仓排名），但 probe 股数
+        # 与理由通过 probe 字段单独透出，报告侧独立展示。
+        probe = bool(bottoming and probe_allowed and shares >= LOT)
         if selected:
             reasons.extend((
                 f"综合分{composite_score:.1f}",
@@ -604,6 +809,13 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
             reasons=tuple(reasons),
             missing=tuple(missing),
             legacy_technical_score=legacy_technical_score,
+            probe=probe,
+            probe_cap_amount=probe_cap_amount if probe else None,
+            passed_checks=tuple(passed_checks),
+            signal_blockers=tuple(signal_blockers),
+            data_issues=tuple(data_issues),
+            capital_issues=tuple(capital_issues),
+            diagnostics_available=True,
         )
     except (TypeError, ValueError, KeyError, AttributeError) as error:
         return AdditionRecommendation(
@@ -624,6 +836,8 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
             reasons=(f"评估失败：{error}",),
             missing=(str(error),),
             legacy_technical_score=0.0,
+            assessment_error=True,
+            diagnostics_available=True,
         )
 
 

@@ -48,6 +48,9 @@ def _finite_number(value: Any) -> bool:
 def _validate_snapshot(record: Any) -> FundamentalSnapshot:
     if not isinstance(record, dict):
         raise ValueError("基本面记录必须是对象")
+    record = dict(record)
+    # 旧缓存没有抓取时间字段：回填为空，新鲜度回退到报告期，保持可读。
+    record.setdefault("fetched_at", "")
     expected = {field.name for field in fields(FundamentalSnapshot)}
     missing = sorted(expected - set(record))
     extra = sorted(set(record) - expected)
@@ -167,7 +170,9 @@ class PortfolioAdditionStore:
             self.last_error = "待检查的基本面快照无效"
             return False
         try:
-            analyzed_at = datetime.fromisoformat(snapshot.analyzed_at)
+            analyzed_at = datetime.fromisoformat(
+                snapshot.fetched_at or snapshot.analyzed_at
+            )
             current = datetime.fromisoformat(now.isoformat())
         except (TypeError, ValueError):
             self.last_error = "基本面分析日期无效"

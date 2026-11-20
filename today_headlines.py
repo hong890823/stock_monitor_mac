@@ -19,6 +19,7 @@ REFRESH_INTERVAL = timedelta(minutes=30)
 CHANNEL_LABELS = {
     "EASTMONEY": "东方财富",
     "SINA": "新浪财经",
+    "WALLSTREETCN": "华尔街见闻",
     "TECHMEME": "Techmeme",
     "INFOQ": "InfoQ",
     "JIQIZHIXIN": "机器之心",

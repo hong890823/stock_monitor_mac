@@ -205,16 +205,16 @@ class ObservationEntryTests(unittest.TestCase):
     def test_pool_labels_daily_candidates_and_historical_prices_explicitly(self):
         text = '\n'.join(self.pool.menu_lines(at=self.now))
         self.assertNotIn('可介入候选', text)
-        self.assertIn('日线候选', text)
-        self.assertIn('复核收盘价', text)
-        self.assertIn('涨停附近', text)
+        self.assertIn('可参与', text)
+        self.assertIn('观察池摘要', text)
+        self.assertIn('买点已确认', text)
 
     def test_saved_alert_price_is_not_presented_as_current_quote(self):
         self.check(0)
         self.check(1)
         self.pool.record_entry_alert(self.check(2))
         text = '\n'.join(self.pool.menu_lines(at=self.now + timedelta(minutes=3)))
-        self.assertIn('今日提醒记录', text)
+        self.assertIn('今日提醒1', text)
         self.assertIn('非当前买点', text)
         self.assertIn('当时触发价11.16', text)
         self.assertNotIn('现价11.16', text)

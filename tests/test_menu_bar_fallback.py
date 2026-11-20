@@ -11,11 +11,13 @@ import menu_bar_window
 from menu_bar_window import (
     MenuBarFallbackWindow,
     MenuPopupController,
+    ScrollableInputDialog,
     ScreenGeometry,
     clamp_window_origin,
     configure_overlay_window,
     default_window_origin,
     build_window_layout,
+    build_scrollable_input_layout,
     resolve_close_action,
     load_window_origin,
     save_window_origin,
@@ -51,6 +53,23 @@ class MenuBarFallbackTests(unittest.TestCase):
         self.assertEqual(layout.body_gap, 12.0)
         self.assertGreaterEqual(layout.body_height, 75.0)
         self.assertEqual(layout.body_x, 18.0)
+
+    def test_scrollable_input_layout_stays_inside_a_bounded_dialog(self):
+        layout = build_scrollable_input_layout()
+
+        self.assertEqual((layout.width, layout.height), (620.0, 388.0))
+        self.assertLess(layout.height, 500.0)
+        self.assertGreater(layout.report_height, layout.input_height)
+        self.assertEqual(
+            ScrollableInputDialog.accessory_size(),
+            (layout.width, layout.height),
+        )
+
+    def test_scrollable_input_dialog_uses_scroll_views_for_long_content(self):
+        source = inspect.getsource(ScrollableInputDialog._make_text_scroll)
+        self.assertIn("NSScrollView", source)
+        self.assertIn("setHasVerticalScroller_(True)", source)
+        self.assertIn("setWidthTracksTextView_(True)", source)
 
     def test_window_header_uses_clean_close_control_without_menu_hint(self):
         source = inspect.getsource(MenuBarFallbackWindow._create_window)

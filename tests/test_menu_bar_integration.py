@@ -6,6 +6,7 @@ import inspect
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import stock_menubar
 from menu_bar_window import (
     build_summary,
     build_watchlist_quotes,
@@ -58,7 +59,7 @@ class MenuBarIntegrationTests(unittest.TestCase):
         from stock_menubar import StockMenuBar
 
         source = inspect.getsource(StockMenuBar.__init__)
-        self.assertIn('"📈 监控股票", callback=None', source)
+        self.assertIn('"👀 监控", callback=None', source)
         self.assertNotIn('📋 查看全部行情', source)
         refresh_source = inspect.getsource(StockMenuBar._refresh_menu_display)
         self.assertNotIn('📋 查看全部行情', refresh_source)
@@ -67,37 +68,77 @@ class MenuBarIntegrationTests(unittest.TestCase):
         self.assertIn('setSubmenu_', refresh_source)
         self.assertIn('setEnabled_(True)', refresh_source)
 
-    def test_main_menu_order_places_reports_above_settings_and_leader_after_portfolio_settings(self):
+    def test_main_menu_keeps_live_summaries_first_and_groups_secondary_entries(self):
         labels = {
             "market": "市场概况",
-            "watchlist": "监控股票",
-            "top_sector": "涨幅榜",
-            "bottom_sector": "跌幅榜",
-            "concept": "概念板块",
-            "limit": "涨跌停",
+            "watchlist": "监控",
             "selection": "📈 选股",
-            "technical": "技术分析",
-            "fundamentals": "基本面",
-            "global": "全球",
-            "ai": "AI",
-            "portfolio_info": "持仓信息",
-            "portfolio_settings": "持仓设置",
-            "sector_leaders": "板块龙头",
-            "trade_calculator": "买卖成本计算",
-            "target_cost": "目标成本",
-            "summary": "盘面总结",
-            "headlines": "今日要闻",
+            "analysis_group": "分析",
+            "portfolio_info": "持仓",
+            "sector_group": "行情",
+            "report_group": "报告",
             "settings": "设置",
             "add": "添加股票",
             "remove": "删除股票",
-            "refresh": "立即刷新",
+            "refresh": "刷新",
             "quit": "退出",
         }
         ordered = order_main_menu(labels)
-        self.assertEqual(ordered[ordered.index("市场概况") + 1], "监控股票")
-        self.assertEqual(ordered[ordered.index("持仓设置") + 1], "板块龙头")
-        self.assertEqual(ordered[ordered.index("设置") - 2], "盘面总结")
-        self.assertEqual(ordered[ordered.index("设置") - 1], "今日要闻")
+        self.assertEqual(
+            ordered[:5],
+            ["市场概况", "监控", "📈 选股", "分析", "持仓"],
+        )
+        self.assertIsNone(ordered[5])
+        self.assertEqual(
+            ordered[6:9],
+            ["行情", "报告", "设置"],
+        )
+        self.assertEqual(ordered[-3:], ["刷新", None, "退出"])
+
+    def test_watchlist_submenu_owns_add_remove_and_index_stays_in_menu_bar(self):
+        from stock_menubar import StockMenuBar
+
+        refresh_source = inspect.getsource(StockMenuBar._refresh_menu_display)
+        self.assertIn('"➕ 添加股票"', refresh_source)
+        self.assertIn('"➖ 删除股票"', refresh_source)
+        self.assertIn('self.stock_data.get("sh000001")', refresh_source)
+        self.assertIn('self.title = "".join(display_parts)', refresh_source)
+
+    def test_no_clicked_decorators_append_duplicate_root_items(self):
+        # rumps.clicked 找不到一级项时会把同名项自动补到根菜单；嵌套项必须显式绑定
+        source = inspect.getsource(stock_menubar)
+        self.assertNotIn("@rumps.clicked", source)
+
+    def test_secondary_entries_are_attached_to_their_groups(self):
+        from stock_menubar import StockMenuBar
+
+        init_source = inspect.getsource(StockMenuBar.__init__)
+        for line in (
+            "self._sector_group_menu.add(self.top_sector_menu)",
+            "self._sector_group_menu.add(self.bottom_sector_menu)",
+            "self._sector_group_menu.add(self.concept_menu)",
+            "self._sector_group_menu.add(self.limit_menu)",
+            "self._report_group_menu.add(self._summary_menu_item)",
+            "self._report_group_menu.add(self._today_headlines_menu_item)",
+        ):
+            self.assertIn(line, init_source)
+
+        for line in (
+            "self._analysis_group_menu.add(self._technical_analysis_menu_item)",
+            "self._analysis_group_menu.add(self._fundamentals_menu_item)",
+            "self._analysis_group_menu.add(self._global_menu_item)",
+            "self._analysis_group_menu.add(self._ai_menu_item)",
+        ):
+            self.assertIn(line, init_source)
+
+        portfolio_source = inspect.getsource(StockMenuBar._update_daily_report_menu)
+        for item in (
+            "_portfolio_settings_menu_item",
+            "_sector_leader_menu_item",
+            "_trade_calculator_menu_item",
+            "_target_cost_menu_item",
+        ):
+            self.assertIn(item, portfolio_source)
 
     def test_display_refresh_routes_through_menu_tracking_coordinator(self):
         from stock_menubar import StockMenuBar
@@ -109,23 +150,79 @@ class MenuBarIntegrationTests(unittest.TestCase):
         app._menu_update_coordinator.request_update.assert_called_once_with()
         app._refresh_menu_display.assert_not_called()
 
-    def test_build_summary_keeps_current_alert_count_and_quote_rows(self):
+    def test_build_summary_keeps_near_buy_count_and_quote_rows(self):
         text = build_summary({
-            "indicator": {"buy_count": 1, "ready_count": 2},
+            "indicator": {"near_buy_count": 1},
             "index": {"items": [{"name": "上证", "price": 3000.0, "pct": 1.2}]},
             "stock": {"items": [{"name": "样本", "price": 10.0, "pct": -0.5}]},
         }, ["两市成交 1.8万亿"])
-        self.assertEqual(text.count("今日曾提醒"), 1)
-        self.assertIn("📋 今日曾提醒1", text)
-        self.assertIn("🟡 候选2", text)
+        self.assertIn("📈 重点候选1", text)
+        self.assertNotIn("今日曾提醒", text)
+        self.assertNotIn("候选池", text)
         self.assertIn("上证 3000.00 ▲1.20%", text)
         self.assertIn("样本 10.00 ▼0.50%", text)
         self.assertIn("两市成交 1.8万亿", text)
         self.assertLessEqual(len(text.splitlines()), 4)
 
+    def test_trade_calculator_can_reuse_portfolio_holding(self):
+        from stock_menubar import StockMenuBar
+
+        app = StockMenuBar.__new__(StockMenuBar)
+        app.portfolio = {
+            "positions": [{
+                "code": "sh600089",
+                "name": "特变电工",
+                "quantity": 1000,
+                "cost": 18.2,
+            }],
+        }
+
+        holding = app._trade_holding_from_portfolio("sh600089", "特变电工")
+
+        self.assertEqual(holding["holding_shares"], 1000)
+        self.assertEqual(holding["average_cost"], 18.2)
+
+    def test_trade_calculator_skips_holding_prompt_for_configured_position(self):
+        from stock_menubar import StockMenuBar
+
+        class FakeResponse:
+            def __init__(self, clicked, text):
+                self.clicked = clicked
+                self.text = text
+
+            def run(self):
+                return self
+
+        app = StockMenuBar.__new__(StockMenuBar)
+        app.portfolio = {
+            "positions": [{
+                "code": "sh600089",
+                "name": "特变电工",
+                "quantity": 1000,
+                "cost": 18.2,
+            }],
+        }
+        app._safe_float = lambda value, default=0.0: (
+            float(value) if value not in (None, "") else default
+        )
+        app._window = Mock(side_effect=[
+            FakeResponse(True, "sh600089"),
+            FakeResponse(True, "买入,500,17.80"),
+            FakeResponse(True, "5"),
+        ])
+        app.get_stock_data = Mock(return_value={"price": 18.0})
+        app._show_trade_calculation_in_textedit = Mock()
+
+        app.show_trade_calculator(None)
+
+        self.assertEqual(app._window.call_count, 3)
+        report = app._show_trade_calculation_in_textedit.call_args.args[0]
+        self.assertIn("操作前持仓：1000股｜平均成本：18.2000元", report)
+        self.assertIn("本次输入价格：17.80元", report)
+
     def test_build_summary_puts_quote_rows_side_by_side_and_deduplicates(self):
         text = build_summary({
-            "indicator": {"buy_count": 0, "ready_count": 0},
+            "indicator": {"near_buy_count": 0},
             "index": {"items": [
                 {"name": "上证", "price": 3000.0, "pct": 1.2},
                 {"name": "深证", "price": 10000.0, "pct": -0.2},
@@ -145,7 +242,7 @@ class MenuBarIntegrationTests(unittest.TestCase):
             for index in range(1, 7)
         ]
         text = build_summary({
-            "indicator": {"buy_count": 0, "ready_count": 0},
+            "indicator": {"near_buy_count": 0},
             "index": {"items": rows[:3]},
             "stock": {"items": rows[3:]},
         }, ["两市成交 1.8万亿"])

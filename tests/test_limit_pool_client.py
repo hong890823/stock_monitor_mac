@@ -29,6 +29,16 @@ class LimitPoolClientTests(unittest.TestCase):
         self.assertEqual(row["open_count"], 0)
         self.assertTrue(LimitCandidatePolicy.eligible(row))
 
+    def test_missing_lbc_is_unknown_not_first_board(self):
+        """lbc 缺失不能默认 1，否则多板会被当成首板。"""
+        up = payload([{
+            "c": "600000", "n": "浦发银行", "p": 10000, "zdp": 10.0,
+            "fund": 50000000, "amount": 200000000, "ltsz": 2000000000,
+            "zbc": 0,
+        }])
+        row = parse_pools(up, payload([]))["up"][0]
+        self.assertIsNone(row["limit_streak"])
+
     def test_down_pool_uses_down_open_count_and_change_sort(self):
         down = payload([
             {"c": "000001", "n": "甲", "p": 9000, "zdp": -8.0, "oc": 1},

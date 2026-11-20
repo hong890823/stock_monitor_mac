@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+from intraday_trade_policy import ordinary_sell_quantity
+from t_round_trip import approved_t_estimate
+
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
@@ -131,6 +134,8 @@ def action_kind_for_signal(signal_type: Any, text: Any = "") -> str:
         return "risk_exit"
     if any(phrase in signal_text for phrase in ("冲高做T", "做T减仓", "做 T")):
         return "t_sell"
+    if any(phrase in signal_text for phrase in ("接回", "站回支撑")):
+        return "reentry"
     if any(phrase in signal_text for phrase in ("分批卖出", "分批减仓", "清仓离场", "离场窗口", "减仓控风险")):
         return "normal_exit"
     if any(phrase in signal_text for phrase in ("小仓补", "补仓", "接回", "站回支撑", "买入观察", "回踩上行 M20")):
@@ -145,8 +150,9 @@ def guard_intraday_signal(
     evidence: Any = None,
     trade_date: Optional[str] = None,
     invalidation_price: float = 0.0,
-    max_quantity: int = 0,
+    max_quantity: Optional[int] = None,
     volume_context: Any = None,
+    t_round_trip: Any = None,
 ) -> GuardedCopy:
     kind = action_kind_for_signal(signal_type, text)
     if kind == "risk_exit" and evidence is not None:
@@ -167,6 +173,7 @@ def guard_intraday_signal(
         invalidation_price=invalidation_price,
         max_quantity=max_quantity,
         volume_context=volume_context,
+        t_round_trip=t_round_trip,
     )
 
 
@@ -177,12 +184,15 @@ def guard_actionable_copy(
     evidence: Any = None,
     trade_date: Optional[str] = None,
     invalidation_price: float = 0.0,
-    max_quantity: int = 0,
+    max_quantity: Optional[int] = None,
     volume_context: Any = None,
+    t_round_trip: Any = None,
 ) -> GuardedCopy:
     kind = str(kind or "").lower().strip()
     text = str(text or "").strip()
-    if kind in {"buy", "add"}:
+    if kind in {"buy", "add", "reentry", "t_buy"}:
+        if kind in {"reentry", "t_buy"}:
+            return GuardedCopy("observation", "仅观察：缺少真实成交价格、费用与未接回配对数量，不自动接回。", reason="成交配对未确认")
         if not _valid_trade_date(trade_date):
             return GuardedCopy("observation", "仅观察：行情日期未确认，不执行买入或补仓。", reason="缺少行情日期")
         if "仅观察" in text:
@@ -202,7 +212,33 @@ def guard_actionable_copy(
                 "仅观察：上涨放量出现冲高回落迹象，量价证据冲突，不执行买入或补仓。",
                 reason="冲高回落风险",
             )
+        market_change = _volume_value(volume_context, "market_change_pct")
+        try:
+            market_is_falling = market_change is not None and float(market_change) < 0
+        except (TypeError, ValueError):
+            market_is_falling = True
         if (
+            market_is_falling
+            and _volume_value(volume_context, "market_bottom_confirmed") is not True
+        ):
+            return GuardedCopy(
+                "observation",
+                "仅观察：大盘仍处下跌过程中，下跌动能减弱且两市成交额放大条件未同时确认，不执行抄底买入或补仓。",
+                reason="大盘抄底条件未确认",
+            )
+        if kind in {"reentry", "t_buy"}:
+            if not _evidence_value(evidence, "pullback_stabilized"):
+                return GuardedCopy("observation", "仅观察：回踩后15分钟尚未止跌抬高，不接回。", reason="回踩未止跌")
+            if _volume_value(volume_context, "pullback_volume_confirmed") is not True:
+                return GuardedCopy("observation", "仅观察：回踩缩量或反弹量能未同时确认，不接回。", reason="回踩量能不足")
+            if (
+                _volume_value(volume_context, "market_reentry_confirmed") is not True
+                and _volume_value(volume_context, "market_bottom_confirmed") is not True
+            ):
+                return GuardedCopy("observation", "仅观察：大盘方向或量能未确认，不接回。", reason="大盘未确认")
+            if _volume_value(volume_context, "sector_reentry_confirmed") is not True:
+                return GuardedCopy("observation", "仅观察：所属板块未确认企稳，不接回。", reason="板块未确认")
+        elif (
             _volume_value(volume_context, "stock_volume_confirming") is not True
             or _volume_value(volume_context, "market_expanding") is not True
         ):
@@ -260,6 +296,15 @@ def guard_actionable_copy(
         )
 
     if kind in {"normal_exit", "exit", "resistance", "t_sell", "do_t"}:
+        planned = ordinary_sell_quantity(eligibility) if eligibility is not None else 0
+        if max_quantity is not None:
+            planned = min(planned, max(0, int(max_quantity))) // 100 * 100
+        if kind in {"t_sell", "do_t"} and not approved_t_estimate(t_round_trip, planned):
+            return GuardedCopy(
+                "observation",
+                "仅观察：当前股数的预期净收益未通过双边费用和滑点校验，不做T。",
+                reason="做T净收益不足",
+            )
         if not _valid_trade_date(trade_date):
             return GuardedCopy("observation", "仅观察：行情日期未确认，不执行卖出、减仓或波段操作。", reason="缺少行情日期")
         if (
@@ -270,6 +315,20 @@ def guard_actionable_copy(
         ):
             label = "不做T" if kind in {"t_sell", "do_t"} else "不执行卖出"
             return GuardedCopy("observation", f"仅观察：双周期条件或当日可卖批次不足，{label}、不执行减仓或波段操作。", reason="卖点证据不足")
-        return GuardedCopy("actionable", text, sellable, 0.0, "双周期卖点已确认")
+        if kind in {"t_sell", "do_t"} and max_quantity is not None and int(max_quantity) <= 0:
+            return GuardedCopy(
+                "observation",
+                "仅观察：按三分之一计划取整后不足一手，不执行做T。",
+                reason="做T数量不足一手",
+            )
+        if planned < 100:
+            return GuardedCopy("observation", "仅观察：分仓未配置或可卖滚动仓不足一手，不动底仓凑整。", reason="滚动仓不足")
+        if kind in {"t_sell", "do_t"}:
+            text = (f"15/30分钟条件已确认，最多减{planned}股，保留配置底仓；"
+                    f"预计双边扣费及滑点后净收益{t_round_trip.expected_net_pnl:.2f}元，"
+                    "不保证实际盈利，未成交不生成接回额度。")
+        else:
+            text = f"15/30分钟卖点已确认，普通卖出最多{planned}股，保留配置底仓；今日新增仓位受T+1限制。"
+        return GuardedCopy("actionable", text, planned, 0.0, "双周期卖点已确认")
 
     return GuardedCopy("observation", "仅观察：当前没有可执行动作。", reason="未知动作类型")

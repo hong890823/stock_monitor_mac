@@ -16,9 +16,11 @@
 import json
 import tempfile
 import unittest
+from datetime import datetime
 
 import news_impact as ni
 from fundamentals import Announcement
+from market_news_client import ImportantNews
 from news_impact import (
     NewsImpactService,
     announcement_events,
@@ -28,6 +30,7 @@ from news_impact import (
     news_events_from_lines,
     parse_ai_json,
     two_day_start,
+    wallstreetcn_holding_leads,
 )
 
 REF = "2026-10-22"
@@ -38,8 +41,15 @@ def _ann(date, title):
 
 
 class TwoDayWindowTests(unittest.TestCase):
-    def test_start_is_previous_calendar_day(self):
+    def test_start_is_previous_trading_day(self):
         self.assertEqual(two_day_start("2026-10-22"), "2026-10-21")
+
+    def test_monday_window_covers_friday_and_weekend_announcements(self):
+        # 2026-10-26 是周一；周五盘后/周末公告不能被丢掉。
+        self.assertEqual(two_day_start("2026-10-26"), "2026-10-23")
+        self.assertTrue(date_in_two_day_window("2026-10-23", "2026-10-26"))
+        self.assertTrue(date_in_two_day_window("2026-10-24", "2026-10-26"))
+        self.assertFalse(date_in_two_day_window("2026-10-22", "2026-10-26"))
 
     def test_window_keeps_today_and_yesterday(self):
         self.assertTrue(date_in_two_day_window("2026-10-22", REF))
@@ -87,6 +97,19 @@ class NewsEventTests(unittest.TestCase):
 
     def test_garbage_lines_are_dropped(self):
         self.assertEqual(news_events_from_lines(["", "短文本", None], REF), [])
+
+
+class WallstreetcnLeadTests(unittest.TestCase):
+    def test_matches_holding_name_or_six_digit_code_only_in_two_day_window(self):
+        leads = wallstreetcn_holding_leads([
+            ImportantNews("1", "中天科技披露海缆进展", datetime(2026, 10, 22, 10), "https://w/1", ("A股",)),
+            ImportantNews("2", "600522 相关产业动态", datetime(2026, 10, 21, 9), "https://w/2", ()),
+            ImportantNews("3", "中天科技旧闻", datetime(2026, 10, 20, 9), "https://w/3", ()),
+        ], _positions(), REF)
+
+        self.assertEqual(2, len(leads["sh600522"]))
+        self.assertEqual("中天科技披露海缆进展", leads["sh600522"][0]["title"])
+        self.assertEqual("2026-10-22 10:00", leads["sh600522"][0]["published_at"])
 
 
 class FallbackDirectionTests(unittest.TestCase):
@@ -172,9 +195,9 @@ def _positions():
     return [{"code": "sh600522", "name": "中天科技"}]
 
 
-def _patch_fetches(case, announcements=None, news_lines=None):
+def _patch_fetches(case, announcements=None, news_lines=None, wallstreetcn_items=None):
     """替换模块级取数函数；返回 fetch 计数器。"""
-    counter = {"ann": 0, "news": 0}
+    counter = {"ann": 0, "news": 0, "wallstreetcn": 0}
 
     def fake_ann(code):
         counter["ann"] += 1
@@ -184,13 +207,20 @@ def _patch_fetches(case, announcements=None, news_lines=None):
         counter["news"] += 1
         return news_events_from_lines(news_lines or [], ref_date)
 
+    def fake_wallstreetcn():
+        counter["wallstreetcn"] += 1
+        return wallstreetcn_items or []
+
     case.patch_ann = None  # 占位：仅防 lint 报未使用属性
     original_ann = ni.fetch_announcements_page
     original_news = ni.fetch_news_events
+    original_wallstreetcn = ni.fetch_wallstreetcn_important
     ni.fetch_announcements_page = fake_ann
     ni.fetch_news_events = fake_news
+    ni.fetch_wallstreetcn_important = fake_wallstreetcn
     case.addCleanup(setattr, ni, "fetch_announcements_page", original_ann)
     case.addCleanup(setattr, ni, "fetch_news_events", original_news)
+    case.addCleanup(setattr, ni, "fetch_wallstreetcn_important", original_wallstreetcn)
     return counter
 
 
@@ -199,6 +229,29 @@ class NewsImpactServiceTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         return NewsImpactService(self._tmp.name, chat_fn=chat_fn)
+
+    def test_wallstreetcn_is_fetched_once_and_not_sent_to_direction_ai(self):
+        counter = _patch_fetches(
+            self,
+            wallstreetcn_items=[ImportantNews(
+                "1", "中天科技重要动态", datetime(2026, 10, 22, 10),
+                "https://wallstreetcn.com/livenews/1", ("A股",),
+            )],
+        )
+        messages_seen = []
+
+        def chat(messages):
+            messages_seen.extend(messages)
+            return json.dumps({}, ensure_ascii=False)
+
+        service = self._service(chat_fn=chat)
+        impacts = service.get_impacts(_positions(), REF)
+        leads = service.get_wallstreetcn_leads()
+
+        self.assertEqual(1, counter["wallstreetcn"])
+        self.assertEqual("无", impacts[0]["direction"])
+        self.assertEqual("中天科技重要动态", leads["by_code"]["sh600522"][0]["title"])
+        self.assertNotIn("中天科技重要动态", "\n".join(str(message) for message in messages_seen))
 
     def test_ai_success_respects_none_verdict(self):
         # AI 判「无」时关键词兜底不得翻案：公告是 GOOD（回购），AI 说是研报噪声 → 无。

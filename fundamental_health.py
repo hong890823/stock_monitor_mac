@@ -112,16 +112,41 @@ def grade(
         except (TypeError, ValueError):
             return None
 
+    def _net_profit(quarter) -> Optional[float]:
+        if isinstance(quarter, dict):
+            value = quarter.get("net_profit")
+        else:
+            value = getattr(quarter, "net_profit", None)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
     def _double_decline(quarter) -> bool:
         revenue = _yoy(quarter, "revenue_yoy")
         # A 版字段名是 profit_yoy，Android 版是 net_profit_yoy，两边都认。
         profit = _yoy(quarter, "profit_yoy")
         if profit is None:
             profit = _yoy(quarter, "net_profit_yoy")
+        profit_declining = profit is not None and profit <= DOWNTURN_YOY_PCT
+        if not profit_declining and profit is None:
+            # 当季亏损（含由盈转亏）：同比无定义，按「净利在下滑」参与双降判定，
+            # 否则亏损季会让「最近两季」窗口回退到更早季度、变脸逃过检测。
+            net = _net_profit(quarter)
+            profit_declining = net is not None and net <= 0
         return (
-            revenue is not None and profit is not None
-            and revenue <= DOWNTURN_YOY_PCT and profit <= DOWNTURN_YOY_PCT
+            revenue is not None
+            and revenue <= DOWNTURN_YOY_PCT
+            and profit_declining
         )
+
+    def _turned_to_loss(quarter) -> bool:
+        """单季由盈转亏（上一个可用单季盈利、本季亏损）的显式标志。"""
+        if isinstance(quarter, dict):
+            return quarter.get("turned_to_loss") is True
+        return getattr(quarter, "turned_to_loss", False) is True
 
     last_two = quarters[-2:]
     downturn = len(last_two) == 2 and all(_double_decline(item) for item in last_two)
@@ -132,6 +157,11 @@ def grade(
     single_downturn = not downturn and bool(quarters) and _double_decline(quarters[-1])
     if single_downturn:
         reasons.append("最近一季营收、净利同比双降")
+    # 上季盈利、本季亏损（由盈转亏）：同比口径捕捉不到，靠 turned_to_loss
+    # 标志直接亮红灯。
+    if quarters and _turned_to_loss(quarters[-1]):
+        red = True
+        reasons.append("最近一季由盈转亏（上季盈利、本季转亏），业绩变脸")
 
     # 周期股在盈利高点的低估值是陷阱；口径提示在场时，再好的评分也不说「未见恶化」。
     cyclical = any("周期" in str(note) for note in notes)
@@ -201,6 +231,42 @@ def tendency(health: Optional[FundamentalHealth], deep: bool) -> Optional[str]:
 
 
 # ── 缓存（提醒只读缓存，从不在提醒时拉接口） ─────────────────────────────
+
+def publish_shared(
+    code: str,
+    result: Any,
+    analyzed_at: str = "",
+    store: Any = None,
+    grader: Any = None,
+    fetched_at: str = "",
+):
+    """双缓存统一发布入口：一次成功抓取同时写两条链。
+
+    - 提醒链：本模块的内存缓存（fh.publish，14 天 TTL）；
+    - 加仓链：PortfolioAdditionStore 持久快照（30 天 JSON），转换复用
+      portfolio_addition.snapshot_from_result（延迟导入，避免把 pandas
+      拖进提醒链的模块加载；store→portfolio_addition 单向依赖，无环）。
+
+    返回 (health, snapshot)。store 保存失败不影响内存缓存与本次返回值
+    （store 自身记录 last_error，下次运行会重新抓取重写）。
+    加仓链（PortfolioAdditionService）与提醒链（stock_menubar 后台补拉）
+    的成功路径都应改调这里，同一只股不再两边各拉各的。
+    """
+    health = (grader or grade_result)(result, analyzed_at=analyzed_at)
+    publish(code, health)
+    from portfolio_addition import snapshot_from_result
+
+    snapshot = snapshot_from_result(
+        result, analyzed_at, health.level, fetched_at=fetched_at
+    )
+    if store is not None:
+        try:
+            store.save(code, snapshot)
+        except Exception:
+            # 持久化失败不阻塞：fh 缓存已写入，快照本次仍可用，下次重试。
+            pass
+    return health, snapshot
+
 
 def publish(code: str, health: FundamentalHealth, fetched_at_ms: Optional[int] = None) -> None:
     """写入一次基本面健康判断。工具页 / AI / 监控补拉都走这里。"""

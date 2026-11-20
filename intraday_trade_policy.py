@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from intraday_bars import TimeframeEvidence
+from t_round_trip import approved_t_estimate
 
 
 LOT = 100
@@ -31,6 +32,7 @@ class PositionEligibility:
     today_locked_quantity: int = 0
     buy_capacity_quantity: int = 0
     ledger_consistent: bool = True
+    rolling_quantity: int = 0
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,7 @@ class TradeDecision:
     max_sell_quantity: int = 0
     max_buy_quantity: int = 0
     invalidation_price: float = 0.0
+    t_round_trip: object = None
 
 
 def _wait(message: str) -> TradeDecision:
@@ -61,6 +64,13 @@ def _value(source, key, default=None):
     return getattr(source, key, default)
 
 
+def ordinary_sell_quantity(eligibility):
+    total = max(0, int(eligibility.total_quantity))
+    sellable = min(total, max(0, int(eligibility.sellable_quantity)))
+    rolling = max(0, int(eligibility.rolling_quantity))
+    return min(sellable // 3, rolling) // LOT * LOT
+
+
 def evaluate_trade_action(
     intent: str,
     evidence: TimeframeEvidence,
@@ -70,6 +80,7 @@ def evaluate_trade_action(
     trend=None,
     high_position=None,
     volume_context=None,
+    t_round_trip=None,
 ) -> TradeDecision:
     intent = str(intent or "").lower().strip()
     sellable = max(0, int(eligibility.sellable_quantity))
@@ -89,7 +100,9 @@ def evaluate_trade_action(
             blockers = "；".join(_value(permissions, "blockers", ()) or ())
             return _wait((blockers or "趋势或高位结构不允许该动作") + "，仅观察，不执行。")
 
-    if intent in {"buy", "add"}:
+    if intent in {"buy", "add", "reentry", "t_buy"}:
+        if intent in {"reentry", "t_buy"}:
+            return _wait("缺少真实成交价格、费用与未接回配对数量，仅观察，不自动接回。")
         if invalidation <= 0:
             return _wait("缺少明确失效价，仅观察，不执行买入。")
         if (
@@ -105,12 +118,33 @@ def evaluate_trade_action(
             return _wait("盘中结构已进入破位风险，否决正常分歧买入，仅观察。")
         if bool(_value(volume_context, "blowoff_risk", False)):
             return _wait("上涨放量但出现冲高回落迹象，量价证据冲突，仅观察，不执行买入。")
-        if _value(volume_context, "stock_volume_confirming", None) is not True:
-            return _wait("个股量能证据不足，仅观察，不执行买入。")
-        if _value(volume_context, "market_expanding", None) is not True:
-            return _wait("两市成交量证据不足或未放大，仅观察，不执行买入。")
-        if not evidence.complete or evidence.m15_confirmations < 2 or not evidence.m30_aligned:
-            return _wait("15/30分钟条件未完整确认，仅观察，不执行买入。")
+        market_change = _value(volume_context, "market_change_pct", None)
+        try:
+            market_is_falling = market_change is not None and float(market_change) < 0
+        except (TypeError, ValueError):
+            market_is_falling = True
+        if (
+            market_is_falling
+            and _value(volume_context, "market_bottom_confirmed", False) is not True
+        ):
+            return _wait("大盘仍处下跌过程中，下跌动能减弱且两市成交额放大条件未同时确认，仅观察，不抄底买入。")
+        if intent in {"reentry", "t_buy"}:
+            if not evidence.pullback_stabilized:
+                return _wait("回踩后15分钟尚未止跌抬高，仅观察，不接回。")
+            if _value(volume_context, "pullback_volume_confirmed", None) is not True:
+                return _wait("回踩缩量或反弹量能未同时确认，仅观察，不接回。")
+            if (
+                _value(volume_context, "market_reentry_confirmed", None) is not True
+                and _value(volume_context, "market_bottom_confirmed", False) is not True
+            ):
+                return _wait("大盘方向或量能未确认，仅观察，不接回。")
+            if _value(volume_context, "sector_reentry_confirmed", None) is not True:
+                return _wait("所属板块未确认企稳，仅观察，不接回。")
+        elif (
+            _value(volume_context, "stock_volume_confirming", None) is not True
+            or _value(volume_context, "market_expanding", None) is not True
+        ):
+            return _wait("个股或两市量能证据不足，仅观察，不执行买入。")
         buy_quantity = (int(eligibility.buy_capacity_quantity) // LOT) * LOT
         if buy_quantity < LOT:
             return _wait("仓位边界不允许至少一手，仅观察，不执行买入。")
@@ -174,6 +208,9 @@ def evaluate_trade_action(
             return _wait("15/30分钟卖点尚未共同确认，仅观察，不执行卖出。")
         if sellable <= 0:
             return _next_day_review(eligibility, "普通卖点已确认")
+        sellable = ordinary_sell_quantity(eligibility)
+        if sellable < LOT:
+            return _wait("可卖滚动仓不足一手或分仓未配置，仅观察，不动底仓凑整。")
         return TradeDecision(
             action=DecisionAction.NORMAL_EXIT,
             message=(
@@ -188,16 +225,28 @@ def evaluate_trade_action(
             return _wait("15/30分钟做T条件尚未共同确认，仅观察，不做T。")
         if sellable <= 0:
             return _next_day_review(eligibility, "普通做T条件已确认")
-        planned = (int(eligibility.total_quantity) // 3 // LOT) * LOT
-        max_sell = min(sellable, planned if planned > 0 else sellable)
+        planned = ordinary_sell_quantity(eligibility)
+        if planned <= 0:
+            return _wait(
+                "分仓未配置或可卖滚动仓按策略取整后不足一手，仅观察，不执行做T；"
+                "今日新增仓位受A股T+1限制，不纳入本次做T。"
+            )
+        max_sell = min(sellable, planned)
+        if not approved_t_estimate(t_round_trip, max_sell):
+            reason = _value(t_round_trip, "reason", "缺少可验证的回踩接回价差")
+            return _wait(f"预期做T净收益未覆盖双边费用和滑点：{reason}，仅观察，不做T。")
+        net_pnl = float(_value(t_round_trip, "expected_net_pnl", 0.0) or 0.0)
+        edge_pct = float(_value(t_round_trip, "expected_net_edge_pct", 0.0) or 0.0) * 100
         return TradeDecision(
             action=DecisionAction.T_SELL,
             message=(
-                f"15/30分钟条件已确认，可用原有可卖仓位做T，最多减{max_sell}股；"
-                "今日新增仓位受A股T+1限制，不纳入本次做T。"
+                f"15/30分钟条件已确认，回踩接回的预期净收益约{net_pnl:+.2f}元（{edge_pct:+.2f}%），"
+                f"已覆盖双边费用和滑点；可用原有可卖滚动仓做T，最多减{max_sell}股；"
+                "保留配置底仓，不保证实际盈利，未成交不生成接回额度。"
             ),
             max_sell_quantity=max_sell,
             invalidation_price=invalidation,
+            t_round_trip=t_round_trip,
         )
 
     return TradeDecision(

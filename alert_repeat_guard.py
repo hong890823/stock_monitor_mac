@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Suppress identical observation reminders until their context is reset."""
+"""等待类信号（TRADE_WAIT）的重复抑制：同一只股票的等待文案未变化时不重复提醒。
+
+当前仅用于 stock_menubar 的 TRADE_WAIT 去重（等待提示会在每个轮询周期
+重新评估，若不抑制会连发）；其余盘中信号由跃迁状态（triggered / pending /
+冷却）自身抑制，不经过本守卫。上下文重置时调用 clear 解除抑制。
+"""
 
 from __future__ import annotations
 

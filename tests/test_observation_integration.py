@@ -26,10 +26,12 @@ class ObservationIntegrationTests(unittest.TestCase):
         app._observation_refresh_lock = threading.Lock()
         app._observation_next_refresh_at = None
         app._observation_last_error = None
+        app.stock_data = {}
+        app._limit_stocks = {"up": [], "down": []}
         app.log = lambda *args: None
         return app
 
-    def test_screen_hits_are_normalised_with_strongest_signal(self):
+    def test_only_actionable_screen_hits_enter_observation_pool(self):
         hits = StockMenuBar._observation_hits(
             strict=[{"code": "sh600001", "name": "甲", "price": 10}],
             relaxed=[{"code": "sh600001", "name": "甲", "price": 10}],
@@ -45,7 +47,6 @@ class ObservationIntegrationTests(unittest.TestCase):
             {(item["code"], item["source"]) for item in hits},
             {
                 ("sh600001", "strict"),
-                ("sh600001", "relaxed"),
                 ("sz000001", "five_confirmed"),
             },
         )
@@ -227,7 +228,15 @@ class ObservationIntegrationTests(unittest.TestCase):
             restored.five_one_three_stats = {}
             restored._limit_stocks = {"up": [], "down": []}
             restored._limit_stocks_at = None
-            restored._load_screen_results()
+
+            class FixedDatetime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return cls(2026, 10, 26, 18)
+
+            # 快照保质期以当前日期判断；固定时钟避免测试随真实日期过期。
+            with patch("stock_menubar.datetime", FixedDatetime):
+                restored._load_screen_results()
 
             self.assertEqual(restored._limit_stocks["up"][0]["name"], "涨停股")
             self.assertEqual(restored._limit_stocks_at, datetime(2026, 10, 26, 18))
@@ -249,6 +258,14 @@ class ObservationIntegrationTests(unittest.TestCase):
     def test_dynamic_break_stock_is_not_returned_as_strong_candidate(self):
         candidate = StockMenuBar._strong_candidate_from_bars(
             "sz000001", "高位股", _high_break_bars(),
+        )
+        self.assertIsNone(candidate)
+
+    def test_strong_candidate_rejects_low_that_breaks_prior_support(self):
+        bars = _bars()
+        bars[-1]["low"] = min(bar["low"] for bar in bars[-20:-1]) - 0.2
+        candidate = StockMenuBar._strong_candidate_from_bars(
+            "sz000001", "破支撑股", bars,
         )
         self.assertIsNone(candidate)
 
@@ -308,10 +325,11 @@ class ObservationIntegrationTests(unittest.TestCase):
                  patch.object(app, "get_stock_data", return_value={"name": "测试股份"}):
                 app._refresh_observation_pool([], datetime(2026, 10, 14, 18))
             record = app.observation_pool.records["sh600001"]
-            self.assertEqual(record["status"], "observing")
-            self.assertFalse(record["can_enter"])
+            # 第二个完整交易日门槛通过后按文档口径晋级为日线候选
+            self.assertEqual(record["status"], "ready")
+            self.assertTrue(record["can_enter"])
             self.assertEqual(record["last_reviewed_date"], "2026-10-14")
-            self.assertIn("日线候选", (Path(directory) / "_screen_observation.txt").read_text())
+            self.assertIn("买点已确认", (Path(directory) / "_screen_observation.txt").read_text())
 
     def test_observation_history_requests_include_long_trend_window(self):
         with TemporaryDirectory() as directory:
@@ -405,7 +423,7 @@ class ObservationIntegrationTests(unittest.TestCase):
             with patch.object(app, "get_stock_analysis_history", return_value=pd.DataFrame(_bars())), \
                  patch.object(app, "get_stock_data", return_value={"name": "测试股份"}):
                 app._refresh_observation_pool([_hit()], datetime(2026, 10, 14, 18))
-                app._refresh_observation_pool([_hit("strict")], datetime(2026, 10, 14, 20))
+                app._refresh_observation_pool([_hit("relaxed")], datetime(2026, 10, 14, 20))
             self.assertEqual(app.observation_pool.records["sh600001"]["observation_days"], 1)
             self.assertEqual(len(app.observation_pool.records["sh600001"]["sources"]), 2)
 

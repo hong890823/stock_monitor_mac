@@ -39,10 +39,14 @@ class SelectionMenuUiTests(unittest.TestCase):
                 "sh600004",
                 "今日历史",
                 "OBSERVING",
+                first_observed_date="2026-10-20",
                 last_entry_alert={
                     "date": "2026-10-23",
                     "at": "2026-10-23T10:32:00",
                     "price": 10.0,
+                    "delivery_status": "sent",
+                    "code": "sh600004",
+                    "first_observed_date": "2026-10-20",
                 },
             ),
         }
@@ -62,7 +66,7 @@ class SelectionMenuUiTests(unittest.TestCase):
         )
         self.app._menu = {"📈 选股": _FakeMenuItem("📈 选股")}
 
-    def test_native_menu_flattens_current_states_and_historical_alerts(self):
+    def test_native_menu_only_shows_top_two_sections(self):
         with patch("stock_menubar.datetime") as clock, patch("stock_menubar.rumps", _FakeRumps):
             clock.now.return_value = NOW
             self.app.update_selection_menu()
@@ -71,13 +75,14 @@ class SelectionMenuUiTests(unittest.TestCase):
         item_titles = [
             child.title for child in children if isinstance(child, _FakeMenuItem)
         ]
-        self.assertTrue(item_titles[0].startswith("🎯 已晋级 / 买点已确认"))
-        self.assertLess(
-            item_titles.index("🟡 日线候选 / 等待确认 · 1只"),
-            item_titles.index("📋 今日提醒记录 · 1只（历史记录，非当前买点）"),
-        )
-        self.assertIn("⚪ 持续观察 · 2只", item_titles)
-        self.assertTrue(any(title.startswith("🎯 已晋级") and "已晋级" in title for title in item_titles[1:]))
+        self.assertEqual(item_titles[:2], [
+            "• 已晋级(sh600003)｜¥10.00｜可择机",
+            "🔄 重扫选股",
+        ])
+        self.assertFalse(any("候选概览" in title for title in item_titles))
+        self.assertFalse(any("🎯" in title or "🟡" in title or "🟣" in title for title in item_titles))
+        self.assertFalse(any("今日历史" in title for title in item_titles))
+        self.assertFalse(any("持续观察" in title for title in item_titles))
         self.assertNotIn("🔎 持续观察池", item_titles)
 
     def test_review_and_report_actions_are_direct_menu_items(self):
@@ -89,9 +94,37 @@ class SelectionMenuUiTests(unittest.TestCase):
             child.title for child in self.app.menu["📈 选股"].children
             if isinstance(child, _FakeMenuItem)
         ]
-        self.assertIn("🔄 立即复核观察池", item_titles)
-        self.assertIn("📋 查看完整观察报告", item_titles)
-        self.assertTrue(any(title.startswith("🔄 重扫选股") for title in item_titles))
+        self.assertIn("🔄 复核观察池", item_titles)
+        self.assertIn("📋 完整观察报告", item_titles)
+        self.assertIn("🔄 重扫选股", item_titles)
+        self.assertNotIn("第一档 · 严格低位反转（0只）", item_titles)
+        self.assertNotIn("第二档 · 宽松预警（0只，仅预警不入池）", item_titles)
+
+    def test_empty_top_page_shows_explicit_market_gate_message(self):
+        self.app.observation_pool.records = {
+            "sh600010": record(
+                "sh600010", "持续观察", "OBSERVING",
+                benchmark_ok=False,
+                risk_facts=[{
+                    "kind": "MARKET_BELOW_MA20",
+                    "label": "大盘低于M20",
+                    "severity": "watch",
+                    "blocks_promotion": True,
+                }],
+                promotion_blockers=["大盘低于M20"],
+            ),
+        }
+        with patch("stock_menubar.datetime") as clock, patch("stock_menubar.rumps", _FakeRumps):
+            clock.now.return_value = NOW
+            self.app.update_selection_menu()
+
+        item_titles = [
+            child.title for child in self.app.menu["📈 选股"].children
+            if isinstance(child, _FakeMenuItem)
+        ]
+        self.assertEqual(item_titles[0], "暂无最高档候选（市场门控暂停）")
+        self.assertFalse(any("持续观察" in title for title in item_titles))
+        self.assertEqual(self.app.menu["📈 选股"].title, "📈 选股 · 观察1")
 
 
 if __name__ == "__main__":

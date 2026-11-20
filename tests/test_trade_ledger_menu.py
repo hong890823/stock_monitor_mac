@@ -1,5 +1,7 @@
+import inspect
 import unittest
 
+from stock_menubar import StockMenuBar
 from trade_ledger import TradeDraft, TradeLedger, parse_trade_text
 
 
@@ -52,6 +54,13 @@ class TradeLedgerMenuTest(unittest.TestCase):
             ledger.record_many(batch)
 
         self.assertEqual(ledger.position_summary("sz000737", "2026-10-20")["quantity"], 0)
+
+    def test_trade_ledger_dialog_keeps_long_report_in_scroll_area(self):
+        source = inspect.getsource(StockMenuBar.show_trade_ledger)
+
+        self.assertIn("ScrollableInputDialog", source)
+        self.assertIn("report=self._trade_ledger_report()", source)
+        self.assertNotIn("+ self._trade_ledger_report()", source)
 
 
 if __name__ == "__main__":

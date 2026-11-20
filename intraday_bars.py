@@ -34,6 +34,7 @@ class TimeframeEvidence:
     divergence_support_price: Optional[float] = None
     price_location: str = "UNKNOWN"
     bias_pct: Optional[float] = None
+    pullback_stabilized: bool = False
 
 
 def _session_slots(quote_date: str, scale: int) -> List[datetime]:
@@ -48,6 +49,15 @@ def _session_slots(quote_date: str, scale: int) -> List[datetime]:
         while cursor <= session_end:
             slots.append(cursor)
             cursor += timedelta(minutes=scale)
+    return slots
+
+
+def _session_slot_set(timestamp: datetime, scale: int, cache: dict) -> set:
+    key = timestamp.strftime("%Y-%m-%d")
+    slots = cache.get(key)
+    if slots is None:
+        slots = set(_session_slots(key, scale))
+        cache[key] = slots
     return slots
 
 
@@ -82,6 +92,7 @@ def parse_intraday_rows(
         raise ValueError("K线时间语义必须是start或end")
     parsed = []
     seen = set()
+    slot_cache = {}
     for row in rows or []:
         try:
             raw_timestamp = datetime.strptime(str(row["day"]), "%Y-%m-%d %H:%M:%S")
@@ -107,7 +118,9 @@ def parse_intraday_rows(
             if timestamp_semantics == "end"
             else raw_timestamp + timedelta(minutes=scale)
         )
-        if timestamp.minute % scale or timestamp.second:
+        # A股分钟K以9:30/13:00为起点，60分钟K的收盘标签是10:30/11:30/14:00/15:00，
+        # 不能用“整点对齐”校验；改为按交易时段槽位校验（非时段内的时间一律拒绝）
+        if timestamp.second or timestamp not in _session_slot_set(timestamp, scale, slot_cache):
             raise ValueError("盘中K线时间戳未对齐周期")
         if timestamp > now:
             continue
@@ -190,9 +203,16 @@ def build_timeframe_evidence(
         if threshold > 0
         else 0
     )
-    if len(bars30) >= 2 and support > 0:
-        previous_close = bars30[-2]["close"]
-        last_close = bars30[-1]["close"]
+    # m30 对齐/距离只用当日K线（与 m15 的当日过滤同口径）：开盘头半小时
+    # 今日尚无完成的30分钟K时，不能用昨日末两根K判“方向对齐”
+    m30_bars = (
+        [bar for bar in bars30
+         if quote_day and str(bar.get("timestamp", ""))[:10] == quote_day]
+        if quote_day else list(bars30)
+    )
+    if len(m30_bars) >= 2 and support > 0:
+        previous_close = m30_bars[-2]["close"]
+        last_close = m30_bars[-1]["close"]
         m30_aligned = last_close >= previous_close and last_close >= support
     else:
         m30_aligned = False
@@ -230,8 +250,8 @@ def build_timeframe_evidence(
         )
     else:
         m15_distance_pct = 0.0
-    if threshold > 0 and bars30:
-        m30_distance_pct = (bars30[-1]["close"] - threshold) / threshold
+    if threshold > 0 and m30_bars:
+        m30_distance_pct = (m30_bars[-1]["close"] - threshold) / threshold
     else:
         m30_distance_pct = 0.0
     last_bar_rejected = False
@@ -244,6 +264,17 @@ def build_timeframe_evidence(
             bar_range > 0
             and upper_shadow / bar_range >= 0.5
             and last_bar["close"] < midpoint
+        )
+    pullback_stabilized = False
+    if len(current_day_bars15) >= 2 and support > 0:
+        previous_bar, last_bar = current_day_bars15[-2:]
+        support_floor = support * (1 - risk_threshold_pct)
+        pullback_stabilized = bool(
+            previous_bar["close"] >= support_floor
+            and last_bar["close"] >= support_floor
+            and last_bar["close"] >= previous_bar["close"]
+            and last_bar["low"] >= previous_bar["low"] * 0.999
+            and last_bar["close"] >= last_bar["open"]
         )
     clearance_confirmed = bool(
         confirmations >= 2
@@ -295,6 +326,7 @@ def build_timeframe_evidence(
         ),
         price_location=price_location or "UNKNOWN",
         bias_pct=bias_pct,
+        pullback_stabilized=pullback_stabilized,
     )
 
 

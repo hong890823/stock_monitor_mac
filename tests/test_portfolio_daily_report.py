@@ -10,35 +10,33 @@
 """
 
 import unittest
+from collections import Counter
 from datetime import datetime
 
 from portfolio_daily_report import (
     EXCESS_NEUTRAL_PP,
     MENU_SUMMARY_MAX_LINES,
-    TIER_DEEP_BREAK,
-    TIER_DEEP_WEAK,
-    TIER_HOLD,
-    TIER_SHALLOW_BREAK,
-    TIER_T_SELL,
-    TIER_TREND_WEAK,
     build_actions,
     build_overview,
     _format_one_position,
     compare_to_index,
+    compute_account_pnl,
+    apply_account_pnl,
     compute_pnl,
     day_return_pct,
     decide_report_mode,
     format_daily_report,
-    format_portfolio_advice_section,
     format_t_filter_events,
     format_menu_summary,
     format_news_impact_section,
+    format_wallstreetcn_important_section,
     is_deep,
     menu_title,
     portfolio_fingerprint,
     priority_sort_key,
     priority_tier,
 )
+from trade_ledger import LedgerAdjustment, Trade
 
 
 # ── 造数据的小工具 ──────────────────────────────────────
@@ -105,17 +103,85 @@ class ComputePnlTests(unittest.TestCase):
         # floating = 100*(11-10) + 200*(4.5-5) = +100 -100 = 0
         self.assertAlmostEqual(pnl["float_total"], 0.0)
 
-    def test_same_day_buy_uses_acquisition_cost_instead_of_prev_close(self):
+    def test_same_day_buy_uses_prev_close_for_today_pnl(self):
         pnl = compute_pnl(
             [pos(quantity=6000, cost=3.517)],
             {"sh600118": quote(price=3.39, prev_close=3.43)},
-            today_acquisitions={
-                "sh600118": {"quantity": 6000, "cost": 3.517},
-            },
         )
 
-        self.assertAlmostEqual(pnl["today_total"], -762.0)
-        self.assertEqual(pnl["day_base"], 0.0)
+        self.assertAlmostEqual(pnl["today_total"], -240.0)
+        self.assertEqual(pnl["day_base"], 20580.0)
+
+
+class AccountDailyPnlTests(unittest.TestCase):
+    def test_includes_realized_sell_and_fees(self):
+        positions = [pos(code="a", name="甲", quantity=60, cost=8.0)]
+        quotes = {"a": {"price": 11.0, "prev_close": 10.0,
+                        "date": "2026-10-27", "time": "15:00:00"}}
+        trades = [Trade(
+            trade_id="sell-a", side="sell", code="a", name="甲",
+            trade_date="2026-10-27", quantity=40, price=12.0, fee=1.0,
+        )]
+
+        account = compute_account_pnl(
+            positions, quotes, trades, [], datetime(2026, 10, 27, 15, 1)
+        )
+
+        self.assertEqual(account["status"], "complete")
+        self.assertAlmostEqual(account["holdings_today_total"], 60.0)
+        self.assertAlmostEqual(account["realized_total"], 80.0)
+        self.assertAlmostEqual(account["fees"], 1.0)
+        self.assertAlmostEqual(account["today_total"], 139.0)
+        merged = apply_account_pnl(compute_pnl(positions, quotes), account)
+        self.assertAlmostEqual(merged["today_total"], 139.0)
+        report = format_daily_report(
+            build_overview([], merged, {}), [], merged,
+            {"generated_at": "2026-10-27 15:01"},
+        )
+        self.assertIn("账户：今日 +139.00 元", report)
+        self.assertIn("已实现 +80.00 元", report)
+        self.assertIn("费用 1.00 元", report)
+
+    def test_same_day_buy_cost_enters_return_base(self):
+        """当日买入的盈亏进分子时，买入成本也必须进分母。"""
+        positions = [pos(quantity=200, cost=10.0)]
+        quotes = {"sh600118": {"price": 11.0, "prev_close": 10.0,
+                               "date": "2026-10-27", "time": "15:00:00"}}
+        trades = [Trade(
+            trade_id="buy-a", side="buy", code="sh600118", name="中国卫星",
+            trade_date="2026-10-27", quantity=100, price=10.0, fee=0.0,
+        )]
+        account = compute_account_pnl(
+            positions, quotes, trades, [], datetime(2026, 10, 27, 15, 1)
+        )
+        # 昨收 100 股 + 当日买入 100 股，各赚 100 元；基数 = 1000 + 1000
+        self.assertAlmostEqual(account["today_total"], 200.0)
+        self.assertAlmostEqual(account["day_base"], 2000.0)
+        self.assertAlmostEqual(account["today_total"] / account["day_base"] * 100, 10.0)
+
+    def test_partial_cost_marks_floating_incomplete(self):
+        pnl = compute_pnl(
+            [pos(quantity=100, cost=10.0),
+             pos(code="b", name="乙", quantity=100, cost=0)],
+            {"sh600118": quote(price=11.0, prev_close=10.0),
+             "b": {"price": 9.0, "prev_close": 10.0}},
+        )
+        self.assertFalse(pnl["float_complete"])
+        self.assertIsNotNone(pnl["float_total"])
+
+    def test_manual_quantity_adjustment_marks_account_total_incomplete(self):
+        adjustment = LedgerAdjustment(
+            adjustment_id="adjust-a", code="a", name="甲",
+            effective_date="2026-10-27", quantity_delta=-100,
+            cost=10.0, reason="manual_edit",
+        )
+        account = compute_account_pnl(
+            [], {}, [], [adjustment], datetime(2026, 10, 27, 15, 1)
+        )
+
+        self.assertEqual(account["status"], "incomplete")
+        self.assertIsNone(account["today_total"])
+        self.assertIn("未记录成交价/费用", account["reasons"][0])
 
 
 class TFilterReportTests(unittest.TestCase):
@@ -246,6 +312,21 @@ class DayReturnTests(unittest.TestCase):
         pnl = compute_pnl([pos(quantity=100, cost=10)], {"sh600118": quote(price=9, prev_close=10)})
         self.assertAlmostEqual(day_return_pct(pnl), -10.0)
 
+    def test_partial_missing_quotes_return_none_not_fake_zero(self):
+        """部分缺行情时 today_total=None（口径不足），涨跌幅必须是 None。
+
+        若吞成 0.0，缺行情的组合会被当成「今日 0%」，与 -2% 的指数比较
+        得出虚假的「跑赢大盘 +2pp」结论。"""
+        pnl = compute_pnl(
+            [pos(code="a", quantity=100, cost=10.0),
+             pos(code="b", quantity=100, cost=10.0)],
+            {"a": quote(price=11.0, prev_close=10.0)},
+        )
+        self.assertEqual(pnl["missing"], 1)
+        self.assertIsNone(pnl["today_total"])
+        self.assertIsNone(day_return_pct(pnl))
+        self.assertIsNone(compare_to_index(day_return_pct(pnl), -2.0))
+
 
 class CompareToIndexTests(unittest.TestCase):
     def test_excess_and_verdict(self):
@@ -272,74 +353,61 @@ class CompareToIndexTests(unittest.TestCase):
 # ── 优先级 ────────────────────────────────────────────
 
 class PriorityTierTests(unittest.TestCase):
-    def test_break_goes_to_top_two_tiers(self):
-        self.assertEqual(priority_tier(result(signal="减仓风险", cost=100, price=50, atr_pct=4.2)),
-                         TIER_DEEP_BREAK)          # 浮亏 -50%，深套
-        self.assertEqual(priority_tier(result(signal="减仓风险", cost=100, price=95, atr_pct=4.2)),
-                         TIER_SHALLOW_BREAK)       # 浮亏 -5%，不深套
+    def test_cost_does_not_change_decision_tier(self):
+        from portfolio_priority import today
+        deep = result(price=50, cost=100)
+        shallow = result(price=50, cost=51)
+        for item in (deep, shallow):
+            item.update(trade_date=today(), data_as_of=today())
+        self.assertEqual(priority_tier(deep), 2)
+        self.assertEqual(priority_tier(shallow), 2)
 
-    def test_deep_loss_alone_does_not_reach_tier_zero(self):
-        """深套但没破位不得霸占榜首，否则破位的盈利股反而看不见。"""
-        tier = priority_tier(result(signal="持有观察", cost=100, price=50, atr_pct=4.2,
-                                    trend_weak=True, ma20=60))
-        self.assertEqual(tier, TIER_DEEP_WEAK)
-        self.assertGreater(tier, TIER_SHALLOW_BREAK)
+    def test_confirmed_risk_and_financial_review_are_separate(self):
+        from portfolio_priority import today
+        item = result(price=50)
+        item.update(trade_date=today(), data_as_of=today(), fundamental_level="ALERT",
+                    priority_evidence={"risk_confirmed": True})
+        self.assertEqual(priority_tier(item), 1)
+        item["priority_evidence"]["exit_triggered"] = True
+        self.assertEqual(priority_tier(item), 0)
+        item.update(price=100, ma20=95, priority_evidence={})
+        self.assertEqual(priority_tier(item), 3)
 
-    def test_trend_weak_is_below_deep_weak(self):
-        self.assertEqual(
-            priority_tier(result(signal="趋势转弱观察", cost=100, price=95, atr_pct=4.2)),
-            TIER_TREND_WEAK)
+    def test_t_sell_signal_does_not_manufacture_action(self):
+        from portfolio_priority import today
+        item = result(price=100, ma20=95, signal="冲高做T")
+        item.update(trade_date=today(), data_as_of=today())
+        self.assertEqual(priority_tier(item), 5)
 
-    def test_t_sell_is_an_opportunity_not_a_risk(self):
-        self.assertEqual(
-            priority_tier(result(signal="冲高做T", cost=100, price=100, atr_pct=4.2,
-                                 trend_weak=False, ma20=90)),
-            TIER_T_SELL)
-
-    def test_plain_hold(self):
-        self.assertEqual(
-            priority_tier(result(signal="持有观察", cost=100, price=100, atr_pct=4.2,
-                                 trend_weak=False, ma20=95)),
-            TIER_HOLD)
+    def test_missing_date_is_risk_to_verify_not_safe_hold(self):
+        self.assertEqual(priority_tier(result(price=100, ma20=95)), 2)
 
     def test_no_cost_is_never_deep(self):
-        """成本未填时 floating_pnl_pct 为 None → 不是深套，不能误判成最急。"""
         self.assertFalse(is_deep(result(cost=0, price=50, atr_pct=4.2)))
 
 
 class PrioritySortTests(unittest.TestCase):
-    def test_within_tier_bigger_today_loss_first(self):
-        a = result(name="甲", signal="减仓风险", cost=100, price=50, atr_pct=4.2)
-        b = result(name="乙", signal="减仓风险", cost=100, price=50, atr_pct=4.2)
-        key_a = priority_sort_key(a, {"today": -100, "floating": -1000})
-        key_b = priority_sort_key(b, {"today": -500, "floating": -1000})
-        self.assertLess(key_b, key_a)
+    def test_daily_profit_loss_does_not_change_priority(self):
+        item = result(price=50)
+        self.assertEqual(priority_sort_key(item, {"today": -9999, "floating": -99999}),
+                         priority_sort_key(item, {"today": 9999, "floating": 0}))
 
-    def test_name_breaks_ties_deterministically(self):
-        """输入顺序来自 json，光靠 Python 稳定排序不够。
+    def test_same_risk_uses_larger_market_exposure(self):
+        small = result(code="b", price=50, quantity=100)
+        large = result(code="a", price=50, quantity=1000)
+        self.assertLess(priority_sort_key(large), priority_sort_key(small))
 
-        注意 name 比的是 **Unicode 码位**，不是拼音序 —— 别用「甲/乙」来猜顺序。
-        """
-        a = result(name="AAA", signal="持有观察", cost=100, price=100, atr_pct=4.2,
-                   trend_weak=False, ma20=95)
-        b = result(name="BBB", signal="持有观察", cost=100, price=100, atr_pct=4.2,
-                   trend_weak=False, ma20=95)
-        key_a = priority_sort_key(a, {"today": 0, "floating": 0})
-        key_b = priority_sort_key(b, {"today": 0, "floating": 0})
-        self.assertNotEqual(key_a, key_b)
-        self.assertLess(key_a, key_b)
-        # 输入顺序反过来，先后仍然一致
-        self.assertEqual(sorted([key_b, key_a]), [key_a, key_b])
+    def test_code_not_name_breaks_ties(self):
+        self.assertLess(priority_sort_key(result(code="a", name="乙")),
+                        priority_sort_key(result(code="b", name="甲")))
 
-    def test_tier_outranks_amount(self):
-        """小额破位仍要排在大额持有观察之前——风险优先于金额。"""
-        broken = result(name="甲", signal="减仓风险", cost=100, price=95, atr_pct=4.2)
-        hold = result(name="乙", signal="持有观察", cost=100, price=95, atr_pct=4.2,
-                      trend_weak=False, ma20=100)
-        self.assertLess(
-            priority_sort_key(broken, {"today": -1.0, "floating": -1.0}),
-            priority_sort_key(hold, {"today": -9999.0, "floating": -9999.0}),
-        )
+    def test_confirmed_risk_beats_large_unconfirmed_loss(self):
+        from portfolio_priority import today
+        confirmed = result(price=50, quantity=100)
+        confirmed.update(trade_date=today(), data_as_of=today(), priority_evidence={"risk_confirmed": True})
+        unconfirmed = result(price=40, quantity=10000)
+        unconfirmed.update(trade_date=today(), data_as_of=today())
+        self.assertLess(priority_sort_key(confirmed), priority_sort_key(unconfirmed))
 
 
 # ── 聚合 ──────────────────────────────────────────────
@@ -349,12 +417,30 @@ class OverviewTests(unittest.TestCase):
         pnl = compute_pnl(positions, quotes)
         return build_overview(results, pnl, {"index_pct": index_pct, "index_name": "沪指"})
 
+    def test_watch_only_stock_not_counted_in_risk_stats(self):
+        """观察股（quantity=0）不能进入技术面/风险统计。"""
+        results = [
+            result(code="a", quantity=100, price=40),
+            result(code="b", name="观察股", quantity=0, price=40),
+        ]
+        pnl = compute_pnl(
+            [pos(code="a", quantity=100, cost=45),
+             pos(code="b", name="观察股", quantity=0, cost=0)],
+            {"a": {"price": 40, "prev_close": 45},
+             "b": {"price": 40, "prev_close": 45}},
+        )
+        overview = build_overview(results, pnl, {})
+        self.assertEqual(overview["n_holdings"], 1)
+        self.assertLessEqual(
+            overview["trend"]["risk_break"], overview["n_holdings"]
+        )
+
     def test_deep_and_break_cross_count(self):
         """只报『深套 5、破位 2』用户不知道有没有重叠；重叠才是最急的。"""
         ov = self._overview(
             [result(code="a", name="深套破位", cost=100, price=40, atr_pct=4.2, signal="减仓风险"),
-             result(code="b", name="浅亏破位", cost=100, price=95, atr_pct=4.2, signal="减仓风险"),
-             result(code="c", name="深套未破", cost=100, price=40, atr_pct=4.2, signal="持有观察")],
+             dict(result(code="b", name="浅亏破位", cost=100, price=95, atr_pct=4.2, signal="减仓风险"), support=96),
+             dict(result(code="c", name="深套未破", cost=100, price=40, atr_pct=4.2, signal="持有观察"), support=39)],
             [pos(code="a", name="深套破位", cost=100), pos(code="b", name="浅亏破位", cost=100),
              pos(code="c", name="深套未破", cost=100)],
             {"a": quote(40, 41), "b": quote(95, 96), "c": quote(40, 41)},
@@ -463,11 +549,10 @@ class OverviewTests(unittest.TestCase):
             overview, [], pnl,
             {"generated_at": "10:02", "quote_date": "2026-10-14"},
         )
-        self.assertIn("复核：支持：", text)
-        self.assertIn("失效：", text)
-        self.assertIn("全天预估成交额", text)
-        self.assertIn("证据：", text)
-        self.assertIn("来源 TurnoverTracker", text)
+        # 完整报告不再重复证据卡和复核明细；市场结论只保留一次。
+        self.assertNotIn("复核：支持：", text)
+        self.assertNotIn("证据：", text)
+        self.assertNotIn("来源 TurnoverTracker", text)
 
     def test_empty_decision_review_does_not_print_empty_headings(self):
         pnl = compute_pnl([], {})
@@ -505,6 +590,29 @@ class NewsImpactSectionTests(unittest.TestCase):
         }
         base.update(kwargs)
         return base
+
+    def test_wallstreetcn_section_keeps_media_leads_separate(self):
+        lines = format_wallstreetcn_important_section({
+            "available": True,
+            "names": {"sh600522": "中天科技"},
+            "by_code": {"sh600522": [{
+                "published_at": "2026-10-22 10:00", "title": "重要动态",
+                "url": "https://wallstreetcn.com/livenews/1", "channels": ["A股"],
+            }]},
+        })
+        text = "\n".join(lines)
+        self.assertIn("华尔街见闻重要快讯（本地关键词匹配，score=2，非交易所公告）", text)
+        self.assertIn("中天科技（sh600522）", text)
+        self.assertIn("2026-10-22 10:00｜重要动态", text)
+        self.assertIn("https://wallstreetcn.com/livenews/1", text)
+        self.assertIn("不自动定性为利好或利空", text)
+
+    def test_wallstreetcn_section_reports_failure_and_no_match(self):
+        self.assertIn("暂缺", "\n".join(format_wallstreetcn_important_section({"available": False})))
+        self.assertIn(
+            "未匹配到，不代表没有相关事件",
+            "\n".join(format_wallstreetcn_important_section({"available": True, "by_code": {}})),
+        )
 
     def test_only_qualifying_stocks_are_listed(self):
         lines = format_news_impact_section([
@@ -562,47 +670,6 @@ class NewsImpactSectionTests(unittest.TestCase):
         # 章节在逐股明细之后、口径脚注之前
         self.assertLess(text.index("六、逐股明细"), text.index("七、近两日利好/利空"))
         self.assertLess(text.index("七、近两日利好/利空"), text.index("口径：今日盈亏"))
-
-
-class PortfolioAdviceTests(unittest.TestCase):
-    def test_high_risk_portfolio_recommends_reducing_total_exposure(self):
-        text = "\n".join(format_portfolio_advice_section({
-            "n_holdings": 4,
-            "trend": {"below_ma20": 4, "risk_break": 3, "deep_loss": 2},
-            "conclusion": "组合同步走弱。",
-        }))
-
-        self.assertIn("三、持仓整体操作建议", text)
-        self.assertIn("整体操作：降低总仓位，暂停新增资金", text)
-        self.assertIn("执行顺序：先处置破位和深套持仓", text)
-        self.assertIn("不做组合级补仓摊平", text)
-
-    def test_safe_portfolio_without_addition_recommends_observation(self):
-        text = "\n".join(format_portfolio_advice_section({
-            "n_holdings": 2,
-            "trend": {"below_ma20": 0, "risk_break": 0, "deep_loss": 0},
-            "conclusion": "组合风险可控。",
-        }))
-
-        self.assertIn("整体操作：维持现有仓位，继续观察", text)
-        self.assertIn("暂不整体加仓", text)
-
-    def test_partially_risky_portfolio_controls_position_and_stops_addition(self):
-        text = "\n".join(format_portfolio_advice_section({
-            "n_holdings": 4,
-            "trend": {"below_ma20": 1, "risk_break": 1, "deep_loss": 0},
-            "conclusion": "风险集中于少数持仓。",
-        }))
-
-        self.assertIn("整体操作：控制现有总仓位，暂停整体补仓", text)
-        self.assertIn("执行顺序：风险持仓 → 其余持有观察", text)
-        self.assertIn("新增仓位保持为0", text)
-
-    def test_empty_portfolio_does_not_invent_position_advice(self):
-        text = "\n".join(format_portfolio_advice_section({"n_holdings": 0}))
-
-        self.assertIn("整体操作：暂无实际持仓", text)
-        self.assertNotIn("降低总仓位", text)
 
 
 class ActionListTests(unittest.TestCase):
@@ -667,6 +734,15 @@ class DecideReportModeTests(unittest.TestCase):
     def test_after_close_first_time_finalizes(self):
         self.assertEqual(
             decide_report_mode(self._at(15, 2), "2026-10-12", {}, "fp"), "finalize")
+
+    def test_incomplete_pnl_cannot_lock_final_report(self):
+        """缺行情/账本不完整时只出盘中版，不能把不完整数字锁成收盘定稿。"""
+        self.assertEqual(
+            decide_report_mode(
+                self._at(15, 2), "2026-10-12", {}, "fp", complete=False
+            ),
+            "intraday",
+        )
 
     def test_already_finalized_with_same_portfolio_skips(self):
         state = {"finalized_date": "2026-10-12", "portfolio_fingerprint": "fp"}
@@ -772,7 +848,6 @@ class CompactPositionDetailTests(unittest.TestCase):
         }
         text = "\n".join(_format_one_position(res, {"today": -120, "pct": -3.0}))
         self.assertIn("持有策略：持有延续", text)
-        self.assertIn("保留观察仓", text)
 
     def test_hold_strategy_exit_copy_follows_exit_directive_flag(self):
         # 2026-10-22 招商证券：持有策略行原样输出「不保留确定观察仓」劝退。
@@ -794,7 +869,7 @@ class CompactPositionDetailTests(unittest.TestCase):
         }
         text = "\n".join(_format_one_position(res, {"today": -120, "pct": -3.0}))
         self.assertNotIn("不保留确定观察仓", text)
-        self.assertIn("仅提示风险事实", text)
+        self.assertIn("风险待确认", text)
 
     def test_strong_risk_shows_daily_ready_without_trade_execution(self):
         res = result()
@@ -816,7 +891,7 @@ class CompactPositionDetailTests(unittest.TestCase):
 
         text = "\n".join(_format_one_position(res, {"today": -120, "pct": -3.0}))
         self.assertIn("日线就绪（非交易执行）", text)
-        self.assertIn("跌破五日线风险", text)
+        self.assertIn("风险线：MA5 11.00", text)
         self.assertNotIn("自动卖出", text)
 
     def test_trend_and_high_position_precede_action(self):
@@ -839,15 +914,13 @@ class CompactPositionDetailTests(unittest.TestCase):
         lines = _format_one_position(res, {"today": -120, "pct": -3.0})
 
         text = "\n".join(lines)
-        self.assertIn("短期趋势：近期向上", text)
+        self.assertIn("趋势：近期向上", text)
         self.assertIn("大趋势：大趋势向上", text)
-        self.assertIn("箱体上沿 11.20", text)
-        self.assertIn("箱体下沿 9.80", text)
-        self.assertIn("高位结构：非高位", text)
         self.assertLess(text.index("大趋势"), text.index("动作："))
-        self.assertLess(text.index("高位结构"), text.index("动作："))
+        self.assertNotIn("箱体上沿", text)
+        self.assertNotIn("高位结构：非高位", text)
 
-    def test_details_use_four_lines_and_drop_repeated_framework(self):
+    def test_details_use_three_lines_and_add_capital_intent(self):
         res = result(
             signal="减仓风险",
             action=(
@@ -864,12 +937,13 @@ class CompactPositionDetailTests(unittest.TestCase):
 
         lines = _format_one_position(res, row)
 
-        self.assertEqual(len(lines), 4)
+        self.assertEqual(len(lines), 3)
+        self.assertIn("主力意图（近20日）", lines[1])
         self.assertIn("基本面亮红灯", lines[2])
-        self.assertIn("动作：", lines[3])
-        self.assertIn("风险观察", lines[3])
-        self.assertIn("现在不卖", lines[3])
-        self.assertIn("近20日跑输大盘8.0pp", lines[3])
+        self.assertIn("动作：", lines[2])
+        self.assertIn("数据", lines[2])
+        self.assertIn("不据此生成买卖动作", lines[2])
+        self.assertIn("20日跑输大盘2.3pp", lines[1])
         self.assertNotIn("不加仓、不摊平", "\n".join(lines))
 
 
@@ -938,6 +1012,45 @@ class CompactFullReportTests(unittest.TestCase):
         self.assertLessEqual(text.count("不加仓、不摊平"), 1)
         priority = text.split("五、优先处理", 1)[1].split("六、逐股明细", 1)[0]
         self.assertNotIn("     今日：", priority)
+
+    def test_twenty_holdings_keep_common_context_once_and_intent_per_stock(self):
+        results, positions, quotes = [], [], {}
+        blockers = ["数据日期未对齐", "入场结构未成立"]
+        for index in range(20):
+            code = f"c{index:02d}"
+            name = f"持仓{index + 1}"
+            res = result(
+                code=code, name=name, quantity=100, cost=100, price=50,
+                atr_pct=4.2, signal="减仓风险",
+                action="已有效跌破 M20、趋势转弱，不加仓、不摊平。",
+            )
+            res["situation_notes"] = [f"{name}近20日跑输大盘{index + 1}.0pp"]
+            res["entry_structure"] = {
+                "trend_assessment": {"short_trend": "近期偏弱"},
+                "continuation_hold": {"state_label": "破位防守"},
+            }
+            res["trade_permissions"] = {"blockers": list(blockers)}
+            results.append(res)
+            positions.append(pos(code=code, name=name, quantity=100, cost=100))
+            quotes[code] = quote(50, 51)
+
+        pnl = compute_pnl(positions, quotes)
+        text = format_daily_report(
+            build_overview(results, pnl, {"index_pct": -2.0}), results, pnl,
+            {"generated_at": "15:02", "quote_date": "2026-10-15"},
+        )
+
+        addition_section = text.split("四、加仓机会", 1)[1].split("五、优先处理", 1)[0]
+        self.assertEqual(addition_section.count("｜未评估"), 20)
+        other_sections = text.replace(addition_section, "")
+        self.assertLessEqual(len(other_sections.splitlines()), 135)
+        self.assertLessEqual(len(other_sections), 6000)
+        self.assertEqual(text.count("主力意图（近20日）"), 20)
+        self.assertEqual(text.count("趋势：近期偏弱"), 1)
+        self.assertEqual(text.count("持有策略：破位防守"), 1)
+        self.assertEqual(text.count("数据日期未对齐；入场结构未成立"), 1)
+        for index in range(1, 21):
+            self.assertIn(f"持仓{index}", text)
 
 
 class AttributionTests(unittest.TestCase):
@@ -1087,6 +1200,30 @@ class SectorContextTests(unittest.TestCase):
         self.assertEqual(sectors["unclassified"], ["甲"])
         self.assertEqual(sectors["n_sectors"], 0)
 
+    def test_multi_membership_stock_counts_weight_once(self):
+        """多归属个股只计第一个板块：全额累加到每个板块会让权重加总超过
+        100%，集中度阈值被误触发。"""
+        from portfolio_daily_report import build_portfolio_sectors
+
+        results = [
+            result(code="a", name="甲", cost=10, price=10, atr_pct=4.2),
+            result(code="b", name="乙", cost=10, price=10, atr_pct=4.2),
+        ]
+        sectors = build_portfolio_sectors(
+            results,
+            {"a": ["白酒", "消费"], "b": ["食品"]},
+            {},
+        )
+        total_weight = sum(
+            b["weight_pct"] for b in sectors["by_sector"]
+        )
+        self.assertAlmostEqual(total_weight, 100.0, places=6)
+        baijiu = next(b for b in sectors["by_sector"] if b["name"] == "白酒")
+        self.assertAlmostEqual(baijiu["weight_pct"], 50.0, places=6)
+        # 次归属“消费”不重复计入权重
+        self.assertNotIn("消费", {b["name"] for b in sectors["by_sector"]})
+        self.assertEqual(sectors["n_sectors"], 2)
+
     def test_missing_sector_quote_does_not_print_none(self):
         from portfolio_daily_report import build_portfolio_sectors, sector_lines
 
@@ -1128,6 +1265,21 @@ class FormatAmountTests(unittest.TestCase):
         self.assertEqual(_fmt_amount(0.0), "+0")
 
 
+class TradeCalculatorReportTests(unittest.TestCase):
+    def test_report_includes_pre_trade_holding_and_input_price(self):
+        from trade_calculator import calculate_trade, format_trade_report
+
+        result = calculate_trade(
+            1000, 18.2, "买入", 500, 17.8,
+            fees=5.0, current_price=18.0,
+        )
+        report = format_trade_report(result, "特变电工（sh600089）")
+
+        self.assertIn("操作前持仓：1000股｜平均成本：18.2000元", report)
+        self.assertIn("本次输入价格：17.80元", report)
+        self.assertIn("操作：买入 500股 @ 17.80", report)
+
+
 class LabelAccuracyTests(unittest.TestCase):
     """标签必须和事实一致 —— 报告的毛病通常是数字对、话说错。"""
 
@@ -1162,7 +1314,7 @@ class LabelAccuracyTests(unittest.TestCase):
 
     def test_support_is_not_called_broken_unless_it_actually_broke(self):
         """有支撑位 ≠ 已破位。曾经每行都打「破支撑」，和菜单的「破位 0」自相矛盾。"""
-        text, ov = self._text()
+        text, ov = self._text(price=53.0)
         self.assertEqual(ov["trend"]["risk_break"], 0)
         self.assertIn("支撑 52.86", text)
         self.assertNotIn("破支撑", text)
@@ -1185,7 +1337,7 @@ class MenuSummaryTests(unittest.TestCase):
             {"sh600118": quote(11, 10)},
         )
         title = menu_title(ov, {})
-        self.assertTrue(title.startswith("📦 持仓信息"))
+        self.assertTrue(title.startswith("📦 持仓"))
         self.assertIn("+100.00", title)
         self.assertIn("+10.00%", title)
 
@@ -1229,5 +1381,174 @@ class MenuSummaryTests(unittest.TestCase):
         self.assertIn("未配置", menu_title({}, {}) + lines[0])
 
 
+class FloatTotalReasonTests(unittest.TestCase):
+    """浮动盈亏口径不足时按真实原因区分：缺行情≠成本未填（2026-10 修复）。"""
+
+    def _text(self, positions, quotes):
+        pnl = compute_pnl(positions, quotes)
+        ov = build_overview([], pnl, {})
+        return format_daily_report(ov, [], pnl, {"generated_at": "15:02"})
+
+    def test_missing_quote_is_reported_as_missing_quote(self):
+        text = self._text(
+            [pos(code="a", name="甲", quantity=100, cost=10.0)], {}
+        )
+        self.assertIn("口径不足（缺行情）", text)
+        self.assertNotIn("口径不足（成本未填）", text)
+
+    def test_cost_unfilled_is_reported_as_cost_unfilled(self):
+        text = self._text(
+            [pos(code="a", name="甲", quantity=100, cost=0.0)],
+            {"a": quote(11, 10)},
+        )
+        self.assertIn("口径不足（成本未填）", text)
+        self.assertNotIn("口径不足（缺行情）", text)
+
+    def test_both_missing_is_reported_as_either_reason(self):
+        text = self._text(
+            [pos(code="a", name="甲", quantity=100, cost=0.0)], {}
+        )
+        self.assertIn("口径不足（缺行情或成本未填）", text)
+
+
+class DecisionConvergenceTests(unittest.TestCase):
+    """format_daily_report 的廉价收敛（2026-10）：
+    1. 同一只股的 decision_for_result 每份报告只求值一次（缓存复用）；
+    2. overview 传入 actions 时优先用 overview 的，不重复计算。"""
+
+    def test_decision_for_result_evaluated_once_per_position(self):
+        from unittest.mock import patch
+        import portfolio_daily_report as module
+
+        results = [
+            result(code=f"c{i}", name=f"股{i}", cost=100, price=50,
+                   atr_pct=4.2, signal="减仓风险")
+            for i in range(4)
+        ]
+        positions = [pos(code=f"c{i}", name=f"股{i}", cost=100) for i in range(4)]
+        quotes = {f"c{i}": quote(50, 51) for i in range(4)}
+        pnl = compute_pnl(positions, quotes)
+        overview = build_overview(results, pnl, {"index_pct": -2.0})
+
+        real = module.decision_for_result
+        calls = []
+
+        def counting(item, as_of=None):
+            calls.append(item.get("code"))
+            return real(item, as_of)
+
+        with patch.object(module, "decision_for_result", side_effect=counting):
+            text = module.format_daily_report(
+                overview, results, pnl, {"generated_at": "15:02"}
+            )
+
+        self.assertTrue(all(count <= 1 for count in Counter(calls).values()), calls)
+        self.assertIn("五、优先处理", text)
+        self.assertIn("六、逐股明细", text)
+
+    def test_overview_actions_take_precedence_over_recomputation(self):
+        res = result(code="a", name="甲", quantity=100, cost=10, price=11)
+        pnl = compute_pnl([pos(code="a", quantity=100, cost=10)],
+                          {"a": quote(11, 10)})
+        overview = build_overview([res], pnl, {})
+        overview["actions"] = []  # 调用方明确给了空清单，报告不得自行重算补齐
+        text = format_daily_report(overview, [res], pnl, {"generated_at": "15:02"})
+        self.assertIn("暂无可排序持仓", text)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReportRenderingOptimizationTests(unittest.TestCase):
+    """2026-10-26 渲染优化：共同限制提升、风险与持有策略合并、失效参考兜底、口径标注。"""
+
+    def _result_with_blockers(self, code, blockers):
+        res = result(code=code, name=f"股{code[-1]}")
+        res["trade_permissions"] = {"blockers": list(blockers)}
+        return res
+
+    def test_common_blockers_are_hoisted_not_repeated(self):
+        blockers = (
+            "长短趋势未同步向上", "个股入场结构未成立",
+            "高位结构不允许普通机会", "市场或板块条件缺失/偏弱",
+        )
+        results = [self._result_with_blockers(f"sh60000{i}", blockers) for i in (1, 2, 3)]
+        positions = [{"code": r["code"], "name": r["name"], "quantity": 100, "cost": 10}
+                     for r in results]
+        quotes = {r["code"]: quote(price=10.0, prev_close=10.0) for r in results}
+        pnl = compute_pnl(positions, quotes)
+        text = format_daily_report(
+            build_overview(results, pnl, {}), results, pnl, {"generated_at": "15:02"}
+        )
+
+        self.assertIn("共同限制（3/3 只相同，逐股不再重复）：", text)
+        self.assertIn("；".join(blockers), text)
+        # 逐股行不再各自重复完整限制串
+        self.assertEqual(text.count("长短趋势未同步向上"), 1)
+
+    def test_common_trend_and_hold_strategy_are_hoisted(self):
+        results = []
+        for index in range(3):
+            res = result(code=f"sh60000{index}", name=f"股{index}")
+            res["entry_structure"] = {
+                "trend_assessment": {"short_trend": "近期偏弱"},
+                "continuation_hold": {"state_label": "破位防守"},
+            }
+            results.append(res)
+        positions = [{"code": r["code"], "name": r["name"], "quantity": 100, "cost": 10}
+                     for r in results]
+        quotes = {r["code"]: quote(price=10.0, prev_close=10.0) for r in results}
+        pnl = compute_pnl(positions, quotes)
+        text = format_daily_report(
+            build_overview(results, pnl, {}), results, pnl, {"generated_at": "15:02"}
+        )
+
+        self.assertIn("共同趋势：近期偏弱", text)
+        self.assertIn("共同持有策略：破位防守（技术标签，非交易指令）", text)
+        self.assertEqual(text.count("趋势：近期偏弱"), 1)
+        self.assertEqual(text.count("持有策略：破位防守"), 1)
+        self.assertIn("主力意图（近20日）", text)
+
+    def test_strong_risk_and_hold_strategy_merge_into_one_segment(self):
+        res = result()
+        res["entry_structure"] = {
+            "strong_continuation": {
+                "state": "M20_BREAK_RISK",
+                "risk_line": "MA20",
+                "risk_price": 50.0,
+                "risk_confirmed": True,
+            },
+            "continuation_hold": {"state": "BREAK_DEFENSE", "state_label": "破位防守"},
+        }
+        text = "\n".join(_format_one_position(res, {"today": -120, "pct": -3.0}))
+        # 合并为一行：破位风险行内带持有策略，不再单独成行
+        self.assertIn("持有策略：破位防守", text)
+        self.assertNotIn("持有策略：破位防守｜原始技术标签", text)
+
+    def test_missing_stop_price_falls_back_to_support_reference(self):
+        res = result()
+        res.pop("entry_stop_price", None)
+        text = "\n".join(_format_one_position(res, {"today": -120, "pct": -3.0}))
+        self.assertIn("无入场结构｜参考支撑 52.86", text)
+        self.assertNotIn("失效 —", text)
+
+    def test_combined_line_header_and_updown_labels(self):
+        res = result()
+        text = "\n".join(_format_one_position(res, {"today": -120, "pct": -3.0, "day_base": 1000.0}))
+        # 逐股第二行不再以裸分隔符结尾
+        for line in text.splitlines():
+            self.assertFalse(line.endswith("｜"), line)
+
+    def test_section_one_uses_labeled_updown_counts_and_unsigned_base(self):
+        results = [result()]
+        positions = [{"code": "sh600118", "name": "中国卫星", "quantity": 1100, "cost": 88.38}]
+        quotes = {"sh600118": quote(price=52.0, prev_close=52.5)}
+        pnl = compute_pnl(positions, quotes)
+        text = format_daily_report(
+            build_overview(results, pnl, {}), results, pnl, {"generated_at": "15:02"}
+        )
+        self.assertIn("涨0 跌1 平0", text)
+        self.assertIn("昨收持仓市值基数 57,750 元", text)
+        self.assertNotIn("昨收持仓市值基数 +", text)
+        self.assertIn("今日榜括号份额=占当日持仓盈亏绝对额合计", text)

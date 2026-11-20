@@ -69,6 +69,20 @@ class AllIntradayActionSurfacesTest(unittest.TestCase):
         self.assertEqual(guarded.level, "actionable")
         self.assertEqual(guarded.max_quantity, 100)
 
+    def test_t_sell_zero_plan_is_never_promoted_to_full_sellable(self):
+        guarded = guard_actionable_copy(
+            "t_sell",
+            "做T减仓",
+            eligibility=PositionEligibility(total_quantity=200, sellable_quantity=200),
+            evidence=evidence(),
+            trade_date="2026-10-20",
+            max_quantity=0,
+            t_round_trip={"confirmed": True},
+        )
+
+        self.assertEqual(guarded.level, "observation")
+        self.assertEqual(guarded.max_quantity, 0)
+
     def test_missing_sellable_risk_becomes_next_day_fact(self):
         guarded = guard_actionable_copy(
             "risk_exit",
@@ -105,7 +119,8 @@ class AllIntradayActionSurfacesTest(unittest.TestCase):
 
         self.assertNotIn("可分批做T", report)
         self.assertNotIn("回踩再接回", report)
-        self.assertIn("仅观察", report)
+        # 新口径：数据不完整时统一降级为失败安全文案（不生成任何交易动作）
+        self.assertIn("不据此生成买卖动作", report)
 
     def test_portfolio_report_raw_intraday_signal_is_guarded(self):
         result = {
@@ -136,7 +151,7 @@ class AllIntradayActionSurfacesTest(unittest.TestCase):
         report = format_portfolio_report([result], {"total_capital": 100000})
 
         self.assertNotIn("小仓补", report)
-        self.assertIn("仅观察：15/30分钟条件未达到稳健买点", report)
+        self.assertIn("缺少真实成交价格、费用与未接回配对数量", report)
 
     def test_daily_report_cautions_do_not_command_deep_loss_actions(self):
         cautions = build_cautions({
@@ -147,7 +162,10 @@ class AllIntradayActionSurfacesTest(unittest.TestCase):
         text = "\n".join(cautions)
         self.assertNotIn("小仓补", text)
         self.assertNotIn("逻辑坏则反弹离场", text)
-        self.assertIn("不直接补仓或离场", text)
+        # 深套提示只能给边界话术：不摊平、不自动做T、不因深套延后退出评估
+        self.assertIn("避免同时补仓摊平", text)
+        self.assertIn("不自动做T", text)
+        self.assertIn("不因深套延后", text)
 
     def test_dip_rebound_alert_is_guarded(self):
         engine = DipReboundEngine()

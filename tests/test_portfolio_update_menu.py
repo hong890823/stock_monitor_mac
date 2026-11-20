@@ -60,8 +60,8 @@ class PortfolioUpdateMenuTests(unittest.TestCase):
         self.assertEqual(
             titles,
             [
-                "中国卫星 (sh600118) · 1,100股 @ 88.38",
-                "平安银行 (sz000001) · 0股 @ 0.00",
+                "中国卫星 (sh600118) · 1,100股 @ 88.38 · 分仓未设置（暂列观察） · 底仓0股 · 滚动仓0股 · 风险观察仓1,100股",
+                "平安银行 (sz000001) · 0股 @ 0.00 · 分仓未设置（暂列观察） · 底仓0股 · 滚动仓0股 · 风险观察仓0股",
                 "📋 批量修改",
                 "🛑 移出监控（保留账本）",
             ],
@@ -88,7 +88,8 @@ class PortfolioUpdateMenuTests(unittest.TestCase):
 
         titles = [item.title for item in app._portfolio_update_menu_item.children]
         self.assertEqual(len(titles), 3)
-        self.assertEqual(titles[0], "中国卫星 (sh600118) · 1,100股 @ 88.38")
+        self.assertTrue(titles[0].startswith("中国卫星 (sh600118) · 1,100股 @ 88.38"))
+        self.assertIn("分仓未设置", titles[0])
 
 
 class SinglePositionUpdateTests(unittest.TestCase):
@@ -293,6 +294,30 @@ class BatchPositionUpdateTests(unittest.TestCase):
 
 
 class PortfolioMutationRefreshTests(unittest.TestCase):
+    def test_available_cash_settings_preserve_holdings_and_distinguish_unknown_zero(self):
+        for text, expected in (('', None), ('0', 0), ('12345.67', 12345.67)):
+            app = self._app([position()])
+            before = [dict(item) for item in app.portfolio['positions']]
+            app._window = mock.Mock(return_value=self._dialog(text))
+            app.show_portfolio_available_capital_settings(None)
+            self.assertEqual(app.portfolio['available_capital'], expected)
+            self.assertEqual(app.portfolio['positions'], before)
+            app._save_portfolio.assert_called_once()
+
+    def test_available_cash_invalid_input_or_save_failure_keeps_previous_value(self):
+        for text in ('nan', 'inf', '-1', 'abc'):
+            app = self._app()
+            app.portfolio['available_capital'] = 100
+            app._window = mock.Mock(return_value=self._dialog(text))
+            app.show_portfolio_available_capital_settings(None)
+            self.assertEqual(app.portfolio['available_capital'], 100)
+            app._save_portfolio.assert_not_called()
+        app = self._app()
+        app._save_portfolio.return_value = False
+        app._window = mock.Mock(return_value=self._dialog('200'))
+        app.show_portfolio_available_capital_settings(None)
+        self.assertNotIn('available_capital', app.portfolio)
+
     def _dialog(self, text):
         return SimpleNamespace(run=lambda: SimpleNamespace(clicked=True, text=text))
 
@@ -314,6 +339,7 @@ class PortfolioMutationRefreshTests(unittest.TestCase):
         app.show_portfolio_add(None)
 
         self.assertEqual(app.portfolio["positions"][0]["code"], "sh600089")
+        self.assertEqual(app.portfolio["positions"][0]["name"], "特变电工")
         app._refresh_portfolio_update_menu.assert_called_once_with()
 
     def test_add_later_invalid_row_changes_nothing(self):

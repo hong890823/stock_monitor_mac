@@ -154,6 +154,31 @@ class TestBreakout(unittest.TestCase):
             self.assertNotEqual(signal.signal_type, IntradaySignalType.BREAKOUT)
 
 
+class TestTradeWait(unittest.TestCase):
+    """等待类信号（权限/趋势阻断的观察事实）同样需要两轮确认。"""
+
+    def setUp(self):
+        self.tactics = IntradayTactics()
+        self.kwargs = dict(
+            code="sh600519", name="贵州茅台", price=1800.0,
+            change_pct=3.0, volume_ratio=1.5, limit_pct=10.0,
+            support=1750.0, resistance=1850.0, score=3, quantity=300,
+            trade_permissions={"allow_t": False, "blockers": ("趋势或高位结构不允许做T",)},
+        )
+
+    def test_trade_wait_requires_two_rounds(self):
+        """做T条件成立但权限阻断：TRADE_WAIT 先确认再播报（与「非风险类默认2轮」口径一致）"""
+        # 第一轮：进入待确认，不播报
+        signal1 = self.tactics.check_signal(**self.kwargs)
+        self.assertIsNone(signal1)
+
+        # 第二轮：条件稳定才播报等待事实
+        signal2 = self.tactics.check_signal(**self.kwargs)
+        self.assertIsNotNone(signal2)
+        self.assertEqual(signal2.signal_type, IntradaySignalType.TRADE_WAIT)
+        self.assertIn("待确认", signal2.title)
+
+
 class TestNonHoldingNotificationPolicy(unittest.TestCase):
     """非持仓股只提醒买点，不提醒突破等非买点信号。"""
 
@@ -217,8 +242,8 @@ class TestTSell(unittest.TestCase):
 
         self.assertIsNotNone(signal)
         self.assertNotIn("约0股", signal.body)
-        self.assertIn("少量", signal.body)
-        self.assertIn("1/3", signal.body)
+        self.assertIn("股数待分仓", signal.body)
+        self.assertIn("不直接执行", signal.body)
 
     def test_no_t_sell_without_holding(self):
         """未持仓时不触发做T"""
@@ -334,6 +359,32 @@ class TestTSell(unittest.TestCase):
         signal = self.tactics.evaluate(**kwargs)
         self.assertIsNotNone(signal)
         self.assertEqual(signal.signal_type, IntradaySignalType.T_SELL)
+
+
+class TestNearResistanceCalibration(unittest.TestCase):
+    """贴近压力 2% 的口径统一：以压力位为分母、含等号（压力位是参照物）。
+
+    旧口径以 price 为分母且不含等号，与「反弹至压力」窗口（1b）不一致；
+    统一后 price = resistance × (1 − 2%) 恰好落在边界内。
+    """
+
+    def _evaluate(self, price):
+        return IntradayTactics().evaluate(
+            code="sh600519", name="贵州茅台", price=price,
+            change_pct=3.5, volume_ratio=1.0, limit_pct=10.0,
+            support=1750.0, resistance=1850.0, score=3, quantity=300,
+        )
+
+    def test_boundary_at_two_percent_below_resistance_counts_as_near(self):
+        """价 = 压力 × 0.98：贴近压力（含等号），未放量也可做T。"""
+        signal = self._evaluate(1850.0 * 0.98)
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal.signal_type, IntradaySignalType.T_SELL)
+
+    def test_far_below_resistance_is_not_near(self):
+        """价明显低于压力 2% 以上：不算贴近压力，未放量时不做T。"""
+        signal = self._evaluate(1810.0)
+        self.assertIsNone(signal)
 
 
 class TestTLeaderHold(unittest.TestCase):
@@ -736,10 +787,14 @@ class TestPullbackWithMa20(unittest.TestCase):
 
 
 class TestBreakoutWithMa20(unittest.TestCase):
-    """放量突破：一律仅作观察，非买入依据（回测显示负超额）。"""
+    """放量突破：仅持仓观察，非买入依据（回测显示负超额）。
 
-    def test_breakout_is_observation_only(self):
-        """即使 M20 上行，也不提示买入仓位。"""
+    口径统一（文档 §四.3）：非持仓股不发送突破提醒，只保留回踩上行 M20 买点；
+    evaluate 的 BREAKOUT 分支带 quantity > 0 门槛，未持仓直接不产生该信号。
+    """
+
+    def test_non_holding_breakout_produces_no_signal(self):
+        """未持仓：evaluate 不再产生 BREAKOUT（check_signal 兜底同口径）。"""
         tactics = IntradayTactics()
         signal = tactics.evaluate(
             code="sz300750", name="宁德时代", price=210.0,
@@ -747,10 +802,20 @@ class TestBreakoutWithMa20(unittest.TestCase):
             support=190.0, resistance=205.0, score=4, quantity=0,
             ma20=195.0, ma20_prev=192.0,
         )
+        self.assertIsNone(signal)
+
+    def test_breakout_is_observation_only(self):
+        """即使 M20 上行，也不提示买入仓位。"""
+        tactics = IntradayTactics()
+        signal = tactics.evaluate(
+            code="sz300750", name="宁德时代", price=210.0,
+            change_pct=3.5, volume_ratio=1.8, limit_pct=20.0,
+            support=190.0, resistance=205.0, score=4, quantity=300,
+            ma20=195.0, ma20_prev=192.0,
+        )
         self.assertIsNotNone(signal)
         self.assertEqual(signal.signal_type, IntradaySignalType.BREAKOUT)
-        self.assertIn("仅作观察", signal.body)
-        self.assertIn("非买入依据", signal.body)
+        self.assertIn("可继续持有观察", signal.body)
         self.assertNotIn("初始仓位", signal.body)
 
     def test_breakout_body_flags_falling_ma20(self):
@@ -759,11 +824,10 @@ class TestBreakoutWithMa20(unittest.TestCase):
         signal = tactics.evaluate(
             code="sz300750", name="宁德时代", price=210.0,
             change_pct=3.5, volume_ratio=1.8, limit_pct=20.0,
-            support=190.0, resistance=205.0, score=4, quantity=0,
+            support=190.0, resistance=205.0, score=4, quantity=300,
             ma20=195.0, ma20_prev=198.0,
         )
         self.assertIsNotNone(signal)
-        self.assertIn("仅作观察", signal.body)
         self.assertIn("M20 仍在下行", signal.body)
 
     def test_breakout_holding_says_no_chasing(self):

@@ -8,6 +8,8 @@ import math
 
 TARGET_COST_LOT = 100
 TARGET_COST_TIER_WEIGHTS = (0.40, 0.35, 0.25)
+# 三档全部成交后的预计加权成本与目标成本的允许偏差（相对值）。
+TARGET_COST_TOLERANCE = 0.005
 
 
 def calculate_trade(holding_shares, average_cost, side, trade_shares, trade_price,
@@ -74,7 +76,9 @@ def format_trade_report(result, stock_label=None, fee_note=None):
         f"计算时间：{result['calculated_at']}",
         "",
         "一、操作信息",
+        f"操作前持仓：{result['holding_shares']:.0f}股｜平均成本：{result['average_cost']:.4f}元",
         f"操作：{side} {result['trade_shares']:.0f}股 @ {result['trade_price']:.2f}",
+        f"本次输入价格：{result['trade_price']:.2f}元",
         f"交易金额：{result['gross_amount']:.2f}元",
         f"交易费用：{result['fees']:.2f}元",
         "",
@@ -167,24 +171,30 @@ def _build_target_cost_triggers(current_price, target_cost, technical, entry):
     return sorted(triggers[:3], reverse=True)
 
 
-def _target_cost_capital_limits(holding_shares, current_price, capital_constraints):
+def _target_cost_capital_limits(
+    holding_shares, current_price, capital_constraints, fees=0.0,
+):
     constraints = capital_constraints or {}
     warnings = []
     try:
         total_capital = float(constraints.get("total_capital") or 0)
     except (TypeError, ValueError):
         total_capital = 0
-    try:
-        available_capital = float(constraints.get("available_capital") or 0)
-    except (TypeError, ValueError):
-        available_capital = 0
+    # None/缺失 = 未知，可按持仓成本估算；显式 0 = 真实无现金，不得反推预算。
+    raw_available = constraints.get("available_capital")
+    available_capital = None
+    if raw_available not in (None, ""):
+        try:
+            available_capital = max(0.0, float(raw_available))
+        except (TypeError, ValueError):
+            available_capital = None
     try:
         max_position_pct = float(constraints.get("max_position_pct") or 0)
     except (TypeError, ValueError):
         max_position_pct = 0
 
     available_capital_source = None
-    if total_capital > 0 and available_capital <= 0:
+    if total_capital > 0 and available_capital is None:
         invested_cost = 0.0
         for position in constraints.get("positions") or []:
             if not isinstance(position, dict):
@@ -205,8 +215,19 @@ def _target_cost_capital_limits(holding_shares, current_price, capital_constrain
         else:
             position_headroom = total_capital * max_position_pct / 100 - holding_shares * current_price
             max_shares = min(max_shares, max(0, math.floor(position_headroom / current_price / TARGET_COST_LOT) * TARGET_COST_LOT))
-        cash_shares = math.floor(available_capital / current_price / TARGET_COST_LOT) * TARGET_COST_LOT
-        max_shares = min(max_shares, max(0, cash_shares))
+        if available_capital is None:
+            warnings.append("可用资金未配置，仅按最大仓位比例约束")
+        elif available_capital <= 0:
+            warnings.append("可用资金为0，不安排新增")
+            max_shares = 0
+        else:
+            # 预留买入费用，避免“股数×价格 + 费用”超过可用资金。
+            spendable = max(0.0, available_capital - max(0.0, float(fees or 0)))
+            cash_shares = (
+                math.floor(spendable / current_price / TARGET_COST_LOT)
+                * TARGET_COST_LOT
+            )
+            max_shares = min(max_shares, max(0, cash_shares))
     else:
         warnings.append("总资金未配置，本次补仓量未受资金和最大仓位约束")
 
@@ -230,17 +251,62 @@ def _build_target_cost_ladder(
     triggers,
     capital_limits,
 ):
-    if required_buy_shares is None or not triggers:
+    if required_buy_shares is None or not triggers or required_buy_shares <= 0:
         return [], average_cost
-    total_lots = math.ceil(required_buy_shares / TARGET_COST_LOT)
-    raw_lots = [total_lots * weight for weight in TARGET_COST_TIER_WEIGHTS]
-    lots = [math.floor(value) for value in raw_lots]
-    for index in sorted(range(len(lots)), key=lambda item: raw_lots[item] - lots[item], reverse=True):
-        if sum(lots) >= total_lots:
-            break
-        lots[index] += 1
+
+    # 摊薄缺口（元·股）：三档全部成交后 Σ 买入股数×(目标成本−成交价) 必须补足的量。
+    # 各档股数按该档触发价计算——若统一按现价股数成交在更低的档位上，会把成本
+    # 摊到远低于目标、买入量远超所需（持仓1000@10、目标9、现价8.9 时旧口径
+    # 三档共成交10100股、预计成本约8.43，明显低于目标9）。
+    cost_gap = holding_shares * (average_cost - target_cost) + fees
+    if cost_gap <= 0:
+        return [], average_cost
+
+    weights = TARGET_COST_TIER_WEIGHTS[:len(triggers)]
+    weight_sum = sum(weights) or 1.0
+    exact_shares = [
+        weight / weight_sum * cost_gap / (target_cost - trigger)
+        for weight, trigger in zip(weights, triggers)
+    ]
+    lots = [max(0, math.floor(value / TARGET_COST_LOT)) for value in exact_shares]
+
+    # 手数向下取整丢掉的摊薄贡献，按“不越过缺口的最大单手贡献”逐档补回；
+    # 最后一手允许小幅越过去贴近缺口，保证全档成交后的加权成本≈目标成本。
+    lot_gaps = [TARGET_COST_LOT * (target_cost - trigger) for trigger in triggers]
+    positive_gaps = [gap for gap in lot_gaps if gap > 0]
+    remaining_gap = cost_gap - sum(
+        lots[index] * lot_gaps[index] for index in range(len(lots))
+    )
+    if positive_gaps:
+        while remaining_gap >= min(positive_gaps):
+            eligible = [
+                index for index, gap in enumerate(lot_gaps)
+                if gap > 0 and gap <= remaining_gap
+            ]
+            if not eligible:
+                break
+            index = max(eligible, key=lambda item: lot_gaps[item])
+            count = int(remaining_gap // lot_gaps[index])
+            if count <= 0:
+                break
+            lots[index] += count
+            remaining_gap -= count * lot_gaps[index]
+        if remaining_gap > 0:
+            best_index = None
+            best_residual = remaining_gap
+            for index, gap in enumerate(lot_gaps):
+                if gap <= 0:
+                    continue
+                residual = abs(remaining_gap - gap)
+                if residual < best_residual:
+                    best_residual = residual
+                    best_index = index
+            if best_index is not None:
+                lots[best_index] += 1
+                remaining_gap -= lot_gaps[best_index]
 
     max_shares = capital_limits["max_add_shares"]
+    planned_total_shares = sum(item * TARGET_COST_LOT for item in lots)
     cumulative_shares = 0
     cumulative_amount = 0.0
     cumulative_fees = 0.0
@@ -253,7 +319,6 @@ def _build_target_cost_ladder(
         if shares <= 0:
             break
         amount = shares * trigger
-        planned_total_shares = sum(item * TARGET_COST_LOT for item in lots)
         fee_share = fees * (shares / planned_total_shares) if planned_total_shares else 0
         cumulative_shares += shares
         cumulative_amount += amount
@@ -424,7 +489,11 @@ def plan_target_cost(
     support = float(technical.get("support") or 0)
     resistance = float(technical.get("resistance") or 0)
     score = float(technical.get("score") or 0)
-    volume_ratio = technical.get("volume_ratio")
+    volume_ratio = (
+        technical.get("unified_volume_ratio")
+        if technical.get("unified_volume_ratio") is not None
+        else technical.get("volume_ratio")
+    )
     try:
         volume_ratio = float(volume_ratio) if volume_ratio is not None else None
     except (TypeError, ValueError):
@@ -445,7 +514,7 @@ def plan_target_cost(
         )
 
     capital_limits = _target_cost_capital_limits(
-        holding_shares, current_price, capital_constraints
+        holding_shares, current_price, capital_constraints, fees=fees
     )
     buy_triggers = _build_target_cost_triggers(
         current_price, target_cost, technical, entry
@@ -460,9 +529,9 @@ def plan_target_cost(
         buy_triggers,
         capital_limits,
     )
-    target_reached = (
-        required_buy_shares is not None
-        and projected_average_cost <= target_cost + 1e-9
+    target_reached = bool(
+        buy_ladder
+        and projected_average_cost <= target_cost * (1 + TARGET_COST_TOLERANCE)
     )
     rally_t_plan = _build_target_cost_t_plan(
         holding_shares,
@@ -474,7 +543,15 @@ def plan_target_cost(
     ) if resistance > 0 and current_price >= resistance * 0.99 else None
 
     if resistance > 0 and current_price >= resistance * 0.99:
-        if sellable_quantity == 0:
+        if sellable_quantity is None:
+            # 与 t_plan 的口径一致：可卖数量未核验时只作冲高观察，不建议做T卖出。
+            action = "冲高观察"
+            strategy = (
+                f"现价接近/突破压力{resistance:.2f}，不在高位补仓；"
+                "可卖数量未核验，只作冲高观察，不执行做T卖出；"
+                "核验当日可卖仓位后再评估做T。"
+            )
+        elif sellable_quantity == 0:
             action = "冲高观察"
             strategy = (
                 f"现价接近/突破压力{resistance:.2f}，不在高位补仓；当日无可卖仓位，"
@@ -535,6 +612,13 @@ def plan_target_cost(
             "确认后再分批补仓，不在中途追价。"
         )
 
+    if action == "等待确认":
+        # 趋势/结构未确认时不生成买入梯度：结论是“不建议补仓摊平”，
+        # 同一份报告不能再列出三档买入档位自相矛盾。
+        buy_ladder = []
+        projected_average_cost = average_cost
+        target_reached = False
+
     return {
         "holding_shares": holding_shares,
         "average_cost": average_cost,
@@ -591,41 +675,55 @@ def format_target_cost_report(result, stock_label=None):
         result["strategy"],
         "",
         "三、梯度补仓计划",
-        (
-            f"目标达成：{'可达到目标' if result.get('target_reached') else '受约束后未达到目标'}｜"
-            f"预计成交后平均成本：{result['projected_average_cost']:.4f}元"
-        ),
     ]
     capital_limits = result.get("capital_limits") or {}
-    max_add_shares = capital_limits.get("max_add_shares")
-    max_text = "不限制" if max_add_shares == math.inf else f"{float(max_add_shares):.0f}股"
-    lines.append(
-        f"资金/仓位约束：最多可补{max_text}｜"
-        f"总资金 {capital_limits.get('total_capital') or '未配置'}｜"
-        f"可用资金 {capital_limits.get('available_capital') or '未配置'}｜"
-        f"最大仓位 {capital_limits.get('max_position_pct') or '未配置'}%"
-    )
-    if capital_limits.get("available_capital_source"):
-        lines.append(f"可用资金口径：{capital_limits['available_capital_source']}")
-    for item in result.get("buy_ladder") or []:
+    if result.get("action") == "等待确认":
+        # 趋势/结构未确认时未生成补仓梯度，不能出现“不建议补仓”却又列档位。
+        lines.append("当前趋势未确认，未生成补仓梯度；条件转为确认后重新计算")
+    else:
         lines.append(
-            f"第{item['level']}档｜触发 {item['trigger_price']:.2f}｜"
-            f"买入 {item['shares']:.0f}股｜金额 {item['amount']:.2f}元｜"
-            f"成交后平均成本 {item['after_average_cost']:.4f}元"
+            f"目标达成：{'可达到目标' if result.get('target_reached') else '受约束后未达到目标'}｜"
+            f"预计成交后平均成本：{result['projected_average_cost']:.4f}元"
         )
-    if not result.get("buy_ladder"):
-        lines.append("当前没有满足价格、失效位和资金约束的补仓档位。")
-    for warning in capital_limits.get("warnings") or []:
-        lines.append(f"约束提示：{warning}")
+        max_add_shares = capital_limits.get("max_add_shares")
+        max_text = "不限制" if max_add_shares == math.inf else f"{float(max_add_shares):.0f}股"
+        lines.append(
+            f"资金/仓位约束：最多可补{max_text}｜"
+            f"总资金 {capital_limits.get('total_capital') or '未配置'}｜"
+            f"可用资金 {capital_limits.get('available_capital') or '未配置'}｜"
+            f"最大仓位 {capital_limits.get('max_position_pct') or '未配置'}%"
+        )
+        if capital_limits.get("available_capital_source"):
+            lines.append(f"可用资金口径：{capital_limits['available_capital_source']}")
+        for item in result.get("buy_ladder") or []:
+            lines.append(
+                f"第{item['level']}档｜触发 {item['trigger_price']:.2f}｜"
+                f"买入 {item['shares']:.0f}股｜金额 {item['amount']:.2f}元｜"
+                f"成交后平均成本 {item['after_average_cost']:.4f}元"
+            )
+        if not result.get("buy_ladder"):
+            lines.append("当前没有满足价格、失效位和资金约束的补仓档位。")
+        for warning in capital_limits.get("warnings") or []:
+            lines.append(f"约束提示：{warning}")
     t_plan = result.get("t_plan")
     if t_plan:
+        sellable_quantity = t_plan.get("sellable_quantity")
+        sellable_text = (
+            f"{sellable_quantity:.0f}股"
+            if sellable_quantity is not None else "--（未核验）"
+        )
+        section_title = (
+            "四、冲高做T执行计划" if t_plan.get("eligible") else "四、冲高做T观察"
+        )
         lines.extend([
             "",
-            "四、冲高做T执行计划",
-            f"可卖仓位：{t_plan['sellable_quantity']:.0f}股｜计划做T：{t_plan['total_sell_shares']:.0f}股",
-            "卖出梯度：",
+            section_title,
+            f"可卖仓位：{sellable_text}｜计划做T：{t_plan['total_sell_shares']:.0f}股",
         ])
-        for item in t_plan.get("sell_batches") or []:
+        sell_batches = t_plan.get("sell_batches") or []
+        if sell_batches:
+            lines.append("卖出梯度：")
+        for item in sell_batches:
             lines.append(
                 f"第{item['level']}批｜触发 {item['trigger_price']:.2f}｜"
                 f"卖出 {item['shares']:.0f}股｜{item['condition']}"

@@ -13,6 +13,7 @@ from market_news_client import (
     fetch_today,
     parse_eastmoney,
     parse_sina,
+    parse_wallstreetcn_important,
 )
 from news_digest_policy import NewsCategory, classify_title, select_headlines
 from today_headlines import TodayHeadlinesState, format_headlines, load_state, save_state
@@ -55,6 +56,25 @@ class NewsSelectionTests(unittest.TestCase):
         self.assertEqual(selection.detail[1].category, NewsCategory.TECHNOLOGY)
         self.assertEqual(selection.detail[2].category, NewsCategory.MACRO_POLICY)
 
+    def test_select_prefers_wallstreetcn_for_exact_duplicate_title(self):
+        rows = [
+            item("央行发布政策", 10, source="其他媒体", channel="SINA"),
+            item("央行发布政策", 5, source="华尔街见闻", channel="WALLSTREETCN"),
+            item("半导体行业订单增加", 3),
+        ]
+        selection = select_headlines(rows, datetime(2026, 10, 23, 12, 0))
+        duplicate = next(row.item for row in selection.detail if row.item.title == "央行发布政策")
+        self.assertEqual("WALLSTREETCN", duplicate.fetch_channel)
+        self.assertEqual("半导体行业订单增加", selection.detail[0].item.title)
+
+    def test_select_keeps_newer_source_for_normalized_but_nonexact_title(self):
+        rows = [
+            item("Policy Update", 10, source="其他媒体", channel="SINA"),
+            item("policy   update", 5, source="华尔街见闻", channel="WALLSTREETCN"),
+        ]
+        selection = select_headlines(rows, datetime(2026, 10, 23, 12, 0))
+        self.assertEqual("SINA", selection.detail[0].item.fetch_channel)
+
     def test_technology_english_keywords_use_word_boundaries(self):
         self.assertEqual(classify_title("Daily market update"), NewsCategory.MARKET_GENERAL)
         self.assertEqual(classify_title("NVIDIA AI platform update"), NewsCategory.TECHNOLOGY)
@@ -94,6 +114,36 @@ class NewsClientTests(unittest.TestCase):
         self.assertEqual(rows[0].publisher_source, "财联社")
         self.assertEqual(rows[0].fetch_channel, "SINA")
 
+    def test_parse_wallstreetcn_requires_score_two_and_applies_title_fallback(self):
+        payload = json.dumps({"code": 20000, "data": {"items": [
+            {"id": 1, "score": 2, "title": "", "highlight_title": "重要快讯", "display_time": 1792720980,
+             "uri": "https://wallstreetcn.com/livenews/1", "channels": ["A股", "宏观"]},
+            {"id": 2, "score": 1, "title": "不应出现", "display_time": 1792721000},
+        ]}})
+        rows = parse_wallstreetcn_important(payload)
+        self.assertEqual(1, len(rows))
+        self.assertEqual("重要快讯", rows[0].title)
+        self.assertEqual(datetime(2026, 10, 23, 10, 3), rows[0].published_at)
+        self.assertEqual(("A股", "宏观"), rows[0].channels)
+
+    def test_fetch_wallstreetcn_passes_verified_request_headers(self):
+        payload = json.dumps({"code": 20000, "data": {"items": []}})
+        calls = []
+
+        def fetcher(url, **kwargs):
+            calls.append((url, kwargs))
+            return payload
+
+        rows = market_news_client.fetch_wallstreetcn_important(fetcher=fetcher)
+
+        self.assertEqual([], rows)
+        self.assertEqual(market_news_client.WALLSTREETCN_IMPORTANT_URL, calls[0][0])
+        self.assertEqual(
+            "https://wallstreetcn.com/live/global",
+            calls[0][1]["headers"]["Referer"],
+        )
+        self.assertIn("Mozilla/5.0", calls[0][1]["headers"]["User-Agent"])
+
     def test_parse_rss_feed_preserves_source_channel_and_url(self):
         self.assertTrue(hasattr(market_news_client, "parse_feed"))
         payload = """<?xml version="1.0"?>
@@ -129,6 +179,9 @@ class NewsClientTests(unittest.TestCase):
           <pubDate>Fri, 23 Oct 2026 10:03:00 +0800</pubDate>
           <link>https://example.com/tech</link>
         </item></channel></rss>"""
+        wallstreetcn = json.dumps({"code": 20000, "data": {"items": [{
+            "id": 3, "score": 2, "title": "华尔街见闻重要快讯", "display_time": 1792720980
+        }]}})
         calls = []
 
         def fetcher(url, **kwargs):
@@ -137,15 +190,17 @@ class NewsClientTests(unittest.TestCase):
                 return east
             if "sina" in url:
                 return sina
+            if "wallstcn" in url:
+                return wallstreetcn
             return tech
 
         rows = fetch_today(datetime(2026, 10, 23, 12), fetcher=fetcher)
         self.assertGreaterEqual(len(calls), 4)
         self.assertEqual(
             {row.fetch_channel for row in rows},
-            {"EASTMONEY", "SINA", "TECHMEME", "INFOQ", "JIQIZHIXIN", "36KR"},
+            {"EASTMONEY", "SINA", "WALLSTREETCN", "TECHMEME", "INFOQ", "JIQIZHIXIN", "36KR"},
         )
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(rows), 7)
 
 
 class TodayHeadlinesStateTests(unittest.TestCase):

@@ -80,6 +80,16 @@ class CandidateRankingPolicyTests(unittest.TestCase):
         )
         self.assertEqual(result.breakdown.role_points, 0)
         self.assertEqual(result.breakdown.confidence_points, 6)
+        self.assertEqual(result.score_ceiling, 90)
+        self.assertIn("缺核心角色证据", result.missing_components)
+
+    def test_missing_mainline_evidence_exposes_real_score_ceiling(self):
+        result = CandidateRankingPolicy.score(
+            technical_score=100, mainline={},
+        )
+        self.assertEqual(result.breakdown.total, 35)
+        self.assertEqual(result.score_ceiling, 45)
+        self.assertIn("缺主线/板块证据", result.missing_components)
 
     def test_rank_is_stable_for_equal_scores(self):
         first = CandidateRankingPolicy.score(technical_score=70, mainline=single_day())

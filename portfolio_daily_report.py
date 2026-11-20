@@ -26,9 +26,12 @@ from collections.abc import Mapping
 import hashlib
 import json
 import math
+import re
 from datetime import datetime, time
 from typing import Any, Dict, List, Optional
 
+from capital_intent import format_intent as format_capital_intent
+from capital_intent import infer as infer_capital_intent
 from deep_loss_policy import (
     deep_loss_threshold_pct,
     floating_pnl_pct,
@@ -41,13 +44,11 @@ from sector_technicals import (
 from market_evidence import (
     build_decision_review,
     build_evidence_cards,
-    format_evidence_cards,
     summarize_t_filter_outcomes,
 )
-from continuation_hold_policy import format_continuation_hold_info
 from strong_continuation_policy import format_strong_risk
-from trade_action_guard import guard_actionable_copy
 from portfolio_analysis import highest_priority_action
+from portfolio_priority import decision_for_result, sort_key, summary_for_results
 
 # ── 口径常量 ──────────────────────────────────────────────
 
@@ -64,33 +65,14 @@ FINALIZE_RETRY_SECONDS = 600
 # 菜单信息行上限（不含「打开完整报告」与宽度填充）
 MENU_SUMMARY_MAX_LINES = 10
 
-# 第三节「优先处理」最多列几行，其余折叠成计数
-ACTION_LIST_MAX = 6
-
 # 相对强度强/弱的分档阈值，与 stock_analysis.signals 同口径
 RS_STRONG_PP = 2.0
 RS_WEAK_PP = -2.0
 
-# 优先级档位（越小越急）
-TIER_DEEP_BREAK = 0       # 深套破位：两套剧本决策点
-TIER_SHALLOW_BREAK = 1    # 浅亏/盈利破位：反抽站不回就减
-TIER_DEEP_WEAK = 2        # 深套但方向仍向下
-TIER_TREND_WEAK = 3       # 趋势转弱
-TIER_T_SELL = 4           # 冲高做T：是机会不是风险，但有动作
-TIER_HOLD = 5             # 持有观察
+# priority order >= 4（BUY/HOLD）视为无风险动作；与 portfolio_priority.ORDERS 同口径
+PRIORITY_NO_RISK_ORDER = 4
 
-TIER_LABELS = {
-    TIER_DEEP_BREAK: "深套破位",
-    TIER_SHALLOW_BREAK: "破位",
-    TIER_DEEP_WEAK: "深套走弱",
-    TIER_TREND_WEAK: "趋势转弱",
-    TIER_T_SELL: "冲高做T",
-    TIER_HOLD: "持有观察",
-}
-
-SIGNAL_BREAK = "减仓风险"
 SIGNAL_TREND_WEAK = "趋势转弱观察"
-SIGNAL_T_SELL = "冲高做T"
 
 
 def format_t_filter_events(events) -> str:
@@ -219,7 +201,6 @@ def compute_pnl(
     positions,
     quotes,
     as_of: Optional[datetime] = None,
-    today_acquisitions: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """持仓今日盈亏（相对昨收）与浮动盈亏（相对成本）。
 
@@ -228,13 +209,14 @@ def compute_pnl(
     - 缺行情或行情过期的票不计入合计与 day_base，单独计数；存在缺口时合计返回
       None，避免把部分组合的旧数或小计当成完整盈亏。
     - 成本为 0（未填）时不算浮动盈亏，避免把市值当成利润。
-    - 当日买入按买入成本计当日盈亏；day_base 只含昨收持有的数量，避免新增资金
-      被算进组合涨跌幅的分母。
+    - 今日盈亏统一为当前持仓数量×(现价−昨收)，与同花顺持仓当日参考盈亏一致；
+      当日买入的成本只影响浮动盈亏，不混入今日盈亏。
     """
     rows = []
     today_total = 0.0
     float_total = 0.0
     float_ready = False
+    float_complete = True
     day_base = 0.0
     missing = 0
     watched_only = 0
@@ -247,6 +229,8 @@ def compute_pnl(
             watched_only += 1
             continue
         cost = _safe_float(position.get("cost"), 0.0)
+        if cost <= 0:
+            float_complete = False
         live = (quotes or {}).get(code) or {}
         price = _safe_float(live.get("price"), 0.0)
         prev_close = _safe_float(live.get("prev_close"), 0.0)
@@ -258,24 +242,8 @@ def compute_pnl(
             })
             missing += 1
             continue
-        acquisition = (today_acquisitions or {}).get(code) or {}
-        acquired_quantity = min(
-            quantity,
-            max(0.0, _safe_float(acquisition.get("quantity"), 0.0)),
-        )
-        acquired_cost = _positive_float(acquisition.get("cost"))
-        if acquired_quantity > 0:
-            if acquired_cost is None:
-                acquired_cost = cost if cost > 0 else prev_close
-            opening_quantity = quantity - acquired_quantity
-            today = (
-                opening_quantity * (price - prev_close)
-                + acquired_quantity * (price - acquired_cost)
-            )
-            opening_base = opening_quantity * prev_close
-        else:
-            today = quantity * (price - prev_close)
-            opening_base = quantity * prev_close
+        today = quantity * (price - prev_close)
+        opening_base = quantity * prev_close
         floating = quantity * (price - cost) if cost > 0 else None
         rows.append({
             "code": code, "name": name, "quantity": quantity, "cost": cost,
@@ -296,18 +264,161 @@ def compute_pnl(
         "rows": rows,
         "today_total": today_total if complete else None,
         "float_total": float_total if complete and float_ready else None,
+        "float_complete": float_complete,
         "day_base": day_base,
         "missing": missing,
         "watched_only": watched_only,
     }
 
 
+def compute_account_pnl(positions, quotes, trades, adjustments, as_of) -> Dict[str, Any]:
+    """按账户当日盈亏口径计算持仓变动、当日成交和费用。
+
+    当天真实成交使用成交价，卖出部分按成交价相对昨收计入；当日买入仍持有的
+    部分按现价相对买入价计入。手工数量调整没有成交价或费用，不能伪造为真实
+    成交，故账户合计返回数据不足，而当前持仓损益仍可单独展示。
+    """
+    if isinstance(as_of, datetime):
+        trade_date = as_of.date().isoformat()
+    else:
+        trade_date = str(as_of)[:10]
+
+    manual_adjustments = [
+        adjustment for adjustment in (adjustments or [])
+        if str(getattr(adjustment, "effective_date", ""))[:10] == trade_date
+        and _safe_float(getattr(adjustment, "quantity_delta", 0), 0.0) != 0
+    ]
+    adjustment_reasons = [
+        f"{getattr(item, 'name', getattr(item, 'code', '未知持仓'))}："
+        "今日手工数量调整未记录成交价/费用"
+        for item in manual_adjustments
+    ]
+    if adjustment_reasons:
+        return {
+            "status": "incomplete",
+            "today_total": None,
+            "holdings_today_total": None,
+            "realized_total": None,
+            "fees": None,
+            "day_base": 0.0,
+            "reasons": adjustment_reasons,
+        }
+
+    day_trades = [
+        trade for trade in (trades or [])
+        if str(getattr(trade, "trade_date", ""))[:10] == trade_date
+    ]
+    buys_by_code: Dict[str, float] = {}
+    sells_by_code: Dict[str, List[Any]] = {}
+    fees = 0.0
+    for trade in day_trades:
+        code = str(getattr(trade, "code", "") or "").lower()
+        if not code:
+            continue
+        quantity = _safe_float(getattr(trade, "quantity", 0), 0.0)
+        if quantity <= 0:
+            continue
+        fee = _safe_float(getattr(trade, "fee", 0.0), 0.0)
+        if fee < 0:
+            return {
+                "status": "incomplete", "today_total": None,
+                "holdings_today_total": None, "realized_total": None,
+                "fees": None, "day_base": 0.0,
+                "reasons": [f"{code}：交易费用无效"],
+            }
+        fees += fee
+        if getattr(trade, "side", "") == "buy":
+            buys_by_code[code] = buys_by_code.get(code, 0.0) + quantity
+        elif getattr(trade, "side", "") == "sell":
+            sells_by_code.setdefault(code, []).append(trade)
+
+    quantities = {
+        str(item.get("code") or "").lower(): _safe_float(item.get("quantity"), 0.0)
+        for item in (positions or [])
+    }
+    all_codes = set(quantities) | set(buys_by_code) | set(sells_by_code)
+    holdings_total = 0.0
+    realized_total = 0.0
+    day_base = 0.0
+    reasons = []
+
+    for code in all_codes:
+        quote = (quotes or {}).get(code) or {}
+        price = _safe_float(quote.get("price"), 0.0)
+        prev_close = _safe_float(quote.get("prev_close"), 0.0)
+        if price <= 0 or prev_close <= 0 or not _quote_is_fresh(quote, as_of):
+            reasons.append(f"{code}：缺少当日行情")
+            continue
+        current_quantity = quantities.get(code, 0.0)
+        bought_quantity = buys_by_code.get(code, 0.0)
+        opening_remaining = current_quantity - bought_quantity
+        if opening_remaining < -1e-9:
+            reasons.append(f"{code}：当前数量小于当日买入数量")
+            continue
+        holdings_total += opening_remaining * (price - prev_close)
+        day_base += opening_remaining * prev_close
+        for trade in [item for item in day_trades
+                      if str(getattr(item, "code", "") or "").lower() == code
+                      and getattr(item, "side", "") == "buy"]:
+            quantity = _safe_float(getattr(trade, "quantity", 0), 0.0)
+            trade_price = _safe_float(getattr(trade, "price", 0), 0.0)
+            if trade_price <= 0:
+                reasons.append(f"{code}：买入成交价无效")
+                continue
+            holdings_total += quantity * (price - trade_price)
+            # 当日买入的盈亏进入分子时，买入成本也必须进入分母，否则
+            # “小幅加仓、当天上涨”会把组合涨跌幅放大成几十个百分点。
+            day_base += quantity * trade_price
+        for trade in sells_by_code.get(code, []):
+            quantity = _safe_float(getattr(trade, "quantity", 0), 0.0)
+            trade_price = _safe_float(getattr(trade, "price", 0), 0.0)
+            if trade_price <= 0:
+                reasons.append(f"{code}：卖出成交价无效")
+                continue
+            realized_total += quantity * (trade_price - prev_close)
+            day_base += quantity * prev_close
+
+    if reasons:
+        return {
+            "status": "incomplete", "today_total": None,
+            "holdings_today_total": None, "realized_total": None,
+            "fees": None, "day_base": day_base, "reasons": reasons,
+        }
+    return {
+        "status": "complete",
+        "today_total": holdings_total + realized_total - fees,
+        "holdings_today_total": holdings_total,
+        "realized_total": realized_total,
+        "fees": fees,
+        "day_base": day_base,
+        "reasons": [],
+    }
+
+
+def apply_account_pnl(holding_pnl, account_pnl) -> Dict[str, Any]:
+    """将账户口径附加到持仓盈亏；完整时由账户合计驱动菜单与报告总额。"""
+    result = dict(holding_pnl or {})
+    account = dict(account_pnl or {})
+    result["account"] = account
+    result["holdings_today_total"] = result.get("today_total")
+    if account.get("status") == "complete":
+        result["today_total"] = account.get("today_total")
+        result["day_base"] = account.get("day_base")
+    return result
+
+
 def day_return_pct(pnl) -> Optional[float]:
     """组合今日涨跌幅（%）；基数不足时返回 None，不硬算。"""
-    base = _safe_float((pnl or {}).get("day_base"), 0.0)
+    record = pnl or {}
+    if record.get("today_total") is None:
+        # compute_pnl 在存在缺行情持仓时把 today_total 置 None（口径不完整），
+        # 不能吞成 0.0 —— 否则缺行情会被当成“今日 0%”，进而给出虚假的
+        # “跑赢大盘”结论
+        return None
+    base = _safe_float(record.get("day_base"), 0.0)
     if base <= 0:
         return None
-    return _safe_float((pnl or {}).get("today_total"), 0.0) / base * 100
+    return _safe_float(record.get("today_total"), 0.0) / base * 100
 
 
 def compare_to_index(portfolio_pct, index_pct) -> Optional[Dict[str, Any]]:
@@ -375,7 +486,10 @@ def is_deep(result) -> bool:
 
 def is_broken(result) -> bool:
     """是否破位（跌破风险支撑）。破位是风险事件，优先级高于「趋势转弱」。"""
-    return (result or {}).get("signal") == SIGNAL_BREAK
+    result = result or {}
+    support = _safe_float(result.get("support"), 0.0)
+    price = _safe_float(result.get("price"), 0.0)
+    return support > 0 and price > 0 and price < support * 0.995
 
 
 def _is_below_ma20(result) -> bool:
@@ -388,36 +502,11 @@ def _is_below_ma20(result) -> bool:
 
 
 def priority_tier(result) -> int:
-    """优先级档位（0 最急）。深套只作档内标注，不单独造最高档。"""
-    result = result or {}
-    signal = result.get("signal") or ""
-    deep = is_deep(result)
-
-    if signal == SIGNAL_BREAK:
-        return TIER_DEEP_BREAK if deep else TIER_SHALLOW_BREAK
-    if deep and _is_below_ma20(result):
-        return TIER_DEEP_WEAK
-    if signal == SIGNAL_TREND_WEAK or result.get("trend_weak"):
-        return TIER_TREND_WEAK
-    if signal == SIGNAL_T_SELL:
-        return TIER_T_SELL
-    return TIER_HOLD
+    return decision_for_result(result or {})["order"]
 
 
-def priority_sort_key(result, pnl_row) -> tuple:
-    """排序键（升序）：先看档位，再看今天失血多少，再看伤得多重，再看评分。
-
-    name 收尾保证确定性 —— 输入顺序来自 json，光靠 Python 的稳定排序不够。
-    """
-    result = result or {}
-    pnl_row = pnl_row or {}
-    return (
-        priority_tier(result),
-        -abs(_safe_float(pnl_row.get("today"), 0.0)),
-        -abs(_safe_float(pnl_row.get("floating"), 0.0)),
-        -_safe_float(result.get("score"), 0.0),
-        str(result.get("name") or ""),
-    )
+def priority_sort_key(result, pnl_row=None) -> tuple:
+    return sort_key(decision_for_result(result or {}))
 
 
 # ── 组合聚合 ──────────────────────────────────────────
@@ -475,11 +564,13 @@ def build_actions(results, pnl) -> List[dict]:
             continue  # 缺行情不进清单，另行计数
         if _safe_float(result.get("quantity"), 0.0) <= 0:
             continue  # 观察股
+        decision = decision_for_result(result)
         items.append({
             "code": code,
             "name": result.get("name") or code,
-            "tier": priority_tier(result),
-            "tier_label": TIER_LABELS.get(priority_tier(result), ""),
+            "priority_key": sort_key(decision),
+            "tier": decision["order"],
+            "tier_label": "基本面核实" if decision["order"] == 3 else decision["label"],
             "today": row.get("today"),
             "floating": row.get("floating"),
             "floating_pct": floating_pct_of(result),
@@ -488,17 +579,11 @@ def build_actions(results, pnl) -> List[dict]:
             "support": _safe_float(result.get("support"), 0.0),
             "stop_price": result.get("entry_stop_price"),
             "deep": is_deep(result),
-            "action": result.get("action") or "",
-            "action_core": result.get("action_core") or result.get("action") or "",
+            "action": decision["reason"],
+            "action_core": decision["reason"],
             "situation_notes": list(result.get("situation_notes") or []),
         })
-    items.sort(key=lambda it: (
-        it["tier"],
-        -abs(_safe_float(it["today"], 0.0)),
-        -abs(_safe_float(it["floating"], 0.0)),
-        -it["score"],
-        it["name"],
-    ))
+    items.sort(key=lambda item: item["priority_key"])
     return items
 
 
@@ -521,8 +606,7 @@ def build_cautions(overview) -> List[str]:
     if deep_loss >= half:
         cautions.append(
             f"过半持仓（{deep_loss}/{n}）深套，避免同时补仓摊平，"
-            "按清单逐只复核两套剧本（逻辑坏→等待反弹离场条件；"
-            "逻辑在→等待站回支撑确认），不直接补仓或离场。"
+            "浮亏不自动升级或豁免风险，不因深套延后已确认的退出评估，也不自动做T。"
         )
     vs_index = overview.get("vs_index") or {}
     if (vs_index.get("excess_pp") is not None
@@ -533,7 +617,7 @@ def build_cautions(overview) -> List[str]:
             "今日下跌以跟跌大盘为主；看第二节相对强弱计数，判断个股是否超跌于大盘。"
         )
     actions = overview.get("actions") or []
-    if actions and all(it.get("tier", 0) >= TIER_T_SELL for it in actions):
+    if actions and all(it.get("tier", 0) >= PRIORITY_NO_RISK_ORDER for it in actions):
         cautions.append("今日无破位/深套风险，维持观察即可，不必频繁操作。")
     return cautions
 
@@ -577,17 +661,23 @@ def build_portfolio_sectors(results, sector_map, sector_quotes) -> Dict[str, Any
         if not sectors:
             unclassified.append(name)
             continue
-        for sector in sectors:
-            bucket = by_sector.setdefault(sector, {
-                "name": sector, "stocks": [], "count": 0,
-                "weight": 0.0, "change": None,
-            })
-            bucket["stocks"].append(name)
-            bucket["count"] += 1
-            bucket["weight"] += weight
-            quote = sector_quotes.get(sector) or {}
-            if quote.get("change") is not None:
-                bucket["change"] = _safe_float(quote.get("change"))
+        # 文档口径：多归属只计第一个板块。若全额累加到每个归属板块，
+        # 分母却只按股累加一次，板块权重加总会超过 100%，集中度被误报
+        primary_sector, extra_sectors = sectors[0], sectors[1:]
+        sector = primary_sector
+        bucket = by_sector.setdefault(sector, {
+            "name": sector, "stocks": [], "count": 0,
+            "weight": 0.0, "change": None,
+        })
+        bucket["stocks"].append(name)
+        bucket["count"] += 1
+        bucket["weight"] += weight
+        if extra_sectors:
+            existing = bucket.get("also_belongs") or []
+            bucket["also_belongs"] = existing + list(extra_sectors)
+        quote = sector_quotes.get(sector) or {}
+        if quote.get("change") is not None:
+            bucket["change"] = _safe_float(quote.get("change"))
 
     for bucket in by_sector.values():
         if total_weight > 0:
@@ -796,6 +886,12 @@ def build_overview(results, pnl, market) -> Dict[str, Any]:
     聚合与呈现分离：报告和菜单都从这个 dict 渲染，口径只在这里定义一次。
     """
     results = list(results or [])
+    # 观察股（quantity=0）不是持仓：技术面/风险/板块统计必须排除，
+    # 否则 risk_break 可能大于 n_holdings，报告出现“2/1 跌破M20”。
+    holding_results = [
+        item for item in results
+        if _safe_float(item.get("quantity"), 0.0) > 0
+    ]
     pnl = pnl or {}
     rows = pnl.get("rows", [])
     row_by_code = _row_by_code(pnl)
@@ -868,7 +964,7 @@ def build_overview(results, pnl, market) -> Dict[str, Any]:
     gap_down_or_fade = 0
     entry = {"BREAKOUT": 0, "PULLBACK_M20": 0, "NO_STRUCTURE": 0}
 
-    for result in results:
+    for result in holding_results:
         deep = is_deep(result)
         broken = is_broken(result)
         if deep:
@@ -932,14 +1028,14 @@ def build_overview(results, pnl, market) -> Dict[str, Any]:
 
     # 板块维度：归属/集中度（来自成分股映射）+ 技术面（来自等权代理指数）
     sectors = build_portfolio_sectors(
-        results,
+        holding_results,
         (market or {}).get("sector_map"),
         (market or {}).get("sector_quotes"),
     )
     sector_tech_map = (market or {}).get("sector_tech") or {}
     sector_tech_agg = build_sector_technicals(sectors, sector_tech_map)
     vs_own_sector = split_vs_own_sector(
-        _stocks_with_sector_rs(results, (market or {}).get("sector_map") or {}),
+        _stocks_with_sector_rs(holding_results, (market or {}).get("sector_map") or {}),
         sector_tech_map,
     )
 
@@ -975,6 +1071,8 @@ def build_overview(results, pnl, market) -> Dict[str, Any]:
             "sum_abs_today": sum_abs_today,
             "top_drag": top_drag, "top_boost": top_boost,
             "top_float_loss": top_float_loss,
+            "account": pnl.get("account") or {},
+            "holdings_today_total": pnl.get("holdings_today_total"),
         },
         "vs_index": compare_to_index(portfolio_pct, index_pct),
         "trend": {
@@ -992,7 +1090,7 @@ def build_overview(results, pnl, market) -> Dict[str, Any]:
             "gap_down_or_fade": gap_down_or_fade,
             "entry": entry,
         },
-        "attribution": build_attribution(results, pnl, index_pct, total_market_value),
+        "attribution": build_attribution(holding_results, pnl, index_pct, total_market_value),
         "sectors": sectors,
         "sector_tech": sector_tech_agg,
         "vs_own_sector": vs_own_sector,
@@ -1005,10 +1103,10 @@ def build_overview(results, pnl, market) -> Dict[str, Any]:
                 "risk_break": risk_break,
             },
         }),
-        "actions": build_actions(results, pnl),
+        "actions": build_actions(holding_results, pnl),
         "cautions": [],
     }
-    overview["highest_priority_action"] = highest_priority_action(results)
+    overview["highest_priority_action"] = highest_priority_action(holding_results)
     overview["cautions"] = build_cautions(overview)
     overview["conclusion"] = build_conclusion(overview)
     return overview
@@ -1130,85 +1228,94 @@ def sector_tech_lines(tech, vs_own) -> List[str]:
     return lines
 
 
-def _addition_is_actionable(recommendation) -> bool:
-    return (
-        recommendation is not None
-        and not (isinstance(recommendation, dict) and recommendation.get("error"))
-        and bool(getattr(recommendation, "selected", False))
-        and _safe_float(getattr(recommendation, "shares", 0)) > 0
-    )
+def _probe_lines(recommendation, evaluations) -> List[str]:
+    """筑底阶段轻仓试错的独立展示行。
 
-
-def format_portfolio_advice_section(overview, addition=None) -> List[str]:
-    """给出组合层面的操作方向，风险结论优先于单项加仓机会。"""
-    overview = overview or {}
-    lines = ["三、持仓整体操作建议"]
-    n = int(_safe_float(overview.get("n_holdings"), 0))
-    if n <= 0:
-        lines.extend([
-            "  整体操作：暂无实际持仓，不产生仓位调整建议；如仍有加仓推荐，先核实持仓数据。",
-            "  执行顺序：配置并核实实际持仓后，再生成组合级执行顺序。",
-            "  判断依据：尚未配置实际持仓。",
-        ])
-        return lines
-
-    trend = overview.get("trend") or {}
-    risk_break = int(_safe_float(trend.get("risk_break"), 0))
-    deep_loss = int(_safe_float(trend.get("deep_loss"), 0))
-    below_ma20 = int(_safe_float(trend.get("below_ma20"), 0))
-    trend_weak = int(_safe_float(trend.get("trend_weak"), 0))
-    half = _ceil_half(n)
-    risk_count = max(risk_break, deep_loss)
-    high_risk = risk_count >= half or below_ma20 >= half
-    has_risk = risk_count > 0 or trend_weak >= half
-    actionable_addition = _addition_is_actionable(addition)
-
-    if high_risk:
-        lines.extend([
-            "  整体操作：降低总仓位，暂停新增资金；先处置破位和深套持仓，不做组合级补仓摊平。",
-            "  执行顺序：先处置破位和深套持仓 → 再保留仍有交易逻辑的底仓 → 最后复核剩余仓位。",
-            "  新增边界：在高风险持仓未收敛前，新增仓位保持为0；不因浮亏扩大补仓。",
-        ])
-        if actionable_addition:
-            lines.append(
-                "  加仓边界：加仓机会仅供风险持仓处置完成后复核，"
-                "不改变当前暂停整体补仓的结论。"
-            )
-    elif has_risk:
-        lines.extend([
-            "  整体操作：控制现有总仓位，暂停整体补仓；按风险优先处理清单处置异常持仓。",
-            "  执行顺序：风险持仓 → 其余持有观察 → 风险收敛后再复核加仓。",
-            "  新增边界：新增仓位保持为0，除非风险项完成处置且组合重新站回 M20。",
-        ])
-        if actionable_addition:
-            lines.append(
-                "  加仓边界：单项加仓机会不覆盖组合风险，须待风险持仓处置完成后复核。"
-            )
-    elif actionable_addition:
-        lines.extend([
-            "  整体操作：维持现有仓位，可对通过评估的单只持仓小仓加仓；其余股票不新增。",
-            "  执行顺序：先确认推荐个股的止损和失效条件 → 只执行单项加仓建议 → 再复查组合仓位。",
-            "  新增边界：新增仅限报告推荐的单只和参考股数，不跨股票扩散。",
-        ])
-    else:
-        lines.extend([
-            "  整体操作：维持现有仓位，继续观察；暂不整体加仓。",
-            "  执行顺序：维持现有持仓 → 等待新的入场结构和市场确认 → 再复核组合仓位。",
-            "  新增边界：在出现明确入场结构前，新增仓位保持为0。",
-        ])
-
-    conclusion = str(overview.get("conclusion") or "").strip()
-    lines.append(f"  判断依据：{conclusion or '暂无组合级判断依据。'}")
-    if high_risk or has_risk:
-        lines.append(
-            "  失效条件：破位数量明显收窄、组合重新站回 M20，"
-            "且市场与板块证据不再同步走弱后，重新评估是否停止降仓或恢复补仓。"
+    筑底试错不进入正常加仓排名（selected 恒 False）、不包装成普通买入/加仓，
+    但 probe 股数与“不超过初始仓位金额25%”的上限口径要出现在报告里，
+    否则下游只看 selected 时这段信息永远不可见。probe 判断用 recommendation
+    上新增的 probe 布尔字段；`is True` 严格比较，避免 Mock 之类的替身误命中。
+    """
+    candidates = list(evaluations or [])
+    if recommendation is not None and not isinstance(recommendation, dict):
+        candidates.append(recommendation)
+    lines = []
+    for item in candidates:
+        if getattr(item, "probe", False) is not True:
+            continue
+        shares = int(_safe_float(getattr(item, "shares", 0), 0.0))
+        if shares <= 0:
+            continue
+        amount = _safe_float(getattr(item, "amount"), 0.0)
+        cap_amount = getattr(item, "probe_cap_amount", None)
+        cap_text = (
+            f"（{cap_amount:,.0f}元）" if _safe_float(cap_amount, 0.0) > 0 else ""
         )
-    else:
+        stop_price = _safe_float(getattr(item, "stop_price", 0.0), 0.0)
+        stop_text = f"{stop_price:.2f}" if stop_price > 0 else "失效位"
         lines.append(
-            "  失效条件：任一新增仓位跌破止损、组合风险数上升或市场与板块证据转弱，"
-            "立即停止新增并转入风险处置。"
+            f"  筑底轻仓试错（非普通买入/加仓，不进加仓排名）：{item.name}（{item.code}）｜"
+            f"试错参考 {shares}股／{amount:,.0f}元｜"
+            f"上限：不超过初始仓位金额25%{cap_text}｜"
+            f"失效：筑底结构破坏或跌破{stop_text}即取消试错"
         )
+    return lines
+
+
+def _addition_diagnostic_lines(recommendation, evaluations, meta) -> List[str]:
+    by_code = {
+        str(item.code): item for item in evaluations
+        if getattr(item, "code", None)
+    }
+    if getattr(recommendation, "code", None):
+        by_code.setdefault(str(recommendation.code), recommendation)
+    if "addition_holdings" in meta:
+        holdings = {
+            str(item.get("code")): item.get("name") or item.get("code")
+            for item in meta["addition_holdings"] or []
+            if item.get("code") and _safe_float(item.get("quantity")) > 0
+        }
+    else:
+        holdings = {code: item.name for code, item in by_code.items()}
+    if not holdings:
+        return ["  逐股加仓评估：暂无持仓评估记录"]
+    lines = ["  逐股加仓评估（条件说明，不是额外买入指令）："]
+    for code, name in holdings.items():
+        item = by_code.get(code)
+        if item is None:
+            lines.append(f"  {name}（{code}）｜未评估：本轮未取得评估结果，请刷新或检查数据")
+            continue
+        if getattr(item, "assessment_error", False):
+            lines.append(f"  {name}（{code}）｜评估失败：本轮数据处理异常，请刷新或检查日志")
+            continue
+        if getattr(item, "selected", False):
+            if code == getattr(recommendation, "code", None):
+                status = "符合个股条件，本轮优先候选"
+            else:
+                status = "符合个股条件，非本轮优先候选"
+        elif getattr(item, "probe", False) and getattr(item, "shares", 0) > 0:
+            status = "仅试错评估，不进入普通加仓排名"
+        elif getattr(item, "data_issues", ()) or getattr(item, "missing", ()):
+            status = "数据待补齐，未形成普通加仓候选"
+        else:
+            status = "未形成普通加仓候选"
+        if meta.get("addition_paused"):
+            status += "；组合暂停新增"
+        lines.append(f"  {name}（{code}）｜{status}")
+        groups = (
+            ("已通过", getattr(item, "passed_checks", ())),
+            ("未通过", getattr(item, "signal_blockers", ())),
+            ("数据问题", getattr(item, "data_issues", ()) or getattr(item, "missing", ())),
+            ("资金/仓位", getattr(item, "capital_issues", ())),
+        )
+        for label, values in groups:
+            if values:
+                lines.append(f"    {label}：" + "；".join(values))
+        if not getattr(item, "diagnostics_available", False) and not any(
+            getattr(item, field, ()) for field in ("passed_checks", "signal_blockers", "data_issues", "capital_issues")
+        ):
+            reasons = getattr(item, "reasons", ()) or ("未提供结构化检查结果，请刷新评估",)
+            lines.append("    原评估说明（未分类）：" + "；".join(reasons))
     return lines
 
 
@@ -1222,8 +1329,24 @@ def format_addition_section(recommendation, evaluations=None, meta=None) -> List
         or meta.get("quote_date")
         or "—"
     )
-    if isinstance(recommendation, dict) and recommendation.get("error"):
+    evaluations = list(evaluations or [])
+    diagnostics = _addition_diagnostic_lines(recommendation, evaluations, meta)
+    failed = isinstance(recommendation, dict) and recommendation.get("error")
+    if meta.get("addition_paused"):
+        lines.append("  组合暂停：先处理未解决风险或缺失数据，暂不新增；个股评估仍列示")
+        if failed:
+            lines.append("  加仓评估暂不可用，不影响原风险结论")
+        lines.append(f"  数据日期：{data_date}")
+        lines.extend(diagnostics)
+        return lines
+    if failed:
         lines.append("  加仓评估暂不可用，不影响原风险结论")
+        lines.extend(diagnostics)
+        return lines
+    if meta.get('addition_execution_pending'):
+        lines.append('  基础评估不是即时买点；等待重点名单及盘中价格确认，不依据本节直接买入')
+        lines.append(f'  数据日期：{data_date}')
+        lines.extend(diagnostics)
         return lines
     if (
         recommendation is None
@@ -1231,21 +1354,9 @@ def format_addition_section(recommendation, evaluations=None, meta=None) -> List
         or getattr(recommendation, "shares", 0) <= 0
     ):
         lines.append("  当前不建议加仓")
-        evaluations = list(evaluations or ([] if recommendation is None else [recommendation]))
-        blockers = []
-        missing = []
-        for evaluation in evaluations:
-            for reason in getattr(evaluation, "reasons", ()) or ():
-                if reason not in blockers:
-                    blockers.append(reason)
-            for item in getattr(evaluation, "missing", ()) or ():
-                if item not in missing:
-                    missing.append(item)
-        if blockers:
-            lines.append("  主要否决：" + "；".join(blockers[:3]))
-        if missing:
-            lines.append("  待补数据：" + "；".join(missing[:3]))
         lines.append(f"  数据日期：{data_date}")
+        lines.extend(_probe_lines(recommendation, evaluations))
+        lines.extend(diagnostics)
         return lines
 
     shares = int(getattr(recommendation, "shares", 0))
@@ -1278,37 +1389,157 @@ def format_addition_section(recommendation, evaluations=None, meta=None) -> List
         "  失效条件：跌破可信止损位、日线转弱、基本面转为 ALERT，"
         "或关键数据超过30天未更新"
     )
+    lines.extend(_probe_lines(recommendation, evaluations))
+    lines.extend(diagnostics)
     return lines
 
 
+def _compact_fundamental_reason(reason: Any) -> str:
+    text = re.sub(r"^公告提示：", "", str(reason or "").strip())
+    for keyword, label in (
+        ("保留意见", "审计保留意见"),
+        ("监管措施", "监管/处罚"),
+        ("处罚", "监管/处罚"),
+        ("解除冻结", "股份冻结"),
+        ("冻结", "股份冻结"),
+        ("经营现金流", "现金流弱"),
+        ("扣非", "扣非占比低"),
+        ("收现比", "收现比低"),
+        ("ROE", "ROE为负"),
+        ("其他应收款", "资金占用"),
+        ("有息负债", "偿债压力"),
+        ("偿债", "偿债压力"),
+        ("评分", "财务评分低"),
+    ):
+        if keyword in text:
+            return label
+    first = re.split(r"[；;。]", text, maxsplit=1)[0].strip()
+    return first[:28] + "…" if len(first) > 28 else first
+
+
+def _compact_fundamental_review(results) -> str:
+    items = []
+    for result in results or []:
+        if _safe_float(result.get("quantity"), 0.0) <= 0:
+            continue
+        if result.get("fundamental_level") != "ALERT":
+            continue
+        reasons = list(result.get("fundamental_reasons") or [])
+        reason = _compact_fundamental_reason(reasons[0]) if reasons else "待核实"
+        items.append(f"{result.get('name') or result.get('code') or '未知'}（{reason}）")
+    if not items:
+        return "暂无已识别的基本面红灯；未识别不代表无风险"
+    if len(items) > 6:
+        items = items[:6] + [f"等{len(items)}只"]
+    return "；".join(items) + "；仅核实，不据此卖出"
+
+
+def _compact_market_timing(text: Any) -> str:
+    parts = []
+    for line in str(text or "").splitlines():
+        for raw in re.split(r"[；;]", line):
+            part = re.split(r"天数仅作", raw, maxsplit=1)[0].strip("。； ")
+            if not part or part.startswith(("数据口径：", "边界：")):
+                continue
+            parts.append(part)
+    return "；".join(parts)
+
+
+def _compact_capital_flow(text: Any) -> str:
+    parts = []
+    for line in str(text or "").splitlines():
+        for raw in re.split(r"[；;]", line):
+            part = raw.strip()
+            if not part or part.startswith("口径："):
+                continue
+            parts.append(part)
+    return "；".join(parts)
+
+
+def _short_action(reason: Any) -> str:
+    text = str(reason or "").strip()
+    if text.startswith("行情或技术数据缺失/日期不一致"):
+        return "数据日期未对齐，先刷新，不生成动作"
+    return text
+
+
+def _compact_priority_headline(text: Any) -> str:
+    return str(text or "").replace(
+        "行情或技术数据缺失/日期不一致，先刷新核实，不据此生成买卖动作",
+        "数据日期待刷新，暂不动作",
+    )
+
+
+def _action_group_lines(actions) -> List[str]:
+    groups = {}
+    for item in actions or []:
+        key = (item.get("tier_label") or "", _short_action(item.get("action")))
+        groups.setdefault(key, []).append(item)
+    if not groups:
+        return ["  暂无可排序持仓；缺行情不代表无风险。"]
+
+    lines = []
+    for (label, reason), items in groups.items():
+        if len(items) == 1:
+            lines.append(f"  [{label}] {items[0].get('name')}｜{reason}")
+            continue
+        names = "、".join(str(item.get("name") or "") for item in items[:8])
+        if len(items) > 8:
+            names += f" 等{len(items)}只"
+        lines.append(f"  [{label}] {len(items)}只｜{reason}")
+        lines.append(f"    优先：{names}")
+    return lines
+
+
+def _common_action(results, decisions, minimum_ratio=0.5) -> Optional[str]:
+    counts = {}
+    for item in results or []:
+        reason = str((decisions.get(id(item)) or {}).get("reason") or "").strip()
+        if reason:
+            counts[reason] = counts.get(reason, 0) + 1
+    if not counts:
+        return None
+    reason, count = max(counts.items(), key=lambda pair: pair[1])
+    if count >= 2 and count >= len(results or []) * minimum_ratio:
+        return reason
+    return None
+
+
+def _common_text(values, minimum_count=2, minimum_ratio=0.5) -> Optional[str]:
+    counts = {}
+    for value in values or []:
+        text = str(value or "").strip()
+        if text:
+            counts[text] = counts.get(text, 0) + 1
+    if not counts:
+        return None
+    value, count = max(counts.items(), key=lambda pair: pair[1])
+    if count >= minimum_count and count >= len(values or []) * minimum_ratio:
+        return value
+    return None
+
+
 def format_market_context_section(overview) -> List[str]:
-    """把市场时点、资金流和判断复核合并为紧凑的市场背景。"""
+    """把市场时点、资金流和缺口合并为紧凑的市场背景。
+
+    证据卡与判断复核中的数字已在市场/归因章节出现；完整报告不再重复一遍。
+    """
     overview = overview or {}
     parts = []
 
-    timing = str(overview.get("market_timing") or "").strip()
+    timing = _compact_market_timing(overview.get("market_timing"))
     if timing:
-        parts.append(("市场", "；".join(line.strip() for line in timing.splitlines() if line.strip())))
+        parts.append(("市场", timing))
 
-    capital_flow = str(overview.get("capital_flow") or "").strip()
+    capital_flow = _compact_capital_flow(overview.get("capital_flow"))
     if capital_flow:
-        parts.append(("资金", "；".join(line.strip() for line in capital_flow.splitlines() if line.strip())))
-
-    cards = format_evidence_cards(overview.get("evidence_cards") or ())
-    if cards:
-        parts.append(("证据", "；".join(cards)))
+        parts.append(("资金", capital_flow))
 
     review = overview.get("decision_review") or {}
     review_bits = []
-    for short, key in (
-        ("支持", "supporting"),
-        ("反向", "counter"),
-        ("缺失", "missing"),
-        ("失效", "invalidators"),
-    ):
-        values = review.get(key) or []
-        if values:
-            review_bits.append(f"{short}：{'；'.join(values)}")
+    missing = review.get("missing") or []
+    if missing:
+        review_bits.append(f"缺失：{'；'.join(missing)}")
     if review_bits:
         parts.append(("复核", "；".join(review_bits)))
 
@@ -1363,6 +1594,37 @@ def format_news_impact_section(impacts) -> List[str]:
     return lines
 
 
+def format_wallstreetcn_important_section(leads) -> List[str]:
+    """独立展示本地匹配的 score=2 媒体线索，不对快讯做方向性判断。"""
+    lines = ["华尔街见闻重要快讯（本地关键词匹配，score=2，非交易所公告）"]
+    if not isinstance(leads, Mapping) or not leads.get("available"):
+        lines.append("  暂缺")
+        return lines
+    by_code = leads.get("by_code") or {}
+    names = leads.get("names") or {}
+    matched = [
+        (str(code), rows) for code, rows in by_code.items()
+        if isinstance(rows, list) and rows
+    ]
+    if not matched:
+        lines.append("  未匹配到，不代表没有相关事件")
+        return lines
+    for code, rows in sorted(matched):
+        lines.append(f"  {names.get(code) or code}（{code}）")
+        for row in rows[:2]:
+            title = str(row.get("title") or "").strip()
+            if not title:
+                continue
+            line = f"    {row.get('published_at') or '时间暂缺'}｜{title}"
+            channels = [str(item).strip() for item in row.get("channels") or [] if str(item).strip()]
+            if channels:
+                line += f"｜频道：{'、'.join(channels)}"
+            line += f"｜{row.get('url') or '链接暂缺'}"
+            lines.append(line)
+    lines.append("  （媒体线索仅供核查，不自动定性为利好或利空）")
+    return lines
+
+
 def format_daily_report(
     overview,
     results,
@@ -1371,10 +1633,11 @@ def format_daily_report(
     addition=None,
     evaluations=None,
     news_impact=None,
+    wallstreetcn_leads=None,
 ) -> str:
     """拼装完整报告：盈亏归因、技术整体、整体建议、加仓、优先处理、逐股明细、
     近两日利好/利空（news_impact=None 时整节跳过——判定服务不可用，与「全部无
-    利好利空」的单行说明是两回事）。"""
+    利好利空」的单行说明是两回事）。华尔街见闻媒体线索单独渲染，绝不参与方向判定。"""
     overview = overview or {}
     results = results or []
     pnl = pnl or {}
@@ -1382,9 +1645,24 @@ def format_daily_report(
     p = overview.get("pnl") or {}
     t = overview.get("trend") or {}
     vs = overview.get("vs_index") or {}
-    actions = overview.get("actions") or []
+    # 优先复用 overview 里 build_overview 已算好的 actions；没有才本地重算。
+    actions = overview.get("actions")
+    if actions is None:
+        actions = build_actions(results, pnl)
     row_by_code = _row_by_code(pnl)
     n = int(overview.get("n_holdings") or 0)
+
+    # 廉价收敛：同一份报告对同一只股的 decision 只求值一次，
+    # 供加仓降级判断、优先级排序与逐股明细复用（不改对外签名/输出）。
+    decision_cache: Dict[int, dict] = {}
+
+    def cached_decision(item) -> dict:
+        key = id(item)
+        decision = decision_cache.get(key)
+        if decision is None:
+            decision = decision_for_result(item)
+            decision_cache[key] = decision
+        return decision
 
     mode = meta.get("mode") or "intraday"
     mode_text = "收盘定稿" if mode == "final" else "盘中，数字会变"
@@ -1394,9 +1672,17 @@ def format_daily_report(
         f"持仓 {n} 只｜观察 {overview.get('n_watched', 0)} 只｜"
         f"缺行情 {overview.get('n_missing', 0)} 只",
     ]
-    highest = overview.get("highest_priority_action") or highest_priority_action(results)
+    priority_lines = summary_for_results(results)
+    highest = priority_lines[0]
     if highest:
-        lines.extend(["", "今日要点", f"  {highest}"])
+        lines.extend(["", "今日要点", f"  {_compact_priority_headline(highest)}"])
+        lines.append(f"  风险核实：{_compact_fundamental_review(results)}")
+        buy_line = next(
+            (line for line in priority_lines if line.startswith("买入机会：")),
+            None,
+        )
+        if buy_line:
+            lines.append(f"  {buy_line}")
 
     market_context = format_market_context_section(overview)
     if market_context:
@@ -1411,22 +1697,61 @@ def format_daily_report(
             if overview.get("n_watched") else ""
         ))
     else:
-        today_total = _safe_float(p.get("today_total"), 0.0)
+        today_total_raw = p.get("today_total")
+        today_total = _safe_float(today_total_raw, 0.0)
         today_pct = p.get("today_pct")
         pct_text = f"（{today_pct:+.2f}%）" if today_pct is not None else "（口径不足，不给涨跌幅）"
+        today_text = (
+            f"今日 {_fmt_pnl_amount(today_total)} 元{pct_text}"
+            if today_total_raw is not None else
+            "今日盈亏口径不足（缺行情或账本数据）"
+        )
         base_text = (
-            f"｜昨收持仓市值基数 {_fmt_amount(p.get('day_base'))} 元"
+            f"｜昨收持仓市值基数 {_safe_float(p.get('day_base')):,.0f} 元"
             if _safe_float(p.get("day_base"), 0.0) > 0 else ""
         )
-        float_text = (
-            f"{_fmt_pnl_amount(p.get('float_total'))} 元（相对成本）"
-            if p.get("float_total") is not None else "口径不足（成本未填）"
+        # 浮动盈亏口径不足要按真实原因区分：缺行情（today/float_total 被置
+        # None）和成本未填（float_ready=False）都会让 float_total 为 None，
+        # 统一说“成本未填”会把缺行情讲错。
+        rows = pnl.get("rows") or []
+        has_cost = any(_safe_float(r.get("cost"), 0.0) > 0 for r in rows)
+        missing_quotes = (
+            int(p.get("missing") or 0) > 0 or int(pnl.get("missing") or 0) > 0
         )
+        if p.get("float_total") is not None:
+            suffix = (
+                "（仅已填成本部分，部分持仓成本未填）"
+                if p.get("float_complete") is False else "（相对成本）"
+            )
+            float_text = f"{_fmt_pnl_amount(p.get('float_total'))} 元{suffix}"
+        elif missing_quotes and not has_cost:
+            float_text = "口径不足（缺行情或成本未填）"
+        elif missing_quotes:
+            float_text = "口径不足（缺行情）"
+        else:
+            float_text = "口径不足（成本未填）"
+        account = p.get("account") or {}
+        account_status = account.get("status")
+        if account_status == "complete":
+            headline = "账户"
+        elif account_status == "incomplete":
+            headline = "当前持仓"
+        else:
+            headline = "组合"
         lines.append(
-            f"  组合：今日 {_fmt_pnl_amount(today_total)} 元{pct_text}｜"
-            f"涨跌 {p.get('winners', 0)}/{p.get('losers', 0)}/{p.get('flat', 0)}"
+            f"  {headline}：{today_text}｜"
+            f"涨{p.get('winners', 0)} 跌{p.get('losers', 0)} 平{p.get('flat', 0)}"
             f"｜浮动盈亏 {float_text}{base_text}"
         )
+        if account_status == "complete":
+            lines.append(
+                f"  当日交易：已实现 {_fmt_pnl_amount(account.get('realized_total'))} 元｜"
+                f"费用 {_safe_float(account.get('fees')):,.2f} 元｜"
+                f"当前持仓贡献 {_fmt_pnl_amount(account.get('holdings_today_total'))} 元"
+            )
+        elif account_status == "incomplete":
+            reasons = "；".join(str(item) for item in account.get("reasons") or [])
+            lines.append(f"  账户今日盈亏：数据不足（{reasons}）")
 
         if vs.get("excess_pp") is not None:
             lines.append(
@@ -1503,80 +1828,130 @@ def format_daily_report(
     if cautions:
         lines.append("  ⚠ 风险提示：" + "；".join(cautions))
 
+    unresolved_priority = bool(meta.get("addition_paused")) or any(
+        cached_decision(item)["order"] <= 3
+        for item in results if _safe_float(item.get("quantity")) > 0
+    )
     lines.extend([""])
-    lines.extend(format_portfolio_advice_section(overview, addition))
-    lines.extend([""])
-    lines.extend(format_addition_section(addition, evaluations, meta))
-    lines.extend(["", "五、优先处理"])
-    if highest:
-        lines.append(f"  {highest}")
-    if not actions:
-        lines.append("  无需处理的持仓（观察股或缺行情不进清单）。")
+    lines.append("三、持仓整体操作建议")
+    if unresolved_priority:
+        lines.append("  只处理已确认风险；深套不自动升级或豁免，也不补仓或做T。")
     else:
-        # 处置框架对同一批持仓基本一致，说一遍就够 ——
-        # 每行重复它就是用户抱怨的「永远同一套话术」。
-        lines.append(
-            "  通用规则：不加仓、不摊平；深套只复核两套条件式剧本，"
-            "未通过盘中动作守卫时不直接补仓或离场。"
-        )
-        shown = actions[:ACTION_LIST_MAX]
-        for index, item in enumerate(shown, 1):
-            floating = item.get("floating")
-            floating_text = (
-                f"｜浮亏 {_fmt_pnl_amount(floating)}"
-                f"（{_safe_float(item.get('floating_pct')):+.1f}%）"
-                if floating is not None else ""
-            )
-            stop = item.get("stop_price")
-            stop_text = f"｜止损 {_safe_float(stop):.2f}" if stop else ""
-            support = _safe_float(item.get("support"), 0.0)
-            # 「破支撑」只在真的破位时说 —— 有支撑位 ≠ 已破位。
-            # 曾经这里无条件打「破支撑」，导致菜单写「破位 0」而明细每行都写「破支撑」。
-            if support > 0:
-                support_text = (
-                    f"｜破支撑 {support:.2f}" if item.get("signal") == SIGNAL_BREAK
-                    else f"｜支撑 {support:.2f}"
-                )
-            else:
-                support_text = ""
-            item_line = (
-                f"  {index}.[{item.get('tier_label')}] {item.get('name')} "
-                f"今日{_fmt_pnl_amount(item.get('today'))}{floating_text}"
-                f"{support_text}{stop_text}"
-            )
-            notes = item.get("situation_notes") or []
-            if notes:
-                item_line += f"｜今日 {notes[0]}"
-            lines.append(item_line)
-        rest = len(actions) - len(shown)
-        if rest > 0:
-            lines.append(f"  （其余 {rest} 只为持有观察 / 做T机会，见第六节）")
+        lines.append("  未触发风险处置条件；新增仓位只从加仓章节的已确认候选中复核。")
+    lines.extend([""])
+    addition_meta = dict(meta, addition_paused=unresolved_priority)
+    if "addition_holdings" not in addition_meta and results:
+        addition_meta["addition_holdings"] = results
+    lines.extend(format_addition_section(addition, evaluations, addition_meta))
+    if meta.get('opportunity_lines'):
+        lines.extend(['', '重点持仓与盘中机会（以标注时间为准）'])
+        lines.extend('  ' + line for line in meta['opportunity_lines'])
+    lines.extend(["", "五、优先处理"])
+    lines.extend(_action_group_lines(actions))
 
     lines.extend(["", "六、逐股明细（按优先级）"])
     if not results:
         lines.append("  暂无已分析的持仓。")
     else:
+        for item in results:
+            cached_decision(item)
+        common_action = _common_action(results, decision_cache)
+        common_trend = _common_text([
+            (item.get("entry_structure") or {}).get("trend_assessment", {}).get("short_trend")
+            for item in results
+        ])
+        common_hold = _common_text([
+            (item.get("entry_structure") or {}).get("continuation_hold", {}).get("state_label")
+            or (item.get("continuation_hold") or {}).get("state_label")
+            for item in results
+        ])
+        quote_dates = [str(item.get("trade_date") or "—") for item in results]
+        tech_dates = [str(item.get("data_as_of") or "—") for item in results]
+        quote_date = max(sorted(set(quote_dates)), key=quote_dates.count)
+        tech_date = max(sorted(set(tech_dates)), key=tech_dates.count)
+        stale_count = sum(1 for item in results if not cached_decision(item).get("fresh"))
+        if stale_count:
+            lines.append(
+                f"  数据：行情{quote_date}／技术{tech_date}；"
+                f"{stale_count}/{len(results)} 只日期未对齐，统一只做风险观察"
+            )
+        else:
+            lines.append(f"  数据：行情{quote_date}／技术{tech_date}")
+        lines.append("  主力意图：按近20日量价、OBV、相对强弱推断，非真实机构持仓")
+        if common_action:
+            lines.append(f"  共同判断：{_short_action(common_action)}")
+        if common_trend:
+            lines.append(f"  共同趋势：{common_trend}")
+        if common_hold:
+            lines.append(f"  共同持有策略：{common_hold}（技术标签，非交易指令）")
+        # 共同限制提升到节首：多数持仓的限制组合完全相同时，逐股重复 19 遍
+        # 只会产生噪音；逐股只展示与共同组合不同的限制
+        blocker_counts = {}
+        for item in results:
+            perms = (
+                item.get("trade_permissions")
+                or (item.get("entry_structure") or {}).get("trade_permissions")
+                or {}
+            )
+            key = tuple(perms.get("blockers") or [])
+            blocker_counts[key] = blocker_counts.get(key, 0) + 1
+        common_blockers = ()
+        common_count = 0
+        if blocker_counts:
+            common_blockers, common_count = max(
+                blocker_counts.items(), key=lambda kv: kv[1]
+            )
+            if common_count < 2 or common_count < max(1, len(results) // 2):
+                common_blockers, common_count = (), 0
+        if common_blockers:
+            lines.append(
+                f"  共同限制（{common_count}/{len(results)} 只相同，逐股不再重复）："
+                + "；".join(common_blockers)
+            )
         ordered = sorted(
             results,
-            key=lambda r: priority_sort_key(r, row_by_code.get(r.get("code", "")) or {}),
+            key=lambda r: sort_key(cached_decision(r)),
         )
         for result in ordered:
-            lines.extend(_format_one_position(result, row_by_code.get(result.get("code", "")) or {}))
+            lines.extend(
+                _format_one_position(
+                    result,
+                    row_by_code.get(result.get("code", "")) or {},
+                    decision=cached_decision(result),
+                    common_blockers=common_blockers,
+                    common_action=common_action,
+                    common_trend=common_trend,
+                    common_hold=common_hold,
+                )
+            )
             lines.append("")
 
     if news_impact is not None:
         lines.extend([""])
         lines.extend(format_news_impact_section(news_impact))
+    if wallstreetcn_leads is not None:
+        lines.extend([""])
+        lines.extend(format_wallstreetcn_important_section(wallstreetcn_leads))
 
     lines.extend([
         "口径：今日盈亏=数量×(现价−昨收)；组合涨跌幅按昨日持仓市值；评分不是上涨概率。",
+        "今日榜括号份额=占当日持仓盈亏绝对额合计；浮亏榜括号为相对成本浮亏幅度。",
+        "排序口径：portfolio-priority-v1｜风险类别→严重程度→数据确认→持仓市值降序→代码。",
+        "主力意图是量价行为推断，不是真实机构账户交易；不独立构成买卖信号。",
         "除权日当日盈亏含除权影响。⚠️ 市场有风险，投资需谨慎，不构成投资建议。",
     ])
     return "\n".join(lines)
 
 
-def _format_one_position(result, row) -> List[str]:
-    """逐股明细紧凑版：持仓盈亏、风险关键位、差异化动作各一行。"""
+def _format_one_position(
+    result, row, decision=None, common_blockers=(), common_action=None,
+    common_trend=None, common_hold=None,
+) -> List[str]:
+    """逐股三行：持仓盈亏、主力意图与趋势、风险/动作。
+
+    decision 可由调用方传入（format_daily_report 的缓存复用），缺省时自算。
+    与节首相同的限制和动作不再逐股重复，避免 20 只持仓复制 20 遍同一句话。
+    """
     code = result.get("code", "")
     name = result.get("name") or code
     quantity = _safe_float(result.get("quantity"), 0.0)
@@ -1592,83 +1967,79 @@ def _format_one_position(result, row) -> List[str]:
         if today is not None else "今日 --（等待行情）"
     )
     floating = row.get("floating")
+    floating_label = "浮盈" if _safe_float(floating) >= 0 else "浮亏"
     floating_text = (
-        f"｜浮亏 {_fmt_pnl_amount(floating)}"
+        f"｜{floating_label} {_fmt_pnl_amount(floating)}"
         + (f"（{_safe_float(floating_pct_of(result)):+.1f}%）"
            if floating_pct_of(result) is not None else "")
         if floating is not None else ""
     )
     weight = row.get("weight")
     weight_text = f"｜市值权重 {weight:.0f}%" if weight else ""
+    decision = decision or decision_for_result(result)
     out = [f"{position_text}｜{today_text}{floating_text}{weight_text}"]
 
-    vol = result.get("volatility") or {}
-    pos = result.get("price_position") or {}
     entry_info = result.get("entry_structure") or {}
     trend = entry_info.get("trend_assessment") or {}
-    evidence = trend.get("evidence") or {}
     high = entry_info.get("high_position") or {}
     strong = entry_info.get("strong_continuation") or result.get("strong_continuation") or {}
     hold = entry_info.get("continuation_hold") or result.get("continuation_hold") or {}
     permissions = result.get("trade_permissions") or entry_info.get("trade_permissions") or {}
     blockers = list(permissions.get("blockers") or [])
-    trend_parts = [
-        f"短期趋势：{trend.get('short_trend') or '数据不足'}｜"
-        f"大趋势：{trend.get('major_trend') or '数据不足'}｜"
-        f"趋势关系：{trend.get('conflict') or '数据不足'}｜"
-    ]
-    box_upper = _positive_float(evidence.get("box_upper"))
-    box_lower = _positive_float(evidence.get("box_lower"))
-    if box_upper is not None and box_lower is not None and box_upper > box_lower:
-        box_parts = []
-        box_state = str(evidence.get("box_state") or "")
-        if box_state not in {"", "箱体震荡", "非箱体", "箱体数据不足"}:
-            box_parts.append(f"箱体状态 {box_state}")
-        box_parts.extend([f"箱体上沿 {box_upper:.2f}", f"箱体下沿 {box_lower:.2f}"])
-        box_width = _positive_float(evidence.get("box_width_pct"))
-        if box_width is not None:
-            box_parts.append(f"区间 {box_width:.1f}%")
-        trend_parts.append("｜".join(box_parts) + "｜")
-    trend_parts.append(
-        f"高位结构：{high.get('state') or '数据不足'}｜"
-        f"限制：{'；'.join(blockers) if blockers else '无'}"
-    )
-    strong_risk = format_strong_risk(strong)
-    if strong_risk:
-        trend_parts.append(strong_risk + "｜")
-    if hold:
-        trend_parts.append(
-            f"持有策略：{hold.get('state_label') or hold.get('state') or '数据不足'}｜"
-            f"{format_continuation_hold_info(hold, result.get('exit_directive_ok', True))}｜"
-        )
-    if entry_info.get("can_enter") or result.get("can_enter"):
-        trend_parts.append("日线就绪（非交易执行）｜")
-    out.append("".join(trend_parts))
-    state_parts = [
-        f"状态 {result.get('signal') or '—'}",
-        f"评分 {_safe_float(result.get('score')):+.0f}",
-        f"量比 {_safe_float(result.get('volume_ratio')):.2f}",
-        f"位置 {pos.get('location') or '—'}",
-    ]
 
+    intent = result.get("capital_intent")
+    if not hasattr(intent, "label"):
+        intent = infer_capital_intent(result)
+    context = [format_capital_intent(intent)]
+    short_trend = str(trend.get("short_trend") or "").strip()
+    major_trend = str(trend.get("major_trend") or "").strip()
+    if short_trend and short_trend != "数据不足" and short_trend != common_trend:
+        context.append(f"趋势：{short_trend}")
+    if major_trend and "数据不足" not in major_trend and major_trend != short_trend:
+        context.append(f"大趋势：{major_trend}")
+    high_state = str(high.get("state") or "").strip()
+    if high_state and high_state not in {"非高位", "数据不足"}:
+        context.append(f"高位结构：{high_state}")
+    risk_line = str(strong.get("risk_line") or "").strip()
+    risk_price = _positive_float(strong.get("risk_price"))
+    if risk_line or risk_price is not None:
+        context.append(
+            f"风险线：{risk_line or '短线'}"
+            + (f" {risk_price:.2f}" if risk_price is not None else "")
+        )
+    hold_label = hold.get("state_label") or hold.get("state") if hold else None
+    if hold_label and hold_label != common_hold:
+        context.append(f"持有策略：{hold_label}")
+    if entry_info.get("can_enter") or result.get("can_enter"):
+        context.append("日线就绪（非交易执行）")
+    if blockers and tuple(blockers) != tuple(common_blockers):
+        context.append("差异限制：" + "；".join(blockers))
+    out.append("｜".join(context))
+
+    state_parts = [
+        f"状态 {decision['label']}",
+        f"{_safe_float(result.get('score')):+.0f}分",
+        f"现价 {_safe_float(result.get('price')):.2f}",
+    ]
     support = _safe_float(result.get("support"), 0.0)
     resistance = _safe_float(result.get("resistance"), 0.0)
-    stop = result.get("entry_stop_price")
-    state_parts.append(f"现价 {_safe_float(result.get('price')):.2f}")
-    state_parts.append(f"支撑 {support:.2f}" if support > 0 else "支撑 —")
+    if support > 0:
+        state_parts.append(f"{'破支撑' if is_broken(result) else '支撑'} {support:.2f}")
+    else:
+        state_parts.append("支撑 —")
     state_parts.append(f"压力 {resistance:.2f}" if resistance > 0 else "压力 —")
 
     tags = []
     age = result.get("data_age_days")
     if age is not None and _safe_float(age) > STALE_DATA_DAYS:
-        tags.append(f"⚠️日线停在{result.get('data_as_of') or '未知'}，落后{float(age):.0f}天")
-    deep = is_deep(result)
-    if deep:
+        tags.append(
+            f"日线停在{result.get('data_as_of') or '未知'}（落后{float(age):.0f}天）"
+        )
+    if is_deep(result):
         tags.append(f"深套(阈值{_safe_float(deep_loss_threshold_of(result)):.0f}%)")
     closes_below = _safe_float(result.get("closes_below_ma20"), 0.0)
     if result.get("trend_weak"):
-        tags.append(f"跌破M20" + (f"(连{closes_below:.0f}日)" if closes_below >= 2 else ""))
-    # 相对强弱不再进这里 —— 「今日情境」那行已经写了，两边都写是重复噪音
+        tags.append("跌破M20" + (f"(连{closes_below:.0f}日)" if closes_below >= 2 else ""))
     opening = result.get("opening") or {}
     structure = str(opening.get("structure") or "")
     gap_pct = _safe_float(opening.get("gap_pct"), 0.0)
@@ -1681,91 +2052,23 @@ def _format_one_position(result, row) -> List[str]:
     intraday = result.get("intraday_signal") or {}
     if intraday.get("title"):
         tags.append(f"盘中曾触发：{intraday.get('title')}")
+    fundamental_text = str(result.get("action_core") or result.get("action") or "")
+    if result.get("fundamental_level") == "ALERT" or "基本面亮红灯" in fundamental_text:
+        tags.append("基本面亮红灯")
     if tags:
-        state_parts.append(f"技术面 {'｜'.join(tags)}")
+        state_parts.append("风险 " + "｜".join(tags))
 
-    action_text = str(result.get("action_core") or result.get("action") or "").strip()
-    fundamental = ""
-    for keyword, label in (
-        ("基本面亮红灯", "基本面亮红灯"),
-        ("基本面未见恶化", "基本面未见恶化"),
-        ("基本面中性", "基本面中性"),
-        ("基本面暂无数据", "基本面暂无数据"),
-    ):
-        if keyword in action_text:
-            fundamental = label
-            break
-    if fundamental:
-        state_parts.append(fundamental)
+    action_summary = str(decision.get("reason") or "").strip()
+    if action_summary and action_summary != common_action:
+        state_parts.append(f"动作：{action_summary}")
+    stop = result.get("entry_stop_price")
+    if stop:
+        state_parts.append(f"失效 {_safe_float(stop):.2f}")
+    elif support > 0:
+        state_parts.append(f"无入场结构｜参考支撑 {support:.2f}")
+    else:
+        state_parts.append("无入场结构")
     out.append("｜".join(state_parts))
-
-    notes = list(result.get("situation_notes") or [])
-    if not notes and "今日情境：" in action_text:
-        notes = [action_text.split("今日情境：", 1)[1].strip(" 。")]
-    action_summary = ""
-    if action_text:
-        signal = str(result.get("signal") or "")
-        entry_state = str(result.get("entry_state") or "NO_STRUCTURE")
-        if signal == SIGNAL_BREAK and is_deep(result):
-            if fundamental == "基本面亮红灯":
-                plan = "倾向剧本①"
-            elif fundamental == "基本面未见恶化":
-                plan = "倾向剧本②"
-            else:
-                plan = "基本面中性，按风险承受能力选择剧本"
-            action_summary = (
-                f"{plan}｜逻辑坏：反弹至压力 {resistance:.2f} 分批离场；"
-                f"逻辑在：站回支撑 {support:.2f} 后小仓补，创新低取消"
-            )
-        elif signal == SIGNAL_BREAK:
-            high_exit = (
-                not is_deep(result)
-                and str(
-                    ((result.get("price_position") or {}).get("location_key") or "")
-                ).upper() == "HIGH"
-                and bool(result.get("trend_weak"))
-            )
-            action_summary = (
-                "高位非深套趋势走坏，确认破位后清仓离场，执行可分批"
-                if high_exit
-                else f"跌破支撑 {support:.2f}，不能收回则分批减仓；站回企稳后再看"
-            )
-        elif signal == SIGNAL_T_SELL:
-            action_summary = "乖离偏大，可分批减出部分仓位，回踩 M20 附近再接回"
-        elif result.get("trend_weak"):
-            action_summary = (
-                f"止损 {_safe_float(stop):.2f}；重新站回 M20 并企稳前不恢复加仓"
-                if stop else "重新站回 M20 并企稳前不恢复加仓"
-            )
-        elif entry_state == "BREAKOUT":
-            action_summary = (
-                f"持有观察；跌回失效位 {_safe_float(stop):.2f} 离场"
-                if stop else "持有观察，跌破突破位离场"
-            )
-        else:
-            action_summary = "持有观察，等待 M20、前高和量能确认"
-    if action_summary:
-        action_kind = (
-            "risk_exit"
-            if signal == SIGNAL_BREAK
-            else "t_sell"
-            if signal == SIGNAL_T_SELL
-            else "buy"
-            if entry_state == "PULLBACK_M20"
-            else "hold"
-        )
-        action_summary = guard_actionable_copy(
-            action_kind,
-            action_summary,
-            trade_date=result.get("trade_date") or result.get("data_as_of"),
-        ).text
-    action_parts = []
-    if action_summary:
-        action_parts.append(f"动作：{action_summary}")
-    action_parts.append(f"失效参考 {_safe_float(stop):.2f}" if stop else "失效参考 —")
-    if notes:
-        action_parts.append("今日：" + "；".join(notes[:2]))
-    out.append("｜".join(action_parts))
     return out
 
 
@@ -1777,13 +2080,16 @@ def menu_title(overview, meta) -> str:
     p = overview.get("pnl") or {}
     n = int(overview.get("n_holdings") or 0)
     if n <= 0:
-        return "📦 持仓信息  （未配置持仓）"
+        return "📦 持仓  （未配置持仓）"
     today_pct = p.get("today_pct")
     if p.get("today_total") is None:
-        return "📦 持仓信息  行情不足"
+        return "📦 持仓  行情不足"
+    account = p.get("account") or {}
     total = _fmt_pnl_amount(p.get("today_total"))
     pct_text = f"｜{today_pct:+.2f}%" if today_pct is not None else ""
-    return f"📦 持仓信息  {total}{pct_text}"
+    if account.get("status") == "incomplete":
+        return f"📦 持仓  {total}{pct_text}｜账户待补成交"
+    return f"📦 持仓  {total}{pct_text}"
 
 
 def format_menu_summary(overview, meta) -> List[str]:
@@ -1813,6 +2119,10 @@ def format_menu_summary(overview, meta) -> List[str]:
         )
     else:
         lines.append(f"{mode}｜{stamp}")
+
+    account = p.get("account") or {}
+    if account.get("status") == "incomplete":
+        lines.append("⚠ 账户盈亏待补成交价/费用")
 
     risk_break = int(t.get("risk_break") or 0)
     deep_loss = int(t.get("deep_loss") or 0)
@@ -1858,11 +2168,13 @@ def format_menu_summary(overview, meta) -> List[str]:
 
 # ── 收盘定稿 guard ──────────────────────────────────────
 
-def portfolio_fingerprint(positions) -> str:
-    """持仓指纹：数量/成本变了就算持仓变更。
+def portfolio_fingerprint(positions, extra=None) -> str:
+    """持仓指纹：数量/成本变了就算持仓变更；extra 可纳入成交/资金配置。
 
     必须 round 浮点 —— json 读写微差会让指纹永远对不上，
     于是每天重复定稿（2026-10-12 设计评审时点名的坑）。
+    账户盈亏依赖当日成交与费用，报告加仓结论依赖资金配置；这些变化
+    也必须能解锁已定稿报告。
     """
     items = []
     for position in positions or []:
@@ -1872,11 +2184,17 @@ def portfolio_fingerprint(positions) -> str:
             round(_safe_float(position.get("cost"), 0.0), 2),
         ))
     items.sort()
-    payload = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+    payload_object = {"positions": items}
+    if extra is not None:
+        payload_object["extra"] = extra
+    payload = json.dumps(
+        payload_object, ensure_ascii=False, sort_keys=True,
+        separators=(",", ":"),
+    )
     return "sha1:" + hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
-def decide_report_mode(now, quote_date_str, state, fingerprint) -> str:
+def decide_report_mode(now, quote_date_str, state, fingerprint, complete=True) -> str:
     """该跳过 / 出盘中版 / 出定稿版。返回 "skip" | "intraday" | "finalize"。
 
     交易日判据是**行情日期**而不是 weekday：_is_trading_hours 与
@@ -1887,6 +2205,10 @@ def decide_report_mode(now, quote_date_str, state, fingerprint) -> str:
     if not quote_date_str or quote_date_str != today:
         return "skip"                     # 节假日 / 旧数据，不许定稿
     if now.hour * 60 + now.minute < FINALIZE_MINUTE:
+        return "intraday"
+    if complete is False:
+        # 缺行情/账本未完整时不能锁定“收盘定稿”，否则当日数据补齐后也不会重出。
+        # 仍生成盘中版，等下一轮完整后再定稿。
         return "intraday"
     state = state or {}
     if (state.get("finalized_date") == today

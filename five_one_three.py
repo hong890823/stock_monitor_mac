@@ -17,12 +17,14 @@ FIVE_DAYS = 5
 CONFIRMATION_DAYS = 3
 BASELINE_DAYS = 20
 MOVING_AVERAGE_DAYS = 5
-MIN_SINGLE_GAIN = 0.01
-MAX_SINGLE_GAIN = 0.03
+MIN_SINGLE_GAIN = 0.0
+MAX_SINGLE_GAIN = 0.05
+MIN_CUMULATIVE_GAIN = 0.02
+MAX_CUMULATIVE_GAIN = 0.20
 MAX_GAIN_60D_PCT = 30.0
 MAX_RANGE_POSITION = 0.85
-MAX_OBSERVATION_VOLUME_RATIO = 1.8
-MIN_OBSERVATION_VOLUME_RATIO = 0.65
+MAX_OBSERVATION_VOLUME_RATIO = 2.5
+MIN_OBSERVATION_VOLUME_RATIO = 0.5
 DOUBLE_VOLUME_RATIO = 2.0
 MAX_PULLBACK_RATIO = 0.06
 MAX_CONFIRMATION_AMPLITUDE = 0.05
@@ -55,7 +57,12 @@ def _moving_average(bars: List[Dict[str, Any]], end: int, days: int) -> float:
 
 
 def _is_five_bullish(bars: List[Dict[str, Any]], end: int) -> bool:
-    """5 连阳：每根小阳线且量能温和，5 日均量不过度萎缩，收盘站上 5 日线且 5 日线走高。"""
+    """5 连阳：连续小阳、量能温和，末根站上 MA5 且窗口内 MA5 走高。
+
+    真实低位反转里，前几根小阳仍可能位于快速下行的 MA5 下方；如果要求
+    窗口内每一根都站上 MA5，会把刚启动的 V 形修复全部漏掉。这里只要求
+    末根确认站上 MA5，并同时限制 5 日累计涨幅，避免把急拉误当温和吸筹。
+    """
     if end < FIVE_DAYS - 1:
         return False
     start = end - FIVE_DAYS + 1
@@ -81,12 +88,14 @@ def _is_five_bullish(bars: List[Dict[str, Any]], end: int) -> bool:
             return False
     if _mean([bar["volume"] for bar in five]) < baseline * MIN_OBSERVATION_VOLUME_RATIO:
         return False
-    # 收盘站上 5 日线（无容差），且窗口内 5 日线整体走高（末日 MA5 ≥ 首日 MA5）
-    return all(
-        bar["close"] >= _moving_average(bars, start + offset, MOVING_AVERAGE_DAYS)
-        for offset, bar in enumerate(five)
-    ) and _moving_average(bars, end, MOVING_AVERAGE_DAYS) >= _moving_average(
-        bars, start, MOVING_AVERAGE_DAYS
+    cumulative_gain = five[-1]["close"] / five[0]["open"] - 1.0
+    if not MIN_CUMULATIVE_GAIN <= cumulative_gain <= MAX_CUMULATIVE_GAIN:
+        return False
+    # 末根收盘站上 5 日线（无容差），且窗口内 5 日线整体走高。
+    return (
+        five[-1]["close"] >= _moving_average(bars, end, MOVING_AVERAGE_DAYS)
+        and _moving_average(bars, end, MOVING_AVERAGE_DAYS)
+        >= _moving_average(bars, start, MOVING_AVERAGE_DAYS)
     )
 
 
@@ -235,10 +244,14 @@ def _evaluate_completed(
 
     last_index = len(completed) - 1
     candidates: List[Dict[str, Any]] = []
+    invalidated_until = -1
     for end in range(FIVE_DAYS - 1, len(completed)):
         if not _is_five_bullish(completed, end):
             continue
         if end == last_index:
+            # 失败确认后的 3 天内不把同一段走势重新包装成“5连阳观察”。
+            if end - FIVE_DAYS + 1 <= invalidated_until:
+                continue
             price = current_price if current_price > 0.0 else latest_close
             candidates.append(
                 _candidate(
@@ -268,6 +281,9 @@ def _evaluate_completed(
         elif not available:
             stage = FiveOneThreeStage.WAITING_CONFIRMATION
         else:
+            invalidated_until = max(
+                invalidated_until, signal_index + CONFIRMATION_DAYS
+            )
             continue
         # 513 是短线形态：倍量阳信号日（含缩量确认）距今太远的不再列出。
         decisive_index = signal_index + confirmations
@@ -275,7 +291,10 @@ def _evaluate_completed(
             continue
         price = current_price if current_price > 0.0 else latest_close
         candidates.append(_candidate(code, name, price, stage, confirmations, gain60))
-    return candidates[-1] if candidates else None
+    # 一个已确认形态之后继续收阳时，尾部可能又满足一轮“5连阳观察”。
+    # 不能直接用 candidates[-1] 让较低阶段覆盖已确认形态；同阶段保留最早
+    # 出现的候选（max 在并列时返回第一个）。
+    return max(candidates, key=lambda item: int(item["stage"])) if candidates else None
 
 
 def order_five_one_three_hits(hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

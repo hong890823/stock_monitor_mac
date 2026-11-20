@@ -23,6 +23,7 @@ from situation_notes import situation_notes
 from strong_continuation_policy import (
     StrongContinuationInput,
     assess_strong_continuation,
+    breakout_reference_from_closes,
     strong_continuation_to_dict,
 )
 from multi_timeframe_trend import evaluate as evaluate_multi_timeframe
@@ -199,6 +200,7 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
 
     live_data = live_data or {}
     has_live_price = live_data.get("price") is not None
+    live_quote_date = str(live_data.get("date") or "")[:10]
     frame = history.copy()
     open_price = _series(frame, ["open", "开盘", "开盘价"])
     close = _series(frame, ["close", "收盘", "收盘价"])
@@ -270,8 +272,23 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
     ma10 = float(close.tail(10).mean())
     ma20 = float(close.tail(20).mean())
     ma60 = float(close.tail(60).mean())
-    recent20_low = float(low.tail(20).min())
+    # 支撑 = 近 20 日最低；盘中（当日 K 未完成）时不含当日——否则
+    # 现价 ≥ 当日 low ≥ 支撑 恒成立，「跌破支撑」及其建议分支永不可达。
+    # 压力保持含当日（盘中冲高作为压力参照是合理语义）。
+    intraday_partial_bar = (
+        has_live_price
+        and dates
+        and str(dates[-1])[:10] == datetime.now().strftime("%Y-%m-%d")
+        and datetime.now().hour < 15
+    )
+    low_window = low.iloc[:-1].tail(20) if intraday_partial_bar else low.tail(20)
+    recent20_low = float(low_window.min())
     recent20_high = float(high.tail(20).max())
+    # support_holds 不能拿“含当前 K 线的最低价”做参照：当前 K 线的 low
+    # 必然 >= 包含它的区间最小值，条件恒真，高位派发的“支撑失守”永远不可达。
+    prior_low_window = low.iloc[:-1].tail(20) if len(low) > 1 else low.tail(20)
+    support_reference = float(prior_low_window.min())
+    support_holds = price >= support_reference if support_reference else None
 
     chip = _estimate_chip_peaks(frame, close, volume)
     avg_cost = chip["avg_cost"]
@@ -369,9 +386,9 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
 
     # ── 价格位置（近60日区间）──
     bars_for_position = [
-        {"date": str(frame.index[i]) if hasattr(frame.index, '__getitem__') else str(i),
+        {"date": dates[i] if dates is not None and i < len(dates) else str(frame.index[i]),
          "high": float(high.iloc[i]), "low": float(low.iloc[i]),
-         "close": float(close.iloc[i])}
+         "close": float(close.iloc[i]), "volume": float(volume.iloc[i])}
         for i in range(len(frame))
     ]
     today_str = datetime.now().strftime("%Y-%m-%d")
@@ -390,13 +407,27 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
         price_position_info = None
 
     # ── 统一量比（使用 VolumeRatio 模块）──
-    elapsed = trading_minutes_elapsed(datetime.now().hour, datetime.now().minute)
+    # 只有“今天、工作日、同一交易日的实时报价”才能把累计量折算成全天量。
+    # 周末/节假日查看上一交易日收盘快照时，live_volume 已经是全天量，再按
+    # 自然时钟放大就会把正常量能算成天量；行情带 date 时必须与今天一致。
+    now = datetime.now()
+    quote_date = str(live_data.get("date") or "")[:10]
+    same_day_quote = not quote_date or quote_date == now.strftime("%Y-%m-%d")
+    can_scale_intraday = now.weekday() < 5 and same_day_quote
+    elapsed = (
+        trading_minutes_elapsed(now.hour, now.minute) if can_scale_intraday else 0
+    )
     avg_vol_20 = VolumeRatio.average_volume_excluding_today(
         bars_for_position, today=today_str
     )
     if live_volume is not None and avg_vol_20 is not None and avg_vol_20 > 0:
-        unified_volume_ratio = VolumeRatio.of(live_volume, avg_vol_20, elapsed)
+        unified_volume_ratio = (
+            VolumeRatio.of(live_volume, avg_vol_20, elapsed)
+            if elapsed > 0 else None
+        )
     else:
+        unified_volume_ratio = None
+    if unified_volume_ratio is None:
         unified_volume_ratio = volume_ratio  # fallback to original
 
     # ── 入场结构输入（突破前高 / 回踩 M20 / 无结构）──
@@ -463,14 +494,19 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
     elif k_v < d_v:
         score -= 1
         signals.append("KDJ中K位于D下方")
-    if volume_ratio is not None:
-        if price_change > 0 and volume_ratio >= 1.3:
+    # 评分使用折算量比：上午按累计量直接比 20 日均量会把正常节奏算成缩量，
+    # 连带“上涨放量”加分和盘中放量判断都失效。
+    scoring_volume_ratio = (
+        unified_volume_ratio if unified_volume_ratio is not None else volume_ratio
+    )
+    if scoring_volume_ratio is not None:
+        if price_change > 0 and scoring_volume_ratio >= 1.3:
             signals.append("上涨伴随放量，资金参与度提高")
             score += 1
-        elif price_change < 0 and volume_ratio >= 1.3:
+        elif price_change < 0 and scoring_volume_ratio >= 1.3:
             signals.append("下跌伴随放量，需警惕承接不足")
             score -= 1
-        elif abs(price_change) < 1 and volume_ratio < 0.8:
+        elif abs(price_change) < 1 and scoring_volume_ratio < 0.8:
             signals.append("窄幅缩量，方向尚未确认")
 
     if adx_v is not None and plus_di_v is not None and minus_di_v is not None:
@@ -556,8 +592,13 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
             else None
         ),
     }
+    # assess_trend/_validated_history 需要 date 列；frame 重建时已把 date 单独取出，
+    # 这里还原回去（dates 与 dropna 后的行一一对应）
+    frame_for_trend = frame.copy()
+    if dates is not None and len(dates) == len(frame):
+        frame_for_trend["date"] = dates
     trend_result = assess_trend(
-        frame, price=price, now=datetime.now(), benchmark_ok=benchmark_above_ma20
+        frame_for_trend, price=price, now=datetime.now(), benchmark_ok=benchmark_above_ma20
     )
     high_result = assess_high_position(HighPositionInput(
         price=price,
@@ -582,7 +623,7 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
             float(low.iloc[-1]) > float(low.iloc[-2])
             if len(low) >= 2 else None
         ),
-        support_holds=price >= recent20_low if recent20_low else None,
+        support_holds=support_holds,
         support=recent20_low,
         resistance=recent20_high,
         short_trend=trend_result.short_trend.value,
@@ -591,24 +632,34 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
         timeframe=None,
     ))
     permissions = build_trade_permissions(
-        trend_result, bool(entry.can_buy), high_result.state.value,
+        trend_result, bool(entry.can_buy), high_result.state,
         benchmark_above_ma20, None, None, "buy", 0, 0,
+    )
+    # 强势延续的 MA20 上行口径统一用“1 日前 MA20”（与 observation_pool /
+    # 盘中扫描端同口径）；entry_input.ma20_prev 是 5 日回看口径，仅供
+    # BOTTOMING 等趋势评估使用，两个概念不混用
+    ma20_prev_strong = (
+        float(close.iloc[-21:-1].mean())
+        if len(close) >= 21 else entry_input.ma20_prev
     )
     strong_result = assess_strong_continuation(StrongContinuationInput(
         price=price,
         ma5=ma5,
         ma10=ma10,
         ma20=ma20,
-        ma20_prev=entry_input.ma20_prev,
+        ma20_prev=ma20_prev_strong,
         price_location=(price_position_info or {}).get("location_key", "MID"),
         bias_pct=entry.bias_pct,
-        breakout_reference=prior_high,
+        # 突破参考位统一 80 根窗口（BREAKOUT_REFERENCE_LOOKBACK），
+        # 与观察池/扫描端同口径；此前传 20 日前高会让同一只股在
+        # 个股报告被判"突破失败"而观察池判正常回踩
+        breakout_reference=breakout_reference_from_closes(close.tolist()),
         volume_ratio=unified_volume_ratio,
         lower_pivots_rising=(
             float(low.iloc[-1]) > float(low.iloc[-2])
             if len(low) >= 2 else None
         ),
-        support_holds=price >= recent20_low if recent20_low else None,
+        support_holds=support_holds,
         market_ok=benchmark_above_ma20,
         sector_ok=None,
     ))
@@ -669,11 +720,19 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
             "ma10": ma10,
             "ma20": ma20,
             "ma60": ma60,
-            "support": recent20_low,
+            # 技术评估的“跌破支撑”必须用不含当前 K 线的参照位，
+            # 否则现价 >= 当日 low >= 含当日支撑，broken_support 恒假。
+            "support": support_reference,
             "resistance": recent20_high,
             "rsi": rsi_v,
-            "macd": {"dif": dif_v, "dea": dea_v},
-            "kdj": {"k": k_v, "d": d_v},
+            "macd": {"dif": dif_v, "dea": dea_v,
+                     "hist": hist_v, "previous_hist": prev_hist_v},
+            "kdj": {"k": k_v, "d": d_v, "j": j_v},
+            # TechnicalAssessmentPolicy 的动量/风险分依赖以下键，此前生产
+            # 输入全部缺失（测试却按完整键集传），动量分系统性低估 6-11 分
+            "trend_strength": {"adx": adx_v, "plus_di": plus_di_v, "minus_di": minus_di_v},
+            "obv_change": obv_change_v,
+            "high_position": entry_info.get("high_position"),
             "volume_ratio": unified_volume_ratio,
             "volume_price_signal": vp_signal.name,
             "price_position": price_position_info,
@@ -733,7 +792,12 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
         "data_age_days": data_age_days,
         "rows": len(frame),
         "price": price,
-        "price_source": "实时行情" if has_live_price else "历史日线收盘价（非实时）",
+        "price_source": (
+            "上一交易日行情快照（非实时）"
+            if has_live_price and live_quote_date and live_quote_date != today_str
+            else "实时行情" if has_live_price
+            else "历史日线收盘价（非实时）"
+        ),
         "price_change": price_change,
         "opening": {
             "previous_close": previous_close,
@@ -748,6 +812,9 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
         "volume_price_signal": vp_signal.name,
         "volume_price_tag": vp_tag_text,
         "price_position": price_position_info,
+        # 顶层 atr 是持仓/加仓/下探回升链路直接读取的透传字段；
+        # 只放在 volatility 里会让这些下游静默退回固定阈值。
+        "atr": atr_v,
         "volatility": {
             "atr": atr_v,
             "atr_pct": atr_v / price * 100 if price else None,
@@ -986,8 +1053,10 @@ def format_report(result):
         f"状态：{kdj_meaning}｜{rsi_meaning}",
         "",
         "八、筹码峰结构（估算）",
-        f"70%筹码区间：{_fmt_price(chip['chip70_lower'])}～{_fmt_price(chip['chip70_upper'])}" if chip['chip70_lower'] is not None else "70%筹码区间：暂缺",
-        f"集中度区间宽度：{chip['chip70_width_pct']:.2f}%（{chip['concentration']}；数值越小表示区间越集中）" if chip['chip70_width_pct'] is not None else "集中度区间宽度：暂缺",
+        # 价格无波动（长期停牌/恒价数据）时 _estimate_chip_peaks 的平价分支
+        # 不含这些键，裸下标会让整份报告 KeyError 崩溃
+        f"70%筹码区间：{_fmt_price(chip.get('chip70_lower'))}～{_fmt_price(chip.get('chip70_upper'))}" if chip.get('chip70_lower') is not None else "70%筹码区间：暂缺",
+        f"集中度区间宽度：{chip.get('chip70_width_pct'):.2f}%（{chip.get('concentration')}；数值越小表示区间越集中）" if chip.get('chip70_width_pct') is not None else "集中度区间宽度：暂缺",
         f"当前价格位置：{chip.get('price_position', '暂缺')}",
         f"分析结论：{chip.get('interpretation', '暂缺')}",
         f"控盘提示：{chip.get('control_caution', '筹码集中不等于主力控盘。')}",

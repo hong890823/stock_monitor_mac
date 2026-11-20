@@ -80,6 +80,31 @@ class IntradayTradeIntegrationTest(unittest.TestCase):
             "sz000737", IntradaySignalType.T_BUY, retry_after_seconds=600
         )
 
+    def test_pullback_reminder_is_downgraded_without_market_bottom_confirmation(self):
+        app = subject([], [], FakeLedger())
+        signal = IntradaySignal(
+            IntradaySignalType.PULLBACK,
+            "📍 北方铜业 回踩上行M20",
+            "回踩支撑附近，可等待止跌确认后分批观察",
+            "等止跌，分批观察",
+        )
+
+        result = app._apply_intraday_trade_policy(
+            signal, "sz000737", "北方铜业", 12.1, 12.0, 13.0,
+            now=self.now, trade_date="2026-10-20",
+            volume_inputs={
+                "market_turnover": 130,
+                "recent_market_turnovers": [100, 100, 100, 100, 100],
+                "market_change_pct": -0.9,
+                "market_index_price": 100.4,
+                "market_index_low_price": 100.0,
+                "market_index_high_price": 101.5,
+            },
+        )
+
+        self.assertEqual(result.signal_type, IntradaySignalType.TRADE_WAIT)
+        self.assertIn("下跌动能", result.notification_body)
+
     def test_unconfirmed_risk_title_matches_no_sell_body(self):
         app = subject([], [], FakeLedger())
         signal = IntradaySignal(
@@ -104,7 +129,7 @@ class IntradayTradeIntegrationTest(unittest.TestCase):
             "风险观察：破位待确认，现在不卖。",
         )
 
-    def test_confirmed_buy_forwards_volume_context_to_action_guard(self):
+    def test_confirmed_reentry_without_execution_pair_is_still_observation(self):
         bars15 = [
             bar("2026-10-20 10:30:00", 12.1),
             bar("2026-10-20 10:45:00", 12.1),
@@ -128,13 +153,16 @@ class IntradayTradeIntegrationTest(unittest.TestCase):
             volume_inputs={
                 "market_turnover": 130,
                 "recent_market_turnovers": [100, 100, 100],
-                "stock_volume_ratio": 1.5,
+                "stock_volume_ratio": 0.8,
                 "price_change_pct": 2.0,
+                "market_change_pct": 0.2,
+                "sector_change_pct": 0.1,
             },
         )
 
-        self.assertNotIn("仅观察", result.body)
-        self.assertIn("小仓买", result.notification_body)
+        self.assertIn("仅观察", result.body)
+        self.assertIn("不自动接回", result.notification_body)
+        self.assertFalse(result.advice['confirmed'])
 
     def test_nonrisk_policy_fetches_60m_and_passes_divergence_context(self):
         bars15 = [bar("2026-10-20 10:45:00", 12.1)]
@@ -182,10 +210,12 @@ class IntradayTradeIntegrationTest(unittest.TestCase):
                     "ma20": 11.8,
                 },
                 volume_inputs={
-                    "stock_volume_ratio": 1.5,
+                    "stock_volume_ratio": 0.8,
                     "market_turnover": 130,
                     "recent_market_turnovers": [100, 100, 100],
                     "price_change_pct": 2.0,
+                    "market_change_pct": 0.2,
+                    "sector_change_pct": 0.1,
                 },
             )
 
@@ -242,10 +272,12 @@ class IntradayTradeIntegrationTest(unittest.TestCase):
                 now=self.now, buy_capacity_quantity=100,
                 trade_date="2026-10-20",
                 volume_inputs={
-                    "stock_volume_ratio": 1.5,
+                    "stock_volume_ratio": 0.8,
                     "market_turnover": 130,
                     "recent_market_turnovers": [100, 100, 100],
                     "price_change_pct": 2.0,
+                    "market_change_pct": 0.2,
+                    "sector_change_pct": 0.1,
                 },
             )
 

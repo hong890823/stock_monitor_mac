@@ -10,6 +10,7 @@
 
 注意「OBV 近 N 日净变化为正」只说明区间资金总体流向，**不等于** OBV 跟上了最新股价高点，
 所以这里对照的是两个阶段高低点当日的 OBV 值，数字可直接在行情软件里逐点核对。
+窗口内 OBV 恒定（如 volume 列缺失被填 0）时无量能信息，直接判 NEUTRAL，不判背离。
 
 参数全部集中在下方常量；只做本地标量计算，不依赖 pandas / 网络 / UI，方便单测。
 """
@@ -237,6 +238,22 @@ def evaluate(
 
     obv = compute_obv(closes, volumes)
     start = max(0, n - LOOKBACK)
+
+    # ── 量能无变化（窗口内 OBV 恒定）：不判背离 ──
+    # 历史缺 volume 列被填 0 时 OBV 恒 0，此时「本轮 OBV 峰值不高于前期」只是
+    # 没有量能信息，不能当成顶/底背离的证据（否则股价创新高就误报顶背离）。
+    # 注意与「OBV 有真实变化但恰好两段峰/谷值相等」的正常情况区分：
+    # 后者不触发本短路，仍按原逻辑判定。
+    obv_window = obv[start:]
+    if len(obv_window) < 2 or min(obv_window) == max(obv_window):
+        return ObvDivergence(
+            state=DivergenceState.NEUTRAL,
+            score_delta=0,
+            reason="量能无变化，不判背离 —— 窗口内 OBV 恒定，量能数据无信息量",
+            meaning="OBV 由成交量驱动；量能无变化时顶/底背离的对照前提不成立",
+            short="量价背离：量能无变化，不判背离",
+            method=_method_text(),
+        )
 
     now_high = float(highs[-1])
     now_low = float(lows[-1])

@@ -6,12 +6,14 @@ import math
 
 from capital_flow import flow_direction, is_fresh
 from continuation_hold_policy import format_continuation_hold_info
+from entry_review import STRATEGY_VERSION
 from entry_structure import compute_entry_input, evaluate
 from intraday_divergence_policy import BREACH_TOLERANCE
 from intraday_tactics import limit_pct_for_board
 from observation_pool import completed_bars
 from strong_continuation_policy import format_strong_risk
 from volume_ratio import VolumeRatio
+from selection_entry_policy import entry_timing_blocker
 
 
 def is_entry_session(now):
@@ -149,6 +151,14 @@ class ObservationEntryTracker:
                 volume_ratio=volume_ratio, benchmark_ok=market_live["price"] >= market_ma20,
             )
             entry = evaluate(entry_input)
+            if record.get('strategy') in {'LEADER', 'LIMIT_UP_CONTINUATION'} or 'strong' in record.get('sources', []):
+                ma5 = (sum(bar['close'] for bar in history[-4:]) + live['price']) / 5
+                blocker = entry_timing_blocker(
+                    live['price'], ma5, strong_state=record.get('strong_state'),
+                    confirmed_pullback=entry.can_buy and entry.state.name == 'PULLBACK_M20',
+                )
+                if blocker:
+                    raise ValueError(blocker)
             if not entry.can_buy or entry.trend_weak:
                 raise ValueError("当前回踩未站稳或入场结构不成立")
         except (ValueError, TypeError, KeyError, AttributeError, ZeroDivisionError):
@@ -202,7 +212,7 @@ class ObservationEntryTracker:
                       f"失效参考{entry.stop_price:.2f}；跌回{support_kind}下方需重新判断")
         return {"code": code, "date": date, "at": now.isoformat(timespec="seconds"),
                 "name": record["name"], "sources": list(record.get("sources", [])),
-                "strategy_version": "observation-pullback-v3-normal-divergence",
+                "strategy_version": STRATEGY_VERSION,
                 "evidence": {
                     "estimated_limit_price": float(estimated_limit),
                     "limit_buffer_pct": float(self.LIMIT_BUFFER * 100),

@@ -8,6 +8,7 @@
 """
 import sys
 import os
+import unittest
 from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -20,6 +21,19 @@ def snap(code, name, pct, ts):
         code=code, name=name, price=1000 + pct, change_pct=pct,
         volume=10.0, timestamp=ts,
     )
+
+
+class MergedHeadlineTests(unittest.TestCase):
+    def test_same_level_headline_uses_worst_index(self):
+        """同级别两条时，标题跌幅/名称必须取更惨的那只。"""
+        engine = MarketAlertEngine()
+        start = datetime(2026, 10, 8, 13, 20)
+        engine.update(snap('sh000001', '上证指数', -1.25, start))
+        engine.update(snap('sz399001', '深证成指', -2.40, start))
+        merged = engine.flush_alerts()
+        self.assertIsNotNone(merged)
+        self.assertLessEqual(merged.change_pct, -2.4)
+        self.assertIn('深证', merged.index_name)
 
 
 def run_sequence(engine, code, name, pcts, start):

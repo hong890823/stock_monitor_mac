@@ -24,7 +24,6 @@ from deep_loss_policy import (
     suggested_add_quantity,
 )
 from market_environment import (
-    STRONG_TURNOVER_YI,
     MarketEnvironmentStatus,
     evaluate_market_environment,
 )
@@ -59,13 +58,15 @@ class IntradaySignal:
     title: str
     body: str
     notification_body: str = ""
+    t_rebuy_anchor: float = 0.0
+    t_trigger_pct: float = 0.0
+    advice: dict = field(default_factory=dict)
 
 
 # ── 常量 ─────────────────────────────────────────────────────────────────────
 
 T_RATIO            = 0.3      # 做T阈值 = 板块涨跌停幅度 × 0.3
 T_PART             = 1 / 3    # 建议减出仓位比例
-STRONG_MARKET_PCT  = 0.0      # 大盘至少不跌
 STRONG_SECTOR_PCT  = 0.0      # 所属板块至少不跌
 LOT                = 100      # 一手
 BREAK_TOLERANCE    = 0.005    # 跌破支撑容差
@@ -74,10 +75,40 @@ EXIT_NEAR_PCT      = 0.02     # 反弹至压力附近的容差（深套红灯的
 COOLDOWN_SECONDS   = 600      # 10分钟冷却
 MAX_SIGNALS_PER_DAY = 8       # 每只股票每日最多8次
 SHARED_PUSH_MAX_PER_DAY = 8   # 每只股票每日「可操作」提醒合计上限（风险提醒不占）
-INITIAL_ENTRY_PCT  = 30       # 初始仓位百分比（突破且未持仓时）
 VALID_BREAK_PCT    = 0.02     # 有效跌破 M20 的幅度容差
 VALID_BREAK_DAYS   = 2        # 有效跌破 M20 需连续跌破的交易日数
 BIAS_FAR_PCT       = 0.08     # 乖离过大阈值（高于 M20 超过该比例提示做T）
+ATR_T_THRESHOLD_MULTIPLIER = 1.5
+ATR_THRESHOLD_MIN_SCALE = 0.5
+ATR_THRESHOLD_MAX_SCALE = 1.5
+ATR_PULLBACK_BAND_MULTIPLIER = 0.75
+ATR_PULLBACK_BAND_MIN = 0.01
+ATR_PULLBACK_BAND_MAX = 0.03
+
+
+def _atr_pct_value(atr_pct):
+    try:
+        value = float(atr_pct)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 and value == value else None
+
+
+def _atr_adjusted_t_threshold(limit_pct, atr_pct):
+    """冲高/回踩触发幅度，ATR缺失时严格回退旧板块阈值。"""
+    base = float(limit_pct) * T_RATIO
+    atr = _atr_pct_value(atr_pct)
+    if atr is None:
+        return base
+    return min(base * ATR_THRESHOLD_MAX_SCALE, max(base * ATR_THRESHOLD_MIN_SCALE, atr * ATR_T_THRESHOLD_MULTIPLIER))
+
+
+def _atr_adjusted_pullback_band(atr_pct):
+    """支撑附近回踩带，ATR缺失时回退旧的2%。"""
+    atr = _atr_pct_value(atr_pct)
+    if atr is None:
+        return PULLBACK_TOLERANCE
+    return min(ATR_PULLBACK_BAND_MAX, max(ATR_PULLBACK_BAND_MIN, atr * ATR_PULLBACK_BAND_MULTIPLIER / 100))
 
 
 def _share_hint(shares: float) -> str:
@@ -190,6 +221,9 @@ class IntradayTactics:
         IntradaySignalType.TREND_WEAK,    # 趋势转弱：不等同于立即清仓，先确认再提醒
         IntradaySignalType.RECLAIM_SUPPORT,  # 站回支撑：补仓窗口不紧急，确认站稳再提
         IntradaySignalType.EXIT_WINDOW,      # 反弹至压力：离场窗口同样两轮确认
+        # 等待类（权限/趋势阻断的观察事实）：条件稳定两轮再播报，与
+        # 「非风险类信号默认2轮」的文档口径一致（此前落入底部立即触发分支）
+        IntradaySignalType.TRADE_WAIT,
     }
 
     # 风险提醒永远发送、不占共享预算；预算只挡机会类提示（做T / 站回 / 离场窗口等）。
@@ -234,7 +268,8 @@ class IntradayTactics:
         cost: float = 0.0,
         atr_pct: float | None = None,
         total_capital: float = 0.0,
-        available_capital: float = 0.0,
+        # None = 未填（未知，不拿未知数据卡数量）；显式 0 = 真实无现金
+        available_capital: float | None = None,
         initial_entry_pct: float = 5.0,
         max_position_pct: float = 20.0,
         fundamental_health=None,
@@ -277,22 +312,24 @@ class IntradayTactics:
 
         expanded = volume_ratio is not None and volume_ratio >= 1.3
         holding = quantity > 0
-        t_threshold = limit_pct * T_RATIO
+        t_threshold = _atr_adjusted_t_threshold(limit_pct, atr_pct)
+        pullback_band = _atr_adjusted_pullback_band(atr_pct)
         deep = is_deep_loss(cost, price, atr_pct)
         high_price = str(price_location or "").upper() == "HIGH"
         non_deep_known = floating_pnl_pct(cost, price) is not None and not deep
         high_exit_risk = holding and high_price and non_deep_known and trend_weak
         red = getattr(fundamental_health, "level", None) == "ALERT"
 
+        # 口径统一：贴近压力一律以压力位为分母、含等号（压力位是参照物），
+        # 与 1b「反弹至压力」窗口的 abs(price-resistance)/resistance<=EXIT_NEAR_PCT 一致。
         near_resistance = (
-            resistance > 0 and abs(price - resistance) / price < 0.02
+            resistance > 0 and abs(price - resistance) / resistance <= pullback_band
         )
 
         # ── M20 上下文（可选） ──
         ma20_rising = None
         if ma20 is not None and ma20_prev is not None and ma20 > 0 and ma20_prev > 0:
             ma20_rising = ma20 > ma20_prev * (1 + 0.001)
-        near_ma20 = ma20 is not None and ma20 > 0 and abs(price - ma20) / ma20 <= PULLBACK_TOLERANCE
         # 有效跌破 M20：单日跌破 2%，或连续 2 日收在下方
         ma20_broken = False
         if ma20 is not None and ma20 > 0:
@@ -391,7 +428,7 @@ class IntradayTactics:
             holding
             and broken_support
             and support > 0
-            and support <= price <= support * (1 + PULLBACK_TOLERANCE)
+            and support <= price <= support * (1 + pullback_band)
         ):
             blocker = _opportunity_blocker(
                 trade_permissions, trend, high_position, "reentry"
@@ -456,18 +493,29 @@ class IntradayTactics:
             )
 
         if high_exit_risk:
+            # 无支撑参照位（support<=0）时不打印支撑数值，避免「跌破支撑0.00」。
+            tail_note = (
+                f"不等反抽确认；若选择留底仓，跌破支撑{support:.2f}后继续离场。"
+                if support > 0
+                else "不等反抽确认；若选择留底仓，跌破关键位后继续离场。"
+            )
+            notification_text = (
+                f"支撑{support:.2f}｜分批清仓，不等反抽"
+                if support > 0
+                else "分批清仓，不等反抽"
+            )
             return IntradaySignal(
                 signal_type=IntradaySignalType.EXIT_RISK,
                 title=f"🔴 {name} 高位离场风险",
                 body=(
                     f"现价{price:.2f}，股价处20日高位且非深套，趋势已走坏。"
                     "建议准备清仓；确认跌破支撑后清仓离场，执行可分批，"
-                    f"不等反抽确认；若选择留底仓，跌破支撑{support:.2f}后继续离场。"
+                    + tail_note
                 ),
-                notification_body=f"支撑{support:.2f}｜分批清仓，不等反抽",
+                notification_body=notification_text,
             )
 
-        # 1b. 趋势转弱观察（有效跌破 M20，不等同于立即清仓）
+        # 1c. 趋势转弱观察（有效跌破 M20，不等同于立即清仓）
         if holding and ma20_broken:
             if broken_support and reclaimed_support:
                 body = (
@@ -496,10 +544,10 @@ class IntradayTactics:
                 notification_body=notification_body,
             )
 
-        # 2. 放量突破（仅作观察，非买入依据）
+        # 2. 放量突破（仅持仓观察；非持仓不发送该提醒，只保留回踩上行 M20 买点）
         # 回测（2022-07~2026-08，三个独立宇宙）显示突破信号跑输无条件买入，
         # 且放量阈值越高越差，故不提示买入仓位；M20 下行时更不可靠。
-        if resistance > 0 and price > resistance and expanded:
+        if holding and resistance > 0 and price > resistance and expanded:
             major_trend = str(
                 _enum_value(_mapping_value(trend, "major_trend", "")) or ""
             )
@@ -521,23 +569,10 @@ class IntradayTactics:
                     ),
                     notification_body=f"{label}｜仅观察，不追涨",
                 )
-            blocker = _opportunity_blocker(
-                trade_permissions, trend, high_position, "buy"
-            )
-            if blocker and not holding:
-                return IntradaySignal(
-                    signal_type=IntradaySignalType.TRADE_WAIT,
-                    title=f"🔎 {name} 突破条件待确认",
-                    body=f"{blocker}；突破仅记录为观察事实，不执行买入。",
-                    notification_body=blocker,
-                )
             body = f"现价{price:.2f} 突破压力{resistance:.2f}，量比{volume_ratio:.1f}"
             if ma20_rising is False:
                 body += "；且 M20 仍在下行，突破可靠性不足"
-            if holding:
-                body += "。可继续持有观察，不追高"
-            else:
-                body += "。仅作观察，非买入依据（回测显示跑输无条件买入）；等回踩上行 M20 更稳妥"
+            body += "。可继续持有观察，不追高"
             return IntradaySignal(
                 signal_type=IntradaySignalType.BREAKOUT,
                 title=f"🔥 {name} 放量突破",
@@ -548,14 +583,13 @@ class IntradayTactics:
                         "仅观察；M20下行"
                         if ma20_rising is False
                         else "持有观察，不追高"
-                        if holding
-                        else "仅观察，等回踩M20"
                     )
                 ),
             )
 
         # 3. 冲高做T（乖离过大时也要提示）
-        bias_far = ma20 is not None and ma20 > 0 and (price - ma20) / ma20 >= BIAS_FAR_PCT
+        bias_threshold = max(BIAS_FAR_PCT, ((_atr_pct_value(atr_pct) or 0.0) * ATR_T_THRESHOLD_MULTIPLIER / 100))
+        bias_far = ma20 is not None and ma20 > 0 and (price - ma20) / ma20 >= bias_threshold
         if holding and (
             (change_pct >= t_threshold and (expanded or near_resistance))
             or (bias_far and expanded)
@@ -612,14 +646,12 @@ class IntradayTactics:
                     ),
                     notification_body="量能待确认｜暂缓做T",
                 )
-            shares = int(quantity * T_PART / LOT) * LOT
-            share_hint = _share_hint(shares)
             return IntradaySignal(
                 signal_type=IntradaySignalType.T_SELL,
                 title=f"📈 {name} 冲高做T",
                 body=(
-                    f"涨幅{change_pct:+.2f}%，"
-                    f"建议减出约1/3仓位（{share_hint}），回踩后再接回"
+                    f"涨幅{change_pct:+.2f}%（ATR动态阈值{t_threshold:.2f}%），"
+                    "仅记录做T候选；减出股数待分仓、今日可卖数量、同日计划及净收益复核，不直接执行。"
                     + (
                         f"；近5日{recent_change_5d:+.1f}%且站稳M20 {recent_above_ma20_5d}天"
                         if recent_extended and recent_change_5d is not None
@@ -628,8 +660,10 @@ class IntradayTactics:
                     )
                 ),
                 notification_body=(
-                    f"减{share_hint}｜回踩接回"
+                    "做T候选｜分仓与净收益待复核；未成交不接回"
                 ),
+                t_rebuy_anchor=support,
+                t_trigger_pct=t_threshold,
             )
 
         # 4. 回踩接回（持仓）
@@ -637,7 +671,7 @@ class IntradayTactics:
             holding
             and change_pct <= -t_threshold
             and support > 0
-            and support <= price <= support * (1 + PULLBACK_TOLERANCE)
+            and support <= price <= support * (1 + pullback_band)
         ):
             blocker = _opportunity_blocker(
                 trade_permissions, trend, high_position, "reentry"
@@ -670,7 +704,7 @@ class IntradayTactics:
             not holding
             and score >= 2
             and support > 0
-            and support <= price <= support * (1 + PULLBACK_TOLERANCE)
+            and support <= price <= support * (1 + pullback_band)
         ):
             blocker = _opportunity_blocker(
                 trade_permissions, trend, high_position, "buy"
@@ -729,7 +763,10 @@ class IntradayTactics:
             return f"约{add_qty:.0f}股"
         if total_capital <= 0:
             return "未填总资金，不给具体股数"
-        if 0 < available_capital < price * LOT:
+        if available_capital == 0:
+            # 可用资金双义：显式 0 = 真实无现金（未填时为 None，不会走到这）
+            return "可用资金为0，先补资金或减少其他持仓再考虑补仓"
+        if available_capital is not None and 0 < available_capital < price * LOT:
             return "可用资金不足一手，先补资金或减少数量"
         return "数量不足一手（补仓口径本就减半），按整体情况小仓操作"
 
@@ -860,7 +897,8 @@ class IntradayTactics:
         cost: float = 0.0,
         atr_pct: float | None = None,
         total_capital: float = 0.0,
-        available_capital: float = 0.0,
+        # None = 未填（未知，不拿未知数据卡数量）；显式 0 = 真实无现金
+        available_capital: float | None = None,
         initial_entry_pct: float = 5.0,
         max_position_pct: float = 20.0,
         fundamental_health=None,
@@ -936,6 +974,8 @@ class IntradayTactics:
             trend=trend,
             high_position=high_position,
         )
+        # 防御性兜底：未持仓只允许 PULLBACK（回踩上行 M20 买点）。
+        # evaluate 已按文档在 BREAKOUT 等分支加了持仓门槛，这里保留以防新分支遗漏。
         if quantity <= 0 and signal is not None and signal.signal_type != IntradaySignalType.PULLBACK:
             signal = None
 
@@ -951,6 +991,7 @@ class IntradayTactics:
             and confirmation_rounds is not None
             and int(confirmation_rounds) <= 0
         ):
+            # 低置信度抑制发生在确认计数之前，没有已消费的预算需要退还。
             state["triggered"].discard(st)
             state["pending"].pop(st, None)
             return None
@@ -1033,7 +1074,7 @@ class IntradayTactics:
                     # 还需要更多轮次
                     return None
 
-        # 其他情况（不应到达）
+        # 其余信号（EXIT_RISK 风险类，一轮立即触发；NEXT_DAY_REVIEW 不经过本入口）
         state["triggered"].add(st)
         state["last_signal_time"][st] = now
         state["daily_count"][st] = state["daily_count"].get(st, 0) + 1
@@ -1053,3 +1094,26 @@ class IntradayTactics:
             state["shared_count"] = 0
             state["broken_support"] = False
             state["reclaimed_support"] = False
+
+    def release_signal(self, code: str, signal_type) -> None:
+        """通知投递失败时退还本次信号消费的计数/触发标记。
+
+        ``check_signal`` 在生成信号时就会写入 triggered/daily_count；
+        若随后 macOS 通知三通道全部失败，不退还的话该信号当天不会再提醒。
+        """
+        try:
+            st = (
+                signal_type if isinstance(signal_type, IntradaySignalType)
+                else IntradaySignalType(str(signal_type))
+            )
+        except (TypeError, ValueError):
+            return
+        state = self._state.get(code)
+        if not state:
+            return
+        state["triggered"].discard(st)
+        state["last_signal_time"].pop(st, None)
+        if state["daily_count"].get(st, 0) > 0:
+            state["daily_count"][st] -= 1
+        if st not in self.RISK_SIGNALS and state.get("shared_count", 0) > 0:
+            state["shared_count"] -= 1

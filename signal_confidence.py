@@ -4,11 +4,18 @@
 
 通过记录历史数据，动态调整信号的确认策略。
 
-核心指标：
+核心指标（注意 2 与 4 是两个不同维度的口径）：
 1. 条件稳定性：信号条件持续了多少个tick
-2. 价格动量：价格是否在信号方向上稳定移动
+2. 价格动量（条件持续口径）：价格是否朝「使信号条件继续成立」的方向移动，
+   例如 T_BUY「回踩接回」的条件是价格回落到支撑附近——价格继续回落时条件仍在
+   延续，动量得分高；这与该信号触发后是否赚钱无关
 3. 量能一致性：量比是否持续在阈值以上/下
-4. 历史成功率：该股票类似信号的历史表现
+4. 历史成功率（触发后结果口径）：该股票类似信号触发后的实际涨跌表现，
+   由 signal_success_direction 定义「涨/跌算成功」
+
+口径说明：动量按「条件是否延续」打分，成功率按「触发后结果」打分，两者对同一
+走势可能给出相反评价（如 T_BUY 触发后阴跌：条件持续口径下动量拿满，触发后
+结果口径下记为失败），这是设计使然，不是矛盾。
 """
 
 from __future__ import annotations
@@ -20,14 +27,31 @@ from intraday_tactics import IntradaySignalType
 
 # ── 配置 ─────────────────────────────────────────────────────────────────────
 
-# 每个tick间隔（秒）
-TICK_INTERVAL = 15
-
 # 信号条件历史记录长度（最多保留最近N个tick）
-MAX_HISTORY_TICKS = 120  # 30分钟
+# 注意：record_tick 实际按 10 秒节流，120 tick ≈ 20 分钟
+MAX_HISTORY_TICKS = 120  # 约20分钟（按10秒/tick计）
 
 # 置信度阈值（低于此值的信号不触发）
 CONFIDENCE_THRESHOLD = 0.3
+
+# 量能方向口径：与 intraday_tactics 的放量阈值（1.3）和 T_BUY 回踩缩量
+# 口径（≤1.0）一致
+VOLUME_EXPAND_THRESHOLD = 1.3
+VOLUME_SHRINK_THRESHOLD = 1.0
+
+# 量能评分按信号方向取口径：条件依赖放量的信号统计放量占比，依赖缩量
+# 回踩的信号统计缩量占比；其余信号无量能要求，沿用波动一致性
+_VOLUME_EXPAND_SIGNALS = {
+    IntradaySignalType.BREAKOUT,
+    IntradaySignalType.T_SELL,
+    IntradaySignalType.T_HOLD,
+    IntradaySignalType.T_HOLD_LEADER,
+    IntradaySignalType.T_HOLD_CAUTION,
+}
+_VOLUME_SHRINK_SIGNALS = {
+    IntradaySignalType.T_BUY,
+    IntradaySignalType.PULLBACK,
+}
 
 # 确认轮数映射（置信度 → 需要的确认轮数）
 # 置信度越高，需要的确认轮数越少
@@ -76,6 +100,11 @@ class SignalConfidence:
         self._signal_records: Dict[str, List[SignalRecord]] = {}
         # code -> 上次记录时间
         self._last_record_time: Dict[str, float] = {}
+
+    def reset_daily(self) -> None:
+        """跨交易日清理 tick 历史；信号触发记录保留，用于长期成功率评估。"""
+        self._history.clear()
+        self._last_record_time.clear()
 
     def record_tick(
         self,
@@ -134,7 +163,7 @@ class SignalConfidence:
         momentum_score = self._calculate_momentum(history, signal_type, current_price)
 
         # 3. 量能一致性评分（权重：0.2）
-        volume_score = self._calculate_volume_consistency(history)
+        volume_score = self._calculate_volume_consistency(history, signal_type)
 
         # 4. 历史信号成功率（权重：0.1）
         history_score = self._calculate_historical_success(code, signal_type)
@@ -189,8 +218,8 @@ class SignalConfidence:
         if len(history) < 2:
             return 0.5
 
-        # 获取最近的条件状态
-        recent = history[-20:]  # 最近20个tick（5分钟）
+        # 获取最近的条件状态（record_tick 按 10 秒节流，20 tick ≈ 3.3 分钟）
+        recent = history[-20:]  # 最近20个tick（约3分钟）
         signal_key = signal_type.value
 
         # 统计条件满足的比例
@@ -209,15 +238,24 @@ class SignalConfidence:
         signal_type: IntradaySignalType,
         current_price: float,
     ) -> float:
-        """计算价格动量。
+        """计算价格动量（条件持续口径，非触发后结果口径）。
 
-        价格在信号方向上稳定移动，动量评分高。
+        价格朝「使信号条件继续成立」的方向移动时动量评分高：
+        - T_SELL（冲高做T）/ T_HOLD*（强势延续观察）/ BREAKOUT（放量突破）
+          的条件依赖上涨趋势延续 → 价格上涨时加分；
+        - T_BUY（回踩接回）/ PULLBACK（回踩支撑）/ BREAK_SUPPORT（跌破支撑）
+          的条件依赖价格回落/走弱延续 → 价格下跌时加分。
+
+        注意：这与 signal_success_direction 的「触发后结果口径」是两个维度。
+        例如 T_BUY 触发后价格阴跌——条件持续口径下动量得满分（回踩条件仍在
+        延续），触发后结果口径下记为失败（买进去没涨）。两者对同一走势的
+        相反评价属正常，动量只衡量「条件是否还在延续」。
         """
         if len(history) < 4:
             return 0.5
 
-        # 获取最近的价格变化
-        recent_prices = [s.price for s in history[-12:]]  # 最近3分钟
+        # 获取最近的价格变化（record_tick 按 10 秒节流，12 tick ≈ 2 分钟）
+        recent_prices = [s.price for s in history[-12:]]  # 最近12个tick（约2分钟）
         if len(recent_prices) < 2:
             return 0.5
 
@@ -234,11 +272,13 @@ class SignalConfidence:
             IntradaySignalType.T_HOLD_LEADER,
             IntradaySignalType.T_HOLD_CAUTION,
         ]:
-            # 买入/卖出信号：价格上涨趋势
+            # 条件依赖上涨延续的信号（T_SELL 等冲高、T_HOLD* 等强势延续、BREAKOUT 突破确认）：
+            # 价格仍处上涨趋势 → 条件在延续，动量加分
             positive_changes = sum(1 for c in price_changes if c > 0)
             momentum = positive_changes / len(price_changes)
         elif signal_type in [IntradaySignalType.BREAK_SUPPORT, IntradaySignalType.T_BUY, IntradaySignalType.PULLBACK]:
-            # 卖出/买入信号：价格下跌趋势
+            # 条件依赖回落/走弱延续的信号（BREAK_SUPPORT 破位确认、T_BUY/PULLBACK 等回踩低吸）：
+            # 价格仍在回落 → 条件在延续，动量加分（不代表触发后买入会赚钱，见 docstring 口径说明）
             negative_changes = sum(1 for c in price_changes if c < 0)
             momentum = negative_changes / len(price_changes)
         else:
@@ -249,21 +289,35 @@ class SignalConfidence:
     def _calculate_volume_consistency(
         self,
         history: List[TickSnapshot],
+        signal_type: IntradaySignalType,
     ) -> float:
-        """计算量能一致性。
+        """计算量能一致性（按信号对量能的方向要求取口径）。
 
-        量比持续在阈值以上/下，一致性高。
+        条件依赖放量的信号（突破/冲高类）看近窗量比达标（≥1.3）的占比，
+        依赖缩量回踩的信号（T_BUY/PULLBACK）看量比回落（≤1.0）的占比。
+        此前用变异系数打分时量比稳定地低也会得满分——无量假突破的置信度
+        被虚高、确认轮数被砍。无量能要求的信号沿用波动一致性（不横跳即一致）。
         """
         if len(history) < 4:
             return 0.5
 
-        recent = history[-12:]  # 最近3分钟
+        recent = history[-12:]  # 最近12个tick（按10秒节流约2分钟）
         volumes = [s.volume_ratio for s in recent if s.volume_ratio is not None]
-
         if not volumes:
             return 0.5
 
-        # 计算量比的标准差（越小越一致）
+        if signal_type in _VOLUME_EXPAND_SIGNALS:
+            met_count = sum(
+                1 for v in volumes if v >= VOLUME_EXPAND_THRESHOLD
+            )
+            return met_count / len(volumes)
+        if signal_type in _VOLUME_SHRINK_SIGNALS:
+            met_count = sum(
+                1 for v in volumes if v <= VOLUME_SHRINK_THRESHOLD
+            )
+            return met_count / len(volumes)
+
+        # 无量能方向要求的信号：量比波动越小越一致
         mean_volume = sum(volumes) / len(volumes)
         if mean_volume <= 0:
             return 0.5
@@ -282,9 +336,10 @@ class SignalConfidence:
         code: str,
         signal_type: IntradaySignalType,
     ) -> float:
-        """计算历史信号成功率。
+        """计算历史信号成功率（触发后结果口径）。
 
-        基于过去信号触发后的价格变化评估。
+        基于过去信号触发后的价格变化评估：价格朝 signal_success_direction
+        定义的方向走算成功。与 _calculate_momentum 的「条件持续口径」不同。
         """
         records = self._signal_records.get(code, [])
         if not records:
@@ -397,7 +452,12 @@ class SignalConfidence:
 
 
 def signal_success_direction(signal_type) -> Optional[int]:
-    """Return the price direction that makes a directional signal successful."""
+    """Return the price direction that makes a directional signal successful.
+
+    触发后结果口径：信号触发后价格朝该方向走才算成功（如 T_BUY 触发后上涨 +1、
+    T_SELL 触发后下跌 -1）。与 _calculate_momentum 的「条件持续口径」是两个
+    不同的维度，同一走势下两者可能给出相反评价。
+    """
     value = _signal_type_value(signal_type)
     if value in {
         IntradaySignalType.BREAKOUT.value,

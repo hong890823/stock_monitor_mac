@@ -109,7 +109,10 @@ class DockAttentionTests(unittest.TestCase):
                         NSInformationalRequest=2,
                     ),
                 }):
-            sent = subject._notify('盘中提醒', '现价 14.03', '跌破支撑', level='info')
+            sent = subject._notify(
+                '盘中提醒', '现价 14.03', '跌破支撑', level='info',
+                allow_after_hours=True,
+            )
 
         self.assertTrue(sent)
         self.assertEqual(app.attention_requests, [(0, 2)])

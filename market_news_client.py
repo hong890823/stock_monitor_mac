@@ -25,6 +25,14 @@ SINA_URL = (
     "https://feed.mix.sina.com.cn/api/roll/get"
     "?pageid=153&lid=2516&k=&num=50&page=1"
 )
+WALLSTREETCN_IMPORTANT_URL = (
+    "https://api-one.wallstcn.com/apiv1/content/lives?"
+    "channel=global-channel&limit=50&score=2"
+)
+WALLSTREETCN_HEADERS = {
+    "Referer": "https://wallstreetcn.com/live/global",
+    "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36",
+}
 TECH_FEED_SOURCES = (
     ("TECHMEME", "Techmeme", "https://techmeme.com/feed.xml"),
     ("INFOQ", "InfoQ", "https://www.infoq.com/feed/"),
@@ -46,6 +54,16 @@ class NewsItem:
     fetch_channel: str
     url: Optional[str] = None
     raw_category: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ImportantNews:
+    """华尔街见闻 score=2 快讯，保留展示和本地匹配所需的原始边界。"""
+    news_id: str
+    title: str
+    published_at: datetime
+    url: Optional[str]
+    channels: tuple[str, ...]
 
 
 Fetcher = Callable[..., str]
@@ -196,6 +214,68 @@ def parse_sina(text: str) -> list[NewsItem]:
     )
 
 
+def parse_wallstreetcn_important(text: str) -> list[ImportantNews]:
+    """解析华尔街见闻全局频道的 score=2 重要快讯。
+
+    查询参数不足以防止服务端日后静默返回全部内容，因此这里逐条二次校验。
+    """
+    payload = _json_payload(text)
+    try:
+        success = int(payload.get("code")) == 20000
+    except (AttributeError, TypeError, ValueError):
+        success = False
+    if not success:
+        message = payload.get("message") if isinstance(payload, Mapping) else None
+        raise ValueError(f"华尔街见闻快讯返回失败：{message or '未知错误'}")
+
+    items: list[ImportantNews] = []
+    for row in _first_array(payload, ("data.items",)):
+        if str(row.get("score") or "").strip() != "2":
+            continue
+        fallback = re.sub(r"\s+", " ", str(row.get("content_text") or "")).strip()
+        title = str(row.get("title") or "").strip()
+        if not title:
+            title = str(row.get("highlight_title") or "").strip()
+        if not title:
+            title = fallback[:220]
+        published_at = _parse_timestamp(row.get("display_time"))
+        if not title or published_at is None:
+            continue
+        raw_channels = row.get("channels")
+        channels = tuple(
+            str(channel).strip()
+            for channel in raw_channels
+            if str(channel).strip()
+        ) if isinstance(raw_channels, list) else ()
+        items.append(ImportantNews(
+            news_id=str(row.get("id") or "").strip(),
+            title=re.sub(r"\s+", " ", title),
+            published_at=published_at,
+            url=_normalize_url(row.get("uri")),
+            channels=channels,
+        ))
+    return sorted(items, key=lambda item: item.published_at, reverse=True)
+
+
+def wallstreetcn_news_items(items: Sequence[ImportantNews]) -> list[NewsItem]:
+    """转为今日要闻的通用新闻项，保留渠道标签作分类和溯源辅助。"""
+    return [
+        NewsItem(
+            title=item.title,
+            published_at=item.published_at,
+            publisher_source="华尔街见闻",
+            fetch_channel="WALLSTREETCN",
+            url=item.url,
+            raw_category="；".join(item.channels) or None,
+        )
+        for item in items
+    ]
+
+
+def parse_wallstreetcn(text: str) -> list[NewsItem]:
+    return wallstreetcn_news_items(parse_wallstreetcn_important(text))
+
+
 def _local_name(tag: Any) -> str:
     return str(tag or "").rsplit("}", 1)[-1]
 
@@ -278,6 +358,16 @@ def _default_fetcher(url: str, **kwargs: Any) -> str:
     return response.text
 
 
+def fetch_wallstreetcn_important(
+    *, fetcher: Optional[Fetcher] = None,
+) -> list[ImportantNews]:
+    """单独拉取一次 score=2 快讯，供 AI 和持仓复盘使用。"""
+    active_fetcher = fetcher or _default_fetcher
+    return parse_wallstreetcn_important(
+        active_fetcher(WALLSTREETCN_IMPORTANT_URL, headers=WALLSTREETCN_HEADERS)
+    )
+
+
 def fetch_today(
     now: Optional[datetime] = None,
     *,
@@ -295,6 +385,11 @@ def fetch_today(
             SINA_URL,
             {"Referer": "https://finance.sina.com.cn/"},
             parse_sina,
+        ),
+        (
+            WALLSTREETCN_IMPORTANT_URL,
+            WALLSTREETCN_HEADERS,
+            parse_wallstreetcn,
         ),
     ]
     sources.extend(

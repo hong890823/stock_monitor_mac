@@ -30,6 +30,7 @@ import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from indicator_refresh import IndicatorRefreshScheduler
 from indicator_sort import order_relaxed_hits, order_strict_hits
+from indicator_screen_policy import relaxed_signal, strict_signal
 from limit_up_acceleration import evaluate_limit_up_acceleration
 from limit_up_policy import LimitCandidatePolicy
 from continuation_hold_policy import (
@@ -52,22 +53,39 @@ from sector_leaders import (
 )
 from limit_seal_events import SealEventTracker, SealTick
 from limit_pool_client import fetch_pools
-from intraday_ignition import IgnitionSample, IgnitionTracker
+from selection_timing_service import SelectionTimingMixin
+from intraday_ignition import (
+    IgnitionSample,
+    IgnitionTracker,
+    is_ignition_detection_time,
+    session_elapsed_seconds,
+)
 from alert_repeat_guard import AlertRepeatGuard
+from alert_history import AlertHistoryStore
+from t_round_trip import estimate_t_round_trip
 from five_one_three import (
     FiveOneThreeStage,
     inspect as inspect_five_one_three,
     order_five_one_three_hits,
 )
-from portfolio_analysis import evaluate_position, format_portfolio_report
+from portfolio_analysis import (
+    evaluate_position,
+    format_portfolio_report,
+    release_intraday_signal,
+    reset_intraday_daily_state,
+)
 from portfolio_addition import assess_holding, select_addition_candidate
 from portfolio_addition_service import PortfolioAdditionService
 from portfolio_addition_store import PortfolioAdditionStore
+from portfolio_opportunity_service import PortfolioOpportunityMixin
+from portfolio_focus import portfolio_opportunity_fingerprint
 from portfolio_daily_report import (
     FINALIZE_MINUTE,
     FINALIZE_RETRY_SECONDS,
     atr_pct_of,
+    apply_account_pnl,
     build_overview,
+    compute_account_pnl,
     compute_pnl,
     decide_report_mode,
     format_daily_report,
@@ -78,12 +96,16 @@ from portfolio_daily_report import (
 from deep_loss_policy import suggested_add_quantity
 from news_impact import NewsImpactService
 from intraday_bars import build_timeframe_evidence, fetch_intraday_bars
+from portfolio_priority import decision_for_result, number as priority_number
 from daily_risk_context import DailyRiskContextCache
+from daily_advice import DailyAdviceStore
+from position_allocation import PositionAllocationStore, allocate_position, recommend_position_allocation
 from intraday_volume_context import build_intraday_volume_context
 from intraday_trade_policy import (
     DecisionAction,
     PositionEligibility,
     evaluate_trade_action,
+    ordinary_sell_quantity,
 )
 from trade_action_guard import (
     action_kind_for_signal,
@@ -98,6 +120,7 @@ from market_cycle_state import MarketCycleStateStore
 from menu_item_utils import replace_menu_item_title
 from menu_bar_window import (
     MenuBarFallbackWindow,
+    ScrollableInputDialog,
     build_summary,
     build_watchlist_quotes,
     native_menu_root,
@@ -108,6 +131,7 @@ from stock_analysis import analyze_history, format_report
 from strong_continuation_policy import (
     StrongContinuationInput,
     assess_strong_continuation,
+    breakout_reference_from_closes,
 )
 from trade_calculator import (
     calculate_trade,
@@ -123,9 +147,6 @@ from intraday_tactics import (
     IntradayTactics,
     IntradaySignal,
     IntradaySignalType,
-    STRONG_MARKET_PCT,
-    STRONG_SECTOR_PCT,
-    STRONG_TURNOVER_YI,
     limit_pct_for_board,
 )
 from market_environment import MarketEnvironmentStatus, evaluate_market_environment
@@ -142,7 +163,7 @@ from candidate_evidence import build_candidate_evidence, build_sector_strength_d
 from sector_strength_history import SectorStrengthHistoryStore
 from quote_clock import parse_quote_clock
 from observation_ui import build_observation_view, decorate_stock, prioritize_stocks, indicator_color
-from selection_menu import build_selection_sections
+from selection_menu import build_near_buy_rows, build_selection_page
 from market_news_client import fetch_today
 from news_digest_policy import select_headlines
 from today_headlines import (
@@ -165,6 +186,7 @@ from capital_flow import (
     flow_confirmation_state,
     flow_direction,
 )
+from intraday_fund_flow import FundFlowWindowTracker
 warnings.filterwarnings("ignore")
 
 
@@ -286,7 +308,7 @@ def calc_kdj(high, low, close, n=9, m1=3, m2=3):
     return k, d, j
 
 
-class StockMenuBar(rumps.App):
+class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
     _SUMMARY_TIMEOUT = 90  # 盘面总结总超时（秒）
 
     def __init__(self):
@@ -303,6 +325,12 @@ class StockMenuBar(rumps.App):
         self.log_dir = os.path.dirname(os.path.abspath(__file__))
         self.crash_log = os.path.join(self.log_dir, "crash.log")
         self.debug_log = os.path.join(self.log_dir, "debug.log")
+        self.alert_history_file = os.path.join(self.log_dir, "alert_history.json")
+        self.alert_history_report_file = os.path.join(self.log_dir, "_alert_history.txt")
+        self._alert_history_store = AlertHistoryStore(self.alert_history_file)
+        self._daily_advice_store = DailyAdviceStore(
+            os.path.join(self.log_dir, "daily_advice_state.json")
+        )
         self.config_file = os.path.join(self.log_dir, "watchlist.json")
         self.portfolio_file = os.path.join(self.log_dir, "portfolio.json")
         self.portfolio_analysis_file = os.path.join(
@@ -447,6 +475,7 @@ class StockMenuBar(rumps.App):
         self._observation_entry_histories = {}
         self._observation_entry_benchmark = []
         self._observation_entry_last_error = None
+        self._init_selection_timing()
         self._init_entry_review()
         self.indicator_results_stale = False
         self.indicator_results_stale_at = None
@@ -505,14 +534,26 @@ class StockMenuBar(rumps.App):
         self._technical_analysis_lock = threading.Lock()
         self._technical_analysis_menu_item = None
         self.portfolio = self._load_portfolio()
+        self._position_allocation_store = PositionAllocationStore(
+            os.path.join(self.log_dir, "position_allocations.json")
+        )
+        if self._position_allocation_store.load_error:
+            self.log(self._position_allocation_store.load_error, "WARNING")
         self.trade_ledger_file = os.path.join(self.log_dir, "trade_ledger.json")
+        self.trade_log_file = os.path.join(self.log_dir, "_trade_log.txt")
         try:
             self._trade_ledger = TradeLedger(self.trade_ledger_file)
             self._trade_ledger.sync_legacy_positions(self.portfolio.get("positions", []))
+            self._trade_ledger_available = True
         except ValueError as error:
             self._trade_ledger = TradeLedger()
+            self._trade_ledger_available = False
             self._trade_ledger_error = str(error)
-            self.log(f"交易批次账本暂不可用: {error}", "WARNING")
+            self.log(
+                f"交易批次账本暂不可用: {error}；已暂停交易记录与持仓同步，"
+                "请先修复或备份 trade_ledger.json",
+                "ERROR",
+            )
         self._intraday_bar_fetcher = fetch_intraday_bars
         self._portfolio_analysis_lock = threading.Lock()
         self._last_portfolio_analysis_slot = self._load_portfolio_state()
@@ -520,6 +561,12 @@ class StockMenuBar(rumps.App):
             "recommendation": None,
             "evaluations": (),
         }
+        self._opportunity_feature_enabled = True
+        self._opportunity_lock = threading.Lock()
+        self._opportunity_next_at = None
+        self._holding_focus_plan = {}
+        self._holding_opportunity_lines = []
+        self._etf_support_snapshot = {}
         self.addition_service = PortfolioAdditionService(
             history_fetcher=self.get_stock_analysis_history,
             store=PortfolioAdditionStore(self.portfolio_addition_cache_file),
@@ -548,6 +595,7 @@ class StockMenuBar(rumps.App):
         self._capital_flow_cache = FlowCache(max_age_seconds=150)
         self._capital_flow_stock_tracker = FlowDirectionTracker(required_count=2)
         self._capital_flow_sector_tracker = FlowDirectionTracker(required_count=2)
+        self._intraday_flow_tracker = FundFlowWindowTracker()
         self._capital_flow_lock = threading.Lock()
         self._capital_flow_refresh_lock = threading.Lock()
         self._capital_flow_refreshing = False
@@ -603,8 +651,11 @@ class StockMenuBar(rumps.App):
         self._market_overview_menu_item = rumps.MenuItem(
             "📊 市场概览", callback=None
         )
+        self._market_overview_menu_item.add(
+            rumps.MenuItem("⏳ 加载指数…", callback=None)
+        )
         self._watchlist_menu_item = rumps.MenuItem(
-            "📈 监控股票", callback=None
+            "👀 监控", callback=None
         )
         self._today_headlines_menu_item = rumps.MenuItem(
             "📰 今日要闻", callback=self.show_today_headlines
@@ -630,13 +681,13 @@ class StockMenuBar(rumps.App):
         self._ai_menu_item = rumps.MenuItem(
             "🤖 AI 分析", callback=self.show_ai_analysis
         )
-        # 「📦 持仓信息」：父项是容器，点了不触发 callback（带子菜单的 NSMenuItem
+        # 「📦 持仓」：父项是容器，点了不触发 callback（带子菜单的 NSMenuItem
         # 行为，项目里 ⚙️ 持仓设置 同款 callback=None）。打开全文挂在第一个子项上。
         self._portfolio_info_menu_item = rumps.MenuItem(
-            "📦 持仓信息", callback=None
+            "📦 持仓", callback=None
         )
         self._portfolio_info_menu_item.add(
-            rumps.MenuItem("📄 打开完整报告", callback=self.show_daily_report)
+            rumps.MenuItem("📋 查看持仓复盘", callback=self.show_daily_report)
         )
         self._portfolio_settings_menu_item = rumps.MenuItem(
             PORTFOLIO_SETTINGS_TITLE, callback=None
@@ -651,11 +702,21 @@ class StockMenuBar(rumps.App):
             "✏️ 修改数量/成本", callback=None
         )
         self._portfolio_settings_menu_item.add(self._portfolio_update_menu_item)
+        self._portfolio_allocation_menu_item = rumps.MenuItem(
+            "🧩 底仓/滚动仓设置", callback=None
+        )
+        self._portfolio_settings_menu_item.add(self._portfolio_allocation_menu_item)
         self._portfolio_settings_menu_item.add(
             rumps.MenuItem("💰 设置总资金", callback=self.show_portfolio_capital_settings)
         )
         self._portfolio_settings_menu_item.add(
+            rumps.MenuItem('💵 设置可用资金', callback=self.show_portfolio_available_capital_settings)
+        )
+        self._portfolio_settings_menu_item.add(
             rumps.MenuItem("🧾 交易记录（T+1）", callback=self.show_trade_ledger)
+        )
+        self._portfolio_settings_menu_item.add(
+            rumps.MenuItem("📒 交易日志", callback=self.show_trade_log)
         )
         self._refresh_portfolio_update_menu()
         self._trade_calculator_menu_item = rumps.MenuItem(
@@ -668,39 +729,52 @@ class StockMenuBar(rumps.App):
         self._sector_leader_menu_item = rumps.MenuItem("📊 板块龙头", callback=None)
         self._refresh_sector_leader_menu()
 
-        # 设置菜单
+        # 设置菜单：提醒历史和测试入口属于同一域，不占一级菜单。
         self._settings_menu = rumps.MenuItem(SETTINGS_TITLE, callback=None)
         self._settings_menu.add(
+            rumps.MenuItem("⚙️ 配置信息", callback=self.show_settings)
+        )
+        self._notification_menu_item = rumps.MenuItem("🔔 通知与提醒", callback=None)
+        self._notification_menu_item.add(
+            rumps.MenuItem("📋 提醒记录", callback=self.show_alert_history)
+        )
+        self._notification_menu_item.add(
             rumps.MenuItem("🔔 测试通知", callback=self.test_notification)
         )
-        self._settings_menu.add(
+        self._notification_menu_item.add(
             rumps.MenuItem("📊 测试盘中信号", callback=self.test_intraday_signals)
         )
+        self._settings_menu.add(self._notification_menu_item)
+
+        # 一级菜单分组：只把实时摘要留在顶部，其余入口按场景收进分组，
+        # 避免二十多个菜单项平铺后把下拉菜单撑得又长又宽。
+        self._sector_group_menu = rumps.MenuItem("🔥 行情", callback=None)
+        self._sector_group_menu.add(self.top_sector_menu)
+        self._sector_group_menu.add(self.bottom_sector_menu)
+        self._sector_group_menu.add(self.concept_menu)
+        self._sector_group_menu.add(self.limit_menu)
+
+        self._analysis_group_menu = rumps.MenuItem("🔎 分析", callback=None)
+        self._analysis_group_menu.add(self._technical_analysis_menu_item)
+        self._analysis_group_menu.add(self._fundamentals_menu_item)
+        self._analysis_group_menu.add(self._global_menu_item)
+        self._analysis_group_menu.add(self._ai_menu_item)
+
+        self._report_group_menu = rumps.MenuItem("📋 报告", callback=None)
+        self._report_group_menu.add(self._summary_menu_item)
+        self._report_group_menu.add(self._today_headlines_menu_item)
 
         # 创建菜单
         self.menu = order_main_menu({
             "market": self._market_overview_menu_item,
             "watchlist": self._watchlist_menu_item,
-            "top_sector": self.top_sector_menu,
-            "bottom_sector": self.bottom_sector_menu,
-            "concept": self.concept_menu,
-            "limit": self.limit_menu,
             "selection": self.selection_menu,
-            "technical": self._technical_analysis_menu_item,
-            "fundamentals": self._fundamentals_menu_item,
-            "global": self._global_menu_item,
-            "ai": self._ai_menu_item,
+            "analysis_group": self._analysis_group_menu,
             "portfolio_info": self._portfolio_info_menu_item,
-            "portfolio_settings": self._portfolio_settings_menu_item,
-            "sector_leaders": self._sector_leader_menu_item,
-            "trade_calculator": self._trade_calculator_menu_item,
-            "target_cost": self._target_cost_menu_item,
-            "summary": self._summary_menu_item,
-            "headlines": self._today_headlines_menu_item,
+            "sector_group": self._sector_group_menu,
+            "report_group": self._report_group_menu,
             "settings": self._settings_menu,
-            "add": rumps.MenuItem("➕ 添加股票", callback=self.add_stock_dialog),
-            "remove": rumps.MenuItem("➖ 删除股票", callback=self.delete_stock_dialog),
-            "refresh": rumps.MenuItem("🔄 立即刷新", callback=self.refresh_now),
+            "refresh": rumps.MenuItem("🔄 刷新", callback=self.refresh_now),
             "quit": rumps.MenuItem("❌ 退出", callback=self.quit_app),
         })
 
@@ -785,6 +859,18 @@ class StockMenuBar(rumps.App):
         except (TypeError, ValueError):
             return default
 
+    def _optional_capital(self, key, default=None):
+        """可用资金双义：None/无效 → None（未填=未知，不拿它卡数量）；
+        显式数值（含 0）→ 该数值，0 表示真实无现金。"""
+        value = (self.portfolio or {}).get(key, default)
+        if value is None:
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+
     @staticmethod
     def _format_price(price):
         """价格显示：百元以上取整，以下保留两位。"""
@@ -851,17 +937,48 @@ class StockMenuBar(rumps.App):
             pass
 
     def load_watchlist(self):
-        """从文件加载股票列表"""
+        """从文件加载股票列表；逐条校验，避免一条坏记录拖垮整个刷新链路。"""
+        if not os.path.exists(self.config_file):
+            self.log("使用默认股票列表", "INFO")
+            return self.default_watchlist.copy()
         try:
-            if os.path.exists(self.config_file):
-                with open(self.config_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(data, list) and len(data) > 0:
-                        self.log(f"从配置文件加载 {len(data)} 只股票", "INFO")
-                        return data
-        except Exception as e:
-            self.log(f"加载配置文件失败: {e}", "ERROR")
-        # 使用默认列表
+            with open(self.config_file, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if not isinstance(data, list):
+                raise ValueError("watchlist.json 顶层必须是列表")
+            valid = []
+            skipped = 0
+            for item in data:
+                if not isinstance(item, dict):
+                    skipped += 1
+                    continue
+                code = str(item.get("code") or "").strip().lower()
+                if not re.fullmatch(r"(?:sh|sz|bj)\d{6}", code):
+                    skipped += 1
+                    continue
+                normalized = dict(item)
+                normalized["code"] = code
+                normalized["name"] = str(item.get("name") or code).strip() or code
+                normalized["show_in_bar"] = bool(item.get("show_in_bar", True))
+                valid.append(normalized)
+            if skipped:
+                self.log(
+                    f"watchlist.json 有 {skipped} 条无效记录已跳过，保留 {len(valid)} 条",
+                    "WARNING",
+                )
+            if not valid:
+                # 显式空列表/全部无效：尊重用户清空，不再悄悄复活默认股票。
+                self.log("watchlist.json 没有有效股票，按空列表启动", "WARNING")
+            else:
+                self.log(f"从配置文件加载 {len(valid)} 只股票", "INFO")
+            return valid
+        except Exception as error:
+            backup = f"{self.config_file}.bak"
+            try:
+                os.replace(self.config_file, backup)
+                self.log(f"watchlist.json 损坏，已备份到 {backup}: {error}", "ERROR")
+            except OSError:
+                self.log(f"加载配置文件失败: {error}", "ERROR")
         self.log("使用默认股票列表", "INFO")
         return self.default_watchlist.copy()
 
@@ -884,8 +1001,10 @@ class StockMenuBar(rumps.App):
                 os.fsync(handle.fileno())
             os.replace(temp_path, self.config_file)
             self.log(f"股票列表已保存，共 {len(self.watchlist)} 只", "INFO")
+            return True
         except Exception as e:
             self.log(f"保存配置文件失败: {e}", "ERROR")
+            return False
         finally:
             if temp_path and os.path.exists(temp_path):
                 try:
@@ -940,6 +1059,13 @@ class StockMenuBar(rumps.App):
                         low_price = float(parts[5]) if parts[5] else price
                         volume = float(parts[8]) if parts[8] else 0    # 成交量（股）
                         turnover = float(parts[9]) if parts[9] else 0  # 成交额（元）
+                        if price <= 0 or prev_close <= 0:
+                            # 停牌/异常报文不能按 0 元展示成 -100%；宁可显示等待行情。
+                            self.log(
+                                f"{code} 报价无效（price={price}, prev_close={prev_close}），跳过",
+                                "WARNING",
+                            )
+                            return None
                         return {
                             'name': parts[0],
                             'price': price,
@@ -991,7 +1117,7 @@ class StockMenuBar(rumps.App):
                             code = parts[2]
                             # 从 parts[3] 获取正确的市场前缀
                             market_code = parts[3] if len(parts[3]) >= 8 else ""
-                            if market_code.startswith(('sh', 'sz')):
+                            if market_code.startswith(('sh', 'sz', 'bj')):
                                 full_code = market_code[:2] + code
                             else:
                                 # 备用方案：根据type判断
@@ -1510,6 +1636,26 @@ class StockMenuBar(rumps.App):
             result.append(row)
         return result
 
+    def _limit_pool_matches_today(self, stocks, at):
+        """抽查池内个股行情日期，防止东财返回上一交易日池却标成今天。"""
+        if at.date() != datetime.now().date():
+            # 历史时间的回放/测试不做实时抽查。
+            return True
+        today = at.strftime("%Y-%m-%d")
+        for stock in (stocks or [])[:3]:
+            code = str(stock.get("code") or "")
+            if not code:
+                continue
+            try:
+                quote = self.get_stock_data(code)
+            except Exception:
+                continue
+            quote_date = str((quote or {}).get("date") or "")[:10]
+            if quote_date:
+                return quote_date == today
+        # 抽查不到行情时不额外拒绝，保留原有“东财日期字段”校验。
+        return True
+
     def get_limit_stocks(self, at=None):
         """获取涨跌停个股，东财涨跌停池优先，失败时回退新浪扫描
         失败或结果为0时保留上次有效数据
@@ -1519,11 +1665,20 @@ class StockMenuBar(rumps.App):
             limit_up, limit_down, source = [], [], "EASTMONEY_LIMIT_POOL"
             try:
                 pools = fetch_pools(at)
+                if pools.get('quote_date', at.date().isoformat()) != at.date().isoformat():
+                    raise ValueError('涨跌停池日期过期')
                 limit_up = list(pools.get("up") or [])
                 limit_down = list(pools.get("down") or [])
                 if not limit_up and not limit_down:
                     raise ValueError("东财涨跌停池为空")
+                if not self._limit_pool_matches_today(limit_up, at):
+                    raise ValueError("涨跌停池个股行情日期不是今天")
             except Exception as error:
+                fallback_at = getattr(self, '_limit_fallback_next_at', None)
+                if fallback_at and at < fallback_at:
+                    self.log(f'涨跌停池失败，新浪回退冷却中，保留缓存：{error}', 'WARNING')
+                    return self._limit_stocks
+                self._limit_fallback_next_at = at + timedelta(minutes=15)
                 source = "SINA_SCAN"
                 self.log(f"东财涨跌停池失败，回退新浪扫描：{error}", "WARNING")
 
@@ -1536,6 +1691,8 @@ class StockMenuBar(rumps.App):
                         except Exception:
                             continue
                         for s in stocks:
+                            if s.get('date') != at.date().isoformat():
+                                continue
                             name = s['name']
                             if 'ST' in name or '退' in name or 'N ' in name:
                                 continue
@@ -1550,6 +1707,7 @@ class StockMenuBar(rumps.App):
                 return self._limit_stocks
 
             for stock in limit_up + limit_down:
+                stock['quote_date'] = at.date().isoformat()
                 change_pct = stock.get("change_pct", stock.get("pct"))
                 stock["change_pct"] = self._safe_float(change_pct, 0.0)
                 stock["pct"] = stock["change_pct"]
@@ -1576,6 +1734,7 @@ class StockMenuBar(rumps.App):
                 'up_boards': dict(sorted(up_boards.items(), key=lambda x: len(x[1]), reverse=True)),
                 'down_boards': dict(sorted(down_boards.items(), key=lambda x: len(x[1]), reverse=True)),
                 'source': source,
+                'quote_date': at.date().isoformat(),
             }
             self._limit_stocks = result
             self._limit_stocks_at = at
@@ -1587,18 +1746,27 @@ class StockMenuBar(rumps.App):
             self.log(f"获取涨跌停数据失败: {e}，保留上次结果", "ERROR")
             return self._limit_stocks
 
-    def _limit_observation_hits(self):
+    def _limit_observation_hits(self, at=None):
+        at = at or datetime.now()
         limit_stocks = getattr(self, "_limit_stocks", {}) or {}
+        snapshot_at = getattr(self, '_limit_stocks_at', None)
+        pool_date = limit_stocks.get('quote_date') or (snapshot_at.date().isoformat() if snapshot_at else None)
+        if pool_date != at.date().isoformat():
+            return []
         return self._observation_hits(
             [], [], [], [],
-            limit_stocks.get("up", []),
+            [dict(stock, quote_date=pool_date) for stock in limit_stocks.get("up", [])],
         )
 
     def _schedule_limit_observation_review(self, at=None):
-        hits = self._limit_observation_hits()
+        hits = self._limit_observation_hits(at)
         if not hits:
             return
+        refresh_lock = getattr(self, '_observation_refresh_lock', None)
+        if refresh_lock is not None and refresh_lock.locked():
+            return
         key = (
+            (at or datetime.now()).date().isoformat(),
             self._limit_stocks.get("source"),
             tuple(
                 (
@@ -1664,7 +1832,6 @@ class StockMenuBar(rumps.App):
     def generate_market_summary(self):
         """生成盘面总结报告（按模板格式）。"""
         today = datetime.now()
-        date_str = today.strftime('%-m.%-d')
         R = []
 
         sh = self.stock_data.get('sh000001')
@@ -1680,6 +1847,18 @@ class StockMenuBar(rumps.App):
         t1.join(timeout=30); t2.join(timeout=30)
         concept = concept_result[0] or {'sectors': [], 'rising': 0, 'falling': 0}
         klines = kline_result[0] or []
+
+        # 复盘标题与“数据截至”必须用行情数据的交易日：零点后生成的报告
+        # 标题写当前日期会把上一交易日的数据错标成今天（如 00:53 生成
+        # “10.27 复盘”实际内容全是 10.26 的）
+        data_date_str = str((sh or {}).get('date') or '')[:10]
+        if not data_date_str and klines:
+            data_date_str = str(klines[-1].get('day') or klines[-1].get('date') or '')[:10]
+        try:
+            data_date = datetime.strptime(data_date_str, '%Y-%m-%d')
+        except (ValueError, TypeError):
+            data_date = today
+        date_str = data_date.strftime('%-m.%-d')
         # 日线接口可能未含当日K线，并入实时行情后再算区间/支撑压力，
         # 否则会把已跌破的旧低点写成“下方支撑/多头防线”
         bars = merge_live_bar(klines, sh)[-5:] if sh else list(klines)
@@ -1809,7 +1988,17 @@ class StockMenuBar(rumps.App):
             R.append(f'环境判断：{environment.label}。{environment.summary()}。')
             R.append(f'行情节奏：{cycle_text}')
         elif sh:
+            # 深成指/创业板行情暂缺时不能只剩一行沪指——宽度/环境/节奏
+            # 数据都是现成的，照常输出
             R.append(f'沪指{sh["change_pct"]:+.2f}%。')
+            R.append(
+                f'{_breadth_sentence("行业板块", sec_rising, sec_falling, sec_flat)}；'
+                f'{_breadth_sentence("概念板块", con_rising, con_falling, con_flat)}。'
+            )
+            R.append(f'环境判断：{environment.label}。{environment.summary()}。')
+            R.append(f'行情节奏：{cycle_text}')
+            if market_turnover_lines:
+                R.append(f'量能：{"；".join(market_turnover_lines)}。')
         else:
             R.append('指数数据暂未获取。')
         R.append('')
@@ -1835,10 +2024,10 @@ class StockMenuBar(rumps.App):
         if self.sector_data and self.sector_data.get('bottom'):
             rows = []
             for s in self.sector_data['bottom'][:8]:
-                vol_str = f'成交{s["volume"]/1e8:.0f}亿' if s.get('volume') else ''
-                desc = vol_str
-                rows.append([s['name'], f'{s["change"]:+.2f}%', desc])
-            R.append(self._make_table(['板块', '跌幅', '说明'], rows))
+                # 与涨表同列头：第三列就是成交额，不再叫“说明”
+                volume_text = f'成交{s["volume"]/1e8:.0f}亿' if s.get('volume') else '成交额暂缺'
+                rows.append([s['name'], f'{s["change"]:+.2f}%', volume_text])
+            R.append(self._make_table(['板块', '跌幅', '成交额'], rows))
         else:
             R.append('（当前没有检测到下跌行业板块）')
         if concept.get('sectors'):
@@ -2086,7 +2275,15 @@ class StockMenuBar(rumps.App):
         if con_total > 0:
             R.append(f'- 市场宽度：概念上涨占比{con_rising / con_total * 100:.0f}%')
         R.append('')
-        R.append(f'--- 数据截至 {today.strftime("%Y-%m-%d %H:%M")}，仅供参考 ---')
+        generated_at = today.strftime("%Y-%m-%d %H:%M")
+        if data_date.date() == today.date():
+            R.append(f'--- 数据截至 {generated_at}，仅供参考 ---')
+        else:
+            # 零点后生成：明确区分“数据交易日”与“生成时刻”，避免误读
+            R.append(
+                f'--- 数据日期 {data_date.strftime("%Y-%m-%d")}（{date_str} 复盘），'
+                f'生成于 {generated_at}，仅供参考 ---'
+            )
 
         return '\n'.join(R)
 
@@ -2138,13 +2335,31 @@ class StockMenuBar(rumps.App):
             self._summary_timer = None
 
     @staticmethod
-    def _is_market_open():
-        """判断A股是否在交易时段（9:30-11:30, 13:00-15:00）"""
-        now = datetime.now()
+    def _stale_quote_suffix(data, at=None):
+        """旧行情标题后缀；无日期时不加，避免影响正常快照。"""
+        quote_date = str((data or {}).get("date") or "")[:10]
+        if not quote_date:
+            return ""
+        now = at or datetime.now()
+        return "收盘" if quote_date != now.strftime("%Y-%m-%d") else ""
+
+    def _quotes_are_for_today(self, at=None):
+        """行情日期是否为今天；工作日节假日没有官方日历，用行情日期兜底。"""
+        quote = (getattr(self, "stock_data", {}) or {}).get("sh000001") or {}
+        quote_date = str(quote.get("date") or "")[:10]
+        if not quote_date:
+            return True
+        now = at or datetime.now()
+        return quote_date == now.strftime("%Y-%m-%d")
+
+    @staticmethod
+    def _is_market_open(at=None):
+        """判断A股是否在交易时段（9:30-11:30, 13:00-15:00）。"""
+        now = at or datetime.now()
         if now.weekday() >= 5:
             return False
         t = now.hour * 60 + now.minute
-        return (570 <= t <= 690) or (780 <= t <= 900)
+        return (570 <= t < 690) or (780 <= t < 900)
 
     @staticmethod
     def _trading_minutes_elapsed():
@@ -2217,21 +2432,30 @@ class StockMenuBar(rumps.App):
 
     def _refresh_market_turnover(self):
         """刷新沪深市场总成交额，不受自选股列表影响。"""
+        today = datetime.now().strftime("%Y-%m-%d")
+        fresh = {}
         for code in ("sh000001", "sz399001"):
             data = self.stock_data.get(code)
             if data is None or code == "sz399001":
                 data = self.get_stock_data(code)
-            if data:
-                self.market_turnover_data[code] = data
+            quote_date = str((data or {}).get("date") or "")[:10]
+            if not data or quote_date != today:
+                # 工作日节假日/盘前会拿到上一交易日快照；混日求和会把
+                # 上一交易日全天额记成“今天 09:45 累计”，预估全部失真。
+                self.market_turnover_data.pop(code, None)
+                continue
+            self.market_turnover_data[code] = data
+            fresh[code] = data
 
-        today = datetime.now().strftime("%Y-%m-%d")
+        if len(fresh) < 2:
+            return
         if self.market_turnover["date"] != today:
             self.market_turnover["previous"] = self._load_previous_market_turnover()
             self.market_turnover["date"] = today
 
         total = sum(
             data.get("turnover", 0)
-            for data in self.market_turnover_data.values()
+            for data in fresh.values()
         )
         if total > 0:
             self.market_turnover["today"] = total
@@ -2294,14 +2518,18 @@ class StockMenuBar(rumps.App):
 
         # 没有 TurnoverTracker 同期数据时，只显示当前成交额，不做错误对比
         # （盘中累计 vs 昨天全天的对比毫无意义；收盘后可以比较全天）
-        if self._trading_minutes_elapsed() >= 240:
+        elapsed_minutes = self._trading_minutes_elapsed()
+        # elapsed==0 覆盖“零点后至开盘前/周末/节假日”：此时 today 是上一
+        # 交易日的全天数，应做全天对比——否则跨零点生成的报告会误报
+        # “昨日同期数据暂缺”，而同一时刻的持仓报告却给出了全天对比
+        if elapsed_minutes >= 240 or elapsed_minutes == 0:
             previous = self._safe_float(self.market_turnover.get("previous"), 0.0)
             if previous > 0:
                 delta = current - previous
                 delta_pct = delta / previous * 100
                 return [
                     f"市场总成交  {current / 1e8:,.0f}亿",
-                    f"较昨日全天 {delta / 1e8:+,.0f}亿 ({delta_pct:+.1f}%)",
+                    f"较上一交易日全天 {delta / 1e8:+,.0f}亿 ({delta_pct:+.1f}%)",
                 ]
         predicted, elapsed_pct = self._predict_daily_turnover(current)
         today_line = f"市场总成交  {current / 1e8:,.0f}亿"
@@ -2330,39 +2558,113 @@ class StockMenuBar(rumps.App):
         previous = self._safe_float(self.market_turnover.get("previous"), 0.0)
         return previous > 0 and current >= previous * threshold
 
+    def _turnover_header_metrics(self):
+        """返回成交额头部所需的 (当前, 差量, 差量%, 预估全天)，单位亿元。"""
+        current_yuan = self._safe_float(self.market_turnover.get("today"), 0.0)
+        current = current_yuan / 1e8 if current_yuan > 0 else 0.0
+        delta = None
+        delta_pct = None
+        predicted = None
+        snapshot = getattr(self, "_turnover_snapshot", None)
+
+        if snapshot is not None:
+            snapshot_current = self._safe_float(getattr(snapshot, "today", 0.0))
+            if snapshot_current > 0:
+                current = snapshot_current
+            previous = self._safe_float(
+                getattr(snapshot, "previous_same_time", 0.0)
+            )
+            if previous > 0:
+                delta = current - previous
+                delta_pct = delta / previous * 100
+            slot_minute = int(getattr(snapshot, "slot_minute", 0) or 0)
+            predicted_full = self._safe_float(
+                getattr(snapshot, "predicted_full_day", 0.0)
+            )
+            if slot_minute >= 240:
+                predicted = current if current > 0 else None
+            elif predicted_full > 0:
+                predicted = predicted_full
+        elif current > 0:
+            previous_yuan = self._safe_float(
+                self.market_turnover.get("previous"), 0.0
+            )
+            previous = previous_yuan / 1e8 if previous_yuan > 0 else 0.0
+            elapsed = self._trading_minutes_elapsed()
+            if previous > 0 and (elapsed >= 240 or elapsed == 0):
+                delta = current - previous
+                delta_pct = delta / previous * 100
+
+        if predicted is None and current_yuan > 0:
+            predicted_yuan, elapsed_pct = self._predict_daily_turnover(current_yuan)
+            if predicted_yuan and elapsed_pct:
+                predicted = predicted_yuan / 1e8
+        return current, delta, delta_pct, predicted
+
     def _format_market_overview_title(self, index_items):
-        """生成市场概览父菜单的一行紧凑摘要。"""
+        """一级菜单头部：双创指数 + 当前成交额、差量、预估全天。"""
         parts = []
+        dual_items = []
+        for item in index_items:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("code") or "?")
+            code = str(item.get("code") or "")
+            if code in ("sz399006", "sh000688") or "创业" in name or "科创" in name:
+                dual_items.append(item)
+        if not dual_items:
+            dual_items = [
+                item
+                for item in index_items
+                if isinstance(item, dict)
+                and "上证" not in str(item.get("name") or "")
+            ][:2]
+
+        for item in dual_items:
+            name = item.get("name") or item.get("code") or "?"
+            pct = self._safe_float(item.get("pct"))
+            parts.append(
+                f"{name}{self._format_price(item.get('price'))}{pct:+.1f}%"
+            )
+
+        current, delta, delta_pct, predicted = self._turnover_header_metrics()
+        if current > 0:
+            parts.append(f"成交{current:,.0f}亿")
+        if delta is not None and delta_pct is not None:
+            parts.append(f"差量{delta:+,.0f}亿({delta_pct:+.1f}%)")
+        if predicted and predicted > 0:
+            parts.append(f"预估{predicted:,.0f}亿")
+        return "📊 " + "｜".join(parts) if parts else "📊 双创指数"
+
+    def _market_overview_detail_lines(self, index_items):
+        """市场概览子菜单：双创指数行情 + 成交额对比（上证放通知栏）。"""
+        lines = []
         for item in index_items:
             if not isinstance(item, dict):
                 continue
             name = item.get("name") or item.get("code") or "?"
+            if str(item.get("code") or "") == "sh000001" or "上证" in str(name):
+                continue
             pct = self._safe_float(item.get("pct"))
-            parts.append(f"{name}{self._format_price(item.get('price'))}{pct:+.1f}%")
+            lines.append(
+                f"{name}  {self._format_price(item.get('price'))}  {pct:+.2f}%"
+            )
+        if not lines:
+            lines.append("暂无指数行情")
+        lines.append(None)
+        lines.extend(str(line) for line in self._market_turnover_lines())
+        return lines
 
-        current = self._safe_float(self.market_turnover.get("today"), 0.0)
-        if current > 0:
-            parts.append(f"总{current / 1e8:,.0f}亿")
-            # 优先使用 TurnoverTracker 同期对比
-            if self._turnover_snapshot and self._turnover_snapshot.previous_same_time:
-                # _turnover_snapshot 的数据已经是亿元，不需要再除 1e8
-                delta = self._turnover_snapshot.today - self._turnover_snapshot.previous_same_time
-                delta_pct = delta / self._turnover_snapshot.previous_same_time * 100
-                parts.append(f"昨同期{delta:+,.0f}亿({delta_pct:+.1f}%)")
-                # 全天预估
-                predicted = self._turnover_snapshot.predicted_full_day
-                if predicted and predicted > 0 and self._turnover_snapshot.slot_minute < 240:
-                    parts.append(f"预估{predicted:,.0f}亿")
-            elif self._trading_minutes_elapsed() >= 240:
-                previous = self._safe_float(self.market_turnover.get("previous"), 0.0)
-                if previous > 0:
-                    delta = current - previous
-                    parts.append(
-                        f"昨全天{delta / 1e8:+,.0f}亿"
-                        f"({delta / previous * 100:+.1f}%)"
-                    )
-            # 盘中没有同期数据时不比较昨天全天，避免口径混用
-        return " ".join(parts) if parts else "市场概览"
+    def _refresh_market_overview_menu(self, index_items):
+        """刷新市场概览子菜单，保持一级菜单标题简短。"""
+        self._market_overview_menu_item.clear()
+        for line in self._market_overview_detail_lines(index_items):
+            if line is None:
+                self._market_overview_menu_item.add(rumps.separator)
+            else:
+                self._market_overview_menu_item.add(
+                    rumps.MenuItem(line, callback=None)
+                )
 
     def _predict_daily_turnover(self, current_turnover):
         """根据当前成交额和已过交易时间占比，预估全天成交额
@@ -2479,7 +2781,7 @@ class StockMenuBar(rumps.App):
 
         def _notify_main(fn):
             self.log(f"_notify_main 调度回调: {fn.__name__ if hasattr(fn, '__name__') else 'lambda'}", "INFO")
-            rumps.Timer(lambda t: fn(t), 0.001).start()
+            self._run_on_main_once(lambda: fn(None), tag='summary-callback')
 
         try:
             # 如果缓存为空（刚启动），先主动获取基础数据
@@ -2561,14 +2863,16 @@ class StockMenuBar(rumps.App):
 
     def _on_summary_cancelled(self, timer):
         """主线程：盘面总结被用户取消"""
-        timer.stop()
+        if timer is not None:
+            timer.stop()
         self._stop_summary_timer()
         replace_menu_item_title(self._summary_menu_item, "📋 盘面总结")
         self.log("盘面总结生成已取消", "INFO")
 
     def _on_summary_timeout(self, timer):
         """主线程：盘面总结生成超时"""
-        timer.stop()
+        if timer is not None:
+            timer.stop()
         self._stop_summary_timer()
         self._summary_cancel.set()  # 通知后台线程尽快退出
         replace_menu_item_title(self._summary_menu_item, "📋 盘面总结")
@@ -2828,11 +3132,18 @@ class StockMenuBar(rumps.App):
                         }
                         for _, bar_row in hist_df.iterrows()
                     ]
+                    # 只排除“尚未收盘”的当日 K 线；夜间深扫/收盘后当日 K 线已完整，
+                    # 再按日期排除会让 513 确认形态系统性晚一个交易日。
+                    scan_now = datetime.now()
+                    exclude_today = (
+                        scan_now.strftime("%Y-%m-%d")
+                        if scan_now.weekday() < 5 and scan_now.hour < 15 else None
+                    )
                     inspection = inspect_five_one_three(
                         code=code,
                         name=name,
                         bars=five_bars,
-                        today=datetime.now().strftime("%Y-%m-%d"),
+                        today=exclude_today,
                         current_price=float(close.iloc[-1]),
                     )
                     strong_candidate = self._strong_candidate_from_bars(
@@ -2853,72 +3164,33 @@ class StockMenuBar(rumps.App):
                     k, d, _ = calc_kdj(high, low, close)
 
                     latest_dif = dif.iloc[-1]
-                    latest_dea = dea.iloc[-1]
                     latest_rsi = rsi.iloc[-1]
                     latest_k = k.iloc[-1]
                     latest_d = d.iloc[-1]
                     latest_price = close.iloc[-1]
-                    previous_dif = dif.iloc[-2]
-                    previous_dea = dea.iloc[-2]
-                    previous_k = k.iloc[-2]
-                    previous_d = d.iloc[-2]
-                    latest_macd_hist = latest_dif - latest_dea
-                    previous_macd_hist = previous_dif - previous_dea
+                    ma5 = close.rolling(5).mean()
+                    window = hist_df.tail(60)
+                    gain60_pct = None
+                    range_position = None
+                    if len(window) >= 60 and window['close'].iloc[0] > 0:
+                        gain60_pct = (
+                            window['close'].iloc[-1] / window['close'].iloc[0] - 1
+                        ) * 100
+                        span = window['high'].max() - window['low'].min()
+                        if span > 0:
+                            range_position = (
+                                window['close'].iloc[-1] - window['low'].min()
+                            ) / span
 
-                    strict_macd_ok = (
-                        previous_dif <= previous_dea
-                        and latest_dif > latest_dea
-                        and latest_dif > 0
-                        and latest_dea > 0
+                    strict = strict_signal(
+                        dif=dif, dea=dea, rsi=rsi, k=k, d=d,
+                        close=close, ma5=ma5,
                     )
-                    strict_rsi_ok = pd.notna(latest_rsi) and latest_rsi < 30
-                    strict_kdj_ok = (
-                        previous_k <= previous_d
-                        and latest_k > latest_d
-                        and pd.notna(latest_k)
-                        and pd.notna(latest_d)
-                        and latest_k < 30
-                    )
-                    # 宽松MACD：低位反转信号（满足任一子条件）
-                    # 条件A：柱体由负转零轴（强反转信号）
-                    macd_cross_zero = (
-                        previous_macd_hist < 0 and latest_macd_hist >= 0
-                    )
-                    # 条件B：柱体仍在负值区但持续收窄 + DIF向上（早期反转信号）
-                    macd_narrow_rising = (
-                        latest_macd_hist < 0
-                        and latest_macd_hist > previous_macd_hist
-                        and latest_dif > previous_dif
-                    )
-                    # 条件C：柱体在零轴上方持续放大（多头动能增强）
-                    macd_expand_positive = (
-                        latest_macd_hist > 0
-                        and latest_macd_hist > previous_macd_hist
-                    )
-                    relaxed_macd_ok = (
-                        pd.notna(latest_macd_hist)
-                        and pd.notna(previous_macd_hist)
-                        and (macd_cross_zero or macd_narrow_rising or macd_expand_positive)
-                    )
-                    # 记录具体触发的MACD信号类型
-                    if macd_cross_zero:
-                        macd_detail = "柱体转正"
-                    elif macd_narrow_rising:
-                        macd_detail = "柱体收窄+DIF↑"
-                    elif macd_expand_positive:
-                        macd_detail = "柱体放大"
-                    else:
-                        macd_detail = ""
-
-                    relaxed_rsi_ok = pd.notna(latest_rsi) and latest_rsi < 45
-                    relaxed_kdj_ok = (
-                        pd.notna(latest_k)
-                        and pd.notna(latest_d)
-                        and latest_k > latest_d
-                        and latest_k < 50
-                    )
-                    relaxed_score = sum(
-                        (relaxed_macd_ok, relaxed_rsi_ok, relaxed_kdj_ok)
+                    relaxed = relaxed_signal(
+                        dif=dif, dea=dea, rsi=rsi, k=k, d=d,
+                        close=close, ma5=ma5,
+                        gain60_pct=gain60_pct,
+                        range_position=range_position,
                     )
                     stock_result = {
                         'code': code,
@@ -2928,18 +3200,21 @@ class StockMenuBar(rumps.App):
                         'k': latest_k,
                         'd': latest_d,
                         'dif': latest_dif,
-                        'relaxed_score': relaxed_score,
-                        'macd_detail': macd_detail if relaxed_macd_ok else "",
-                        'rsi_ok': relaxed_rsi_ok,
-                        'kdj_ok': relaxed_kdj_ok,
+                        'strict_score': strict.score,
+                        'strict_detail': strict.detail,
+                        'relaxed_score': relaxed.score,
+                        'macd_detail': relaxed.detail,
+                        'rsi_ok': relaxed.rsi_ok,
+                        'kdj_ok': relaxed.kdj_ok,
+                        'close_above_ma5': relaxed.structure_ok,
                         'limit_up_shrink_acceleration': limit_up_acceleration['flagged'],
                         'limit_up_acceleration_tag': limit_up_acceleration['tag'],
                         'limit_up_volume_ratio': limit_up_acceleration['volume_ratio'],
                     }
                     return {
                         'data': stock_result,
-                        'strict': strict_macd_ok and strict_rsi_ok and strict_kdj_ok,
-                        'relaxed': relaxed_score >= 2,
+                        'strict': strict.hit,
+                        'relaxed': relaxed.hit,
                         'five_one_three': inspection['hit'],
                         'strong': strong_candidate,
                         'inspection': inspection,
@@ -3031,6 +3306,12 @@ class StockMenuBar(rumps.App):
         }
 
     @staticmethod
+    def _compact_menu_text(text, limit=76):
+        """macOS 菜单只保留一层决策信息，避免超长标题被系统截断。"""
+        value = str(text or "").replace("\n", " ").strip()
+        return value if len(value) <= limit else value[:limit - 1] + "…"
+
+    @staticmethod
     def _menu_rows(rows, limit=30):
         """菜单命中行上限：行情普涨时可能一次涌入大量「5连阳观察」，只展示前 limit 只。"""
         rows = list(rows)
@@ -3079,9 +3360,9 @@ class StockMenuBar(rumps.App):
                 daemon=True,
             ).start()
 
-    def today_headlines_text(self, detail=False):
+    def today_headlines_text(self, detail=False, now=None):
         state = getattr(self, "_today_headlines_state", TodayHeadlinesState())
-        now = datetime.now()
+        now = now or datetime.now()
         items = state.display_items(now)
         selection = select_headlines(items, now)
         text = format_headlines(selection, state.updated_at, detail=detail)
@@ -3127,27 +3408,22 @@ class StockMenuBar(rumps.App):
         menu_item.add(rumps.MenuItem("🔄 刷新今日要闻", callback=self.refresh_today_headlines_now))
 
     def selection_section_titles(self):
-        """构建选股菜单中的当前晋级状态与今日历史提醒。"""
+        """选股二级页：买点优先，空档时展示候选池状态。"""
+        return self.selection_page().rows
+
+    def selection_page(self):
         observation_pool = getattr(self, "observation_pool", None)
         records = getattr(observation_pool, "records", {}) if observation_pool else {}
-        sections = build_selection_sections(records, datetime.now(), per_group=8)
-        groups = (
-            ("🎯 已晋级 / 买点已确认", sections.promoted, sections.promoted_count),
-            ("🟡 日线候选 / 等待确认", sections.near_entry, sections.near_entry_count),
-            ("⚪ 持续观察", sections.observing, sections.observing_count),
-            ("📋 今日提醒记录", sections.today_alerts, sections.today_alert_count),
-        )
-        titles = []
-        for label, rows, count in groups:
-            suffix = "（历史记录，非当前买点）" if label.startswith("📋") else ""
-            titles.append(f"{label} · {count}只{suffix}")
-            titles.extend(rows)
-            if len(rows) < count:
-                titles.append(f"  …其余 {count - len(rows)} 只，完整名单见完整报告")
-        return titles
+        return build_selection_page(records)
+
+    def selection_near_buy_rows(self):
+        """从观察池筛出最高档及临近档，过滤所有弱信号和风险记录。"""
+        observation_pool = getattr(self, "observation_pool", None)
+        records = getattr(observation_pool, "records", {}) if observation_pool else {}
+        return build_near_buy_rows(records)
 
     def indicator_menu_titles(self):
-        """构建选股菜单中的严格、宽松与 513 原始扫描结果。"""
+        """后台诊断用原始扫描结果；选股二级页不再展示这些档位。"""
         view = build_observation_view(getattr(self, "observation_pool", None), datetime.now())
         titles = [f"状态  ·  {self.indicator_refresh_status()}"]
         limit_up = list((getattr(self, "_limit_stocks", {}) or {}).get("up") or [])
@@ -3156,7 +3432,7 @@ class StockMenuBar(rumps.App):
             limit_at = getattr(self, "_limit_stocks_at", None)
             if limit_at:
                 titles.append(f"  涨停池时间 {limit_at:%m-%d %H:%M}")
-            shown_limit, hidden_limit = self._menu_rows(limit_up, limit=8)
+            shown_limit, hidden_limit = self._menu_rows(limit_up, limit=3)
             for stock in shown_limit:
                 change_pct = stock.get("change_pct", stock.get("pct"))
                 try:
@@ -3185,13 +3461,14 @@ class StockMenuBar(rumps.App):
         else:
             titles.append("暂无涨停板数据")
 
-        titles.append(f"第一档 · 严格策略（{len(self.indicator_data)}只）")
+        titles.append(f"第一档 · 严格低位反转（{len(self.indicator_data)}只）")
         if self.indicator_data:
-            shown_strict, hidden_strict = self._menu_rows(prioritize_stocks(self.indicator_data, view))
+            shown_strict, hidden_strict = self._menu_rows(prioritize_stocks(self.indicator_data, view), limit=3)
             titles.extend(
                 decorate_stock(
                     f"{stock['name']} | {stock['price']:.2f} | "
                     f"RSI {stock['rsi']:.0f} | K {stock['k']:.0f} > D {stock['d']:.0f}"
+                    f" | 低位反转{stock.get('strict_score', 4)}/4"
                     + (f" | {stock['limit_up_acceleration_tag']}"
                        if stock.get('limit_up_acceleration_tag') else ""),
                     stock,
@@ -3204,9 +3481,11 @@ class StockMenuBar(rumps.App):
         else:
             titles.append("暂无符合严格条件的股票")
 
-        titles.append(f"第二档 · 宽松预警（{len(self.relaxed_indicator_data)}只）")
+        titles.append(
+            f"第二档 · 宽松预警（{len(self.relaxed_indicator_data)}只，仅预警不入池）"
+        )
         if self.relaxed_indicator_data:
-            shown_relaxed, hidden_relaxed = self._menu_rows(prioritize_stocks(self.relaxed_indicator_data, view))
+            shown_relaxed, hidden_relaxed = self._menu_rows(prioritize_stocks(self.relaxed_indicator_data, view), limit=3)
             for stock in shown_relaxed:
                 tags = []
                 if stock.get('macd_detail'):
@@ -3229,7 +3508,7 @@ class StockMenuBar(rumps.App):
 
         titles.append(f"513形态（{len(self.five_one_three_data)}只）")
         if self.five_one_three_data:
-            shown_five, hidden_five = self._menu_rows(prioritize_stocks(self.five_one_three_data, view))
+            shown_five, hidden_five = self._menu_rows(prioritize_stocks(self.five_one_three_data, view), limit=3)
             titles.extend(
                 decorate_stock(f"{stock['name']} | {stock['price']:.2f} | "
                                f"{stock['progress']} | {stock['detail']} | 60日{stock['gain60']:+.1f}%", stock, view)
@@ -3240,13 +3519,42 @@ class StockMenuBar(rumps.App):
         else:
             titles.append("暂无符合513形态的股票")
 
+        strong_data = list(getattr(self, "strong_candidate_data", None) or [])
+        titles.append(f"趋势延续（{len(strong_data)}只）")
+        if strong_data:
+            shown_strong, hidden_strong = self._menu_rows(
+                prioritize_stocks(strong_data, view), limit=3,
+            )
+            for stock in shown_strong:
+                status = "候选" if stock.get("eligible_candidate") else "仅观察"
+                risk_line = stock.get("risk_line") or "动态"
+                risk_price = stock.get("risk_price")
+                try:
+                    price_text = f"{float(stock.get('price')):.2f}"
+                except (TypeError, ValueError):
+                    price_text = "--"
+                try:
+                    risk_text = f"｜风险线{risk_line} {float(risk_price):.2f}"
+                except (TypeError, ValueError):
+                    risk_text = f"｜风险线{risk_line}"
+                titles.append(decorate_stock(
+                    f"{stock.get('name', stock.get('code', '--'))} | "
+                    f"{price_text} | "
+                    f"{stock.get('strong_state_label') or stock.get('strong_state') or '趋势待确认'}"
+                    f" | {status}{risk_text}",
+                    stock,
+                    view,
+                ))
+            if hidden_strong:
+                titles.append(f"  …其余 {hidden_strong} 只省略")
+        else:
+            titles.append("暂无符合趋势延续的股票")
+
         stats = self.five_one_three_stats or {}
         if stats.get('total_stocks'):
-            titles.extend([
-                f"  全市场扫描{stats['total_stocks']}只｜有效日线{stats['history_available']}只",
-                f"  历史5连阳{stats['historical_five_bullish']}只｜当前5连阳{stats['recent_five_bullish']}只",
-                f"  倍量阳确认{stats['waiting_confirmation']}只｜完整513确认{stats['confirmed']}只",
-            ])
+            titles.append(
+                f"513统计｜扫描{stats['total_stocks']} · 有效{stats['history_available']} · 确认{stats['confirmed']}"
+            )
 
         if self.indicator_results_stale:
             stale_at = self.indicator_results_stale_at.strftime('%m-%d %H:%M') if self.indicator_results_stale_at else '最近一次刷新'
@@ -3342,37 +3650,42 @@ class StockMenuBar(rumps.App):
         self.limit_menu.add(rumps.MenuItem("                                        ", callback=None))
 
     def update_selection_menu(self):
-        """将当前晋级、历史提醒、直接操作和原始扫描结果平铺到一级菜单。"""
-        selection_menu = self.menu[SELECTION_MENU_TITLE]
+        """选股页优先展示买点，空档时给出候选池摘要和代表候选。"""
+        selection_menu = getattr(self, "selection_menu", None)
+        if selection_menu is None:
+            selection_menu = self.menu[SELECTION_MENU_TITLE]
         selection_menu.clear()
-        for title in self.selection_section_titles():
-            selection_menu.add(rumps.MenuItem(title, callback=None))
+        page = self.selection_page()
+        for title in page.rows:
+            selection_menu.add(rumps.MenuItem(self._compact_menu_text(title), callback=None))
+        if page.actionable_count:
+            title = f"{SELECTION_MENU_TITLE} · {page.actionable_count}只"
+        elif page.pool_count:
+            title = f"{SELECTION_MENU_TITLE} · 观察{page.pool_count}"
+        else:
+            title = SELECTION_MENU_TITLE
+        replace_menu_item_title(
+            selection_menu,
+            title,
+        )
         selection_menu.add(rumps.separator)
-        selection_menu.add(rumps.MenuItem("🔄 重扫选股（前200，秒级）", callback=self.scan_indicators_now))
-        selection_menu.add(rumps.MenuItem("🔭 深扫全市场（趋势+513）", callback=self.scan_patterns_now))
+        selection_menu.add(rumps.MenuItem("🔄 重扫选股", callback=self.scan_indicators_now))
+        selection_menu.add(rumps.MenuItem("🔭 深扫全市场", callback=self.scan_patterns_now))
         if getattr(self, "observation_pool", None) is not None:
-            selection_menu.add(rumps.MenuItem("🔄 立即复核观察池", callback=self.review_observation_pool_now))
-            selection_menu.add(rumps.MenuItem("📋 查看完整观察报告", callback=self.show_observation_pool_report))
-            selection_menu.add(rumps.MenuItem("🔔 盘中买点提醒已开启：回踩企稳 + 连续资金确认", callback=None))
-            selection_menu.add(rumps.MenuItem("至少3次/跨2分钟确认；同股每天一次", callback=None))
+            selection_menu.add(rumps.MenuItem("🔄 复核观察池", callback=self.review_observation_pool_now))
+            selection_menu.add(rumps.MenuItem("📋 完整观察报告", callback=self.show_observation_pool_report))
             review = getattr(self, "_entry_review", None)
             if review is not None:
-                selection_menu.add(rumps.MenuItem("📒 查看买点复盘报告", callback=self.show_entry_review_report))
-                selection_menu.add(rumps.MenuItem("🔄 后台更新买点复盘", callback=self.refresh_entry_review_now))
-                toggle_title = "⏸ 暂停买点复盘（选股提醒继续）" if review.enabled else "▶ 恢复买点复盘"
+                selection_menu.add(rumps.MenuItem("📒 买点复盘", callback=self.show_entry_review_report))
+                selection_menu.add(rumps.MenuItem("🔄 更新买点复盘", callback=self.refresh_entry_review_now))
+                toggle_title = "⏸ 暂停买点复盘" if review.enabled else "▶ 恢复买点复盘"
                 selection_menu.add(rumps.MenuItem(toggle_title, callback=self.toggle_entry_review))
-                selection_menu.add(rumps.MenuItem(review.status, callback=None))
             if getattr(self, "_entry_review_error", None):
                 selection_menu.add(rumps.MenuItem(f"复盘模块提示：{self._entry_review_error}", callback=None))
             if self._observation_last_error:
                 selection_menu.add(rumps.MenuItem(f"复核提示：{self._observation_last_error}", callback=None))
             if getattr(self, "_observation_entry_last_error", None):
                 selection_menu.add(rumps.MenuItem(f"提醒检测提示：{self._observation_entry_last_error}", callback=None))
-        # rumps.MenuItem.separator() 不存在（本机 rumps 是 rumps.separator 哨兵）。
-        selection_menu.add(rumps.separator)
-        for title in self.indicator_menu_titles():
-            selection_menu.add(rumps.MenuItem(title, callback=None))
-
     def update_indicator_menu(self):
         """兼容旧调用，实际入口已改为选股。"""
         self.update_selection_menu()
@@ -3384,16 +3697,17 @@ class StockMenuBar(rumps.App):
         # 1. 指数
         idx_items = []
         for item in self.watchlist:
-            code = item['code']
-            if not (code.startswith('sh000') or code.startswith('sz399')):
+            code = str(item.get("code") or "").lower()
+            if not code or not (code.startswith('sh000') or code.startswith('sz399')):
                 continue
             if code not in self.stock_data:
                 continue
-            d = self.stock_data[code]
+            d = self.stock_data[code] or {}
             idx_items.append({
-                "name": item['name'],
-                "price": d['price'],
-                "pct": d['change_pct'],
+                "code": code,
+                "name": item.get('name') or code,
+                "price": d.get('price', 0),
+                "pct": d.get('change_pct', 0),
                 "turnover": d.get('turnover', 0),
             })
         sections["index"] = {"title": "📊 指数", "items": idx_items}
@@ -3403,12 +3717,13 @@ class StockMenuBar(rumps.App):
         for item in self.watchlist:
             if not item.get('show_in_bar', False):
                 continue
-            if item['code'] in self.stock_data:
-                d = self.stock_data[item['code']]
+            code = str(item.get("code") or "").lower()
+            if code in self.stock_data:
+                d = self.stock_data[code] or {}
                 stk_items.append({
-                    "name": item['name'],
-                    "price": d['price'],
-                    "pct": d['change_pct'],
+                    "name": item.get('name') or code,
+                    "price": d.get('price', 0),
+                    "pct": d.get('change_pct', 0),
                 })
         sections["stock"] = {"title": "📈 个股", "items": stk_items}
 
@@ -3418,7 +3733,7 @@ class StockMenuBar(rumps.App):
             self.stock_data,
             include_missing=True,
         )
-        sections["watchlist"] = {"title": "📈 监控股票", "items": watch_items}
+        sections["watchlist"] = {"title": "👀 监控", "items": watch_items}
 
         # 3. 涨幅榜
         top = []
@@ -3461,13 +3776,16 @@ class StockMenuBar(rumps.App):
             })
         sections["limit"] = {"title": "📊 涨跌停", "items": limit_items}
 
-        # 7. 选股
-        view = build_observation_view(getattr(self, "observation_pool", None), datetime.now())
+        # 7. 选股：只展示最高两档，后台扫描明细不再进入二级页。
+        page = self.selection_page()
         sections["indicator"] = {
-            "title": f"{SELECTION_MENU_TITLE} · 📋 今日曾提醒{view['buy_count']} · 🟡 日线候选{view['ready_count']}",
-            "buy_count": view["buy_count"],
-            "ready_count": view["ready_count"],
-            "items": self.selection_section_titles() + self.indicator_menu_titles(),
+            "title": (
+                f"{SELECTION_MENU_TITLE} · 重点候选{page.actionable_count}只"
+                if page.actionable_count else
+                f"{SELECTION_MENU_TITLE} · 候选池{page.pool_count}只"
+            ),
+            "near_buy_count": page.actionable_count,
+            "items": page.rows,
         }
 
         # 8. 盘面总结
@@ -3480,8 +3798,23 @@ class StockMenuBar(rumps.App):
 
         return sections
 
+    def _portfolio_pnl(self, now):
+        positions = self.portfolio.get("positions", [])
+        holdings_pnl = compute_pnl(positions, self.stock_data, as_of=now)
+        ledger = getattr(self, "_trade_ledger", None)
+        if ledger is None:
+            return holdings_pnl
+        account_pnl = compute_account_pnl(
+            positions,
+            self.stock_data,
+            getattr(ledger, "trades", []),
+            getattr(ledger, "adjustments", []),
+            now,
+        )
+        return apply_account_pnl(holdings_pnl, account_pnl)
+
     def _update_daily_report_menu(self):
-        """把「📦 持仓信息」的摘要写进子菜单。
+        """把「📦 持仓」的摘要写进子菜单。
 
         菜单行只回答「今天亏了多少 / 比大盘如何 / 最危险的是谁」；
         点开才看得懂的分布统计不进菜单。第一子项恒为可点的「打开完整报告」。
@@ -3490,12 +3823,7 @@ class StockMenuBar(rumps.App):
         overview = dict((cached or {}).get("overview") or {})
         meta = (cached or {}).get("meta") or {"mode": "intraday"}
         now = datetime.now()
-        live_pnl = compute_pnl(
-            self.portfolio.get("positions", []),
-            self.stock_data,
-            as_of=now,
-            today_acquisitions=self._today_acquisition_pnl_basis(now),
-        )
+        live_pnl = self._portfolio_pnl(now)
         live_index = self.stock_data.get("sh000001") or {}
         try:
             live_index_pct = (
@@ -3521,7 +3849,7 @@ class StockMenuBar(rumps.App):
 
         self._portfolio_info_menu_item.clear()
         self._portfolio_info_menu_item.add(
-            rumps.MenuItem("📄 打开完整报告", callback=self.show_daily_report)
+            rumps.MenuItem("📋 查看持仓复盘", callback=self.show_daily_report)
         )
         if cached:
             summary_lines = format_menu_summary(overview, meta)
@@ -3537,6 +3865,24 @@ class StockMenuBar(rumps.App):
                 )
         for line in summary_lines:
             self._portfolio_info_menu_item.add(rumps.MenuItem(line, callback=None))
+        if getattr(self, '_opportunity_feature_enabled', False):
+            focus = getattr(self, '_holding_focus_plan', {}) or {}
+            error = self._opportunity_snapshot_error(now)
+            names = [item['name'] for item in focus.get('items', []) if item['group'] == 'focus']
+            label = '重点持仓待复评' if error else ('重点跟踪：' + ('、'.join(names) or '暂无合格候选'))
+            self._portfolio_info_menu_item.add(rumps.MenuItem(label, callback=self.show_opportunity_report))
+            self._portfolio_info_menu_item.add(rumps.MenuItem('📍 查看盘中补仓与ETF监测', callback=self.show_opportunity_report))
+        portfolio_tools = [
+            getattr(self, "_portfolio_settings_menu_item", None),
+            getattr(self, "_sector_leader_menu_item", None),
+            getattr(self, "_trade_calculator_menu_item", None),
+            getattr(self, "_target_cost_menu_item", None),
+        ]
+        portfolio_tools = [item for item in portfolio_tools if item is not None]
+        if portfolio_tools:
+            self._portfolio_info_menu_item.add(rumps.separator)
+            for item in portfolio_tools:
+                self._portfolio_info_menu_item.add(item)
         # rumps 菜单宽度按最长行自适应，末行补空格防换行后被截断
         self._portfolio_info_menu_item.add(rumps.MenuItem(" " * 40, callback=None))
 
@@ -3560,13 +3906,34 @@ class StockMenuBar(rumps.App):
             # ── 菜单栏标题（show_in_bar 的股票） ──
             try:
                 display_parts = []
+                sh_index = self.stock_data.get("sh000001")
+                sh_name = next(
+                    (
+                        item.get("name")
+                        for item in self.watchlist
+                        if item.get("code") == "sh000001"
+                    ),
+                    "上证",
+                ) or "上证"
+                if sh_index:
+                    display_parts.append(
+                        self._format_bar_quote(
+                            sh_name, sh_index.get("price"), sh_index.get("change_pct"))
+                        + self._stale_quote_suffix(sh_index)
+                    )
                 for item in self.watchlist:
-                    if item.get('show_in_bar', False) and item['code'] in self.stock_data:
-                        d = self.stock_data[item['code']]
-                        display_parts.append(self._format_bar_quote(
-                            item['name'], d['price'], d['change_pct']))
+                    code = str(item.get('code') or "").lower()
+                    if code == "sh000001" or not code:
+                        continue
+                    if item.get('show_in_bar', False) and code in self.stock_data:
+                        d = self.stock_data[code]
+                        display_parts.append(
+                            self._format_bar_quote(
+                                item['name'], d['price'], d['change_pct'])
+                            + self._stale_quote_suffix(d)
+                        )
                 if display_parts:
-                    # 菜单栏保留全部 show_in_bar 个股，不使用分隔符或 +N 省略。
+                    # 上证指数固定在通知栏首位，保留全部 show_in_bar 个股。
                     self.title = "".join(display_parts)
                 else:
                     self.title = "加载行情中…"
@@ -3593,11 +3960,19 @@ class StockMenuBar(rumps.App):
                         f"指数菜单更新失败: 标题写入 {e}\n{traceback.format_exc()}",
                         "ERROR",
                     )
+                else:
+                    try:
+                        self._refresh_market_overview_menu(index_items)
+                    except Exception as e:
+                        self.log(
+                            f"指数菜单更新失败: 子菜单 {e}\n{traceback.format_exc()}",
+                            "ERROR",
+                        )
 
-            # ── 📈 监控股票 ──
+            # ── 👀 监控 ──
             try:
                 watch_items = menu.get("watchlist", {}).get("items", [])
-                watchlist_menu = rumps.MenuItem("📈 监控股票", callback=None)
+                watchlist_menu = rumps.MenuItem("👀 监控", callback=None)
                 if not watch_items:
                     watchlist_menu.add(
                         rumps.MenuItem("暂无监控股票", callback=None)
@@ -3606,11 +3981,15 @@ class StockMenuBar(rumps.App):
                     for item in watch_items:
                         pct = item.get("pct", 0)
                         arrow = "▲" if pct > 0 else "▼" if pct < 0 else "─"
-                        quote = (
-                            f"{item.get('price', 0):.2f}  {arrow}{abs(pct):.2f}%"
-                            if item.get("available", True)
-                            else "等待行情"
-                        )
+                        if not item.get("available", True):
+                            quote = "等待行情"
+                        elif item.get("stale"):
+                            quote = (
+                                f"{item.get('price', 0):.2f} 收盘"
+                                f"（{item.get('quote_date') or '旧数据'}）"
+                            )
+                        else:
+                            quote = f"{item.get('price', 0):.2f}  {arrow}{abs(pct):.2f}%"
                         watchlist_menu.add(rumps.MenuItem(
                             f"{item.get('name', '')}  {quote}  "
                             f"[{'/'.join(item.get('groups', []))}]",
@@ -3618,6 +3997,13 @@ class StockMenuBar(rumps.App):
                                 self.show_watchlist_stock(sender, code, name)
                             ),
                         ))
+                watchlist_menu.add(rumps.separator)
+                watchlist_menu.add(
+                    rumps.MenuItem("➕ 添加股票", callback=self.add_stock_dialog)
+                )
+                watchlist_menu.add(
+                    rumps.MenuItem("➖ 删除股票", callback=self.delete_stock_dialog)
+                )
                 root_menu = native_menu_root(self)
                 old_native_item = self._watchlist_menu_item._menuitem
                 old_index = root_menu.indexOfItem_(old_native_item)
@@ -3742,12 +4128,42 @@ class StockMenuBar(rumps.App):
 
     def on_timer_tick(self, _):
         """定时器回调（在主线程执行）"""
+        self._rollover_daily_trackers()
+        self._maybe_refresh_limit_pool()
+        self._maybe_check_first_board_reclaim()
         if self._is_trading_hours():
             threading.Thread(target=self._refresh_pnl_quote_cache, daemon=True).start()
         # 先用已有数据更新显示（主线程安全）
         self.update_display()
         # 然后在后台线程获取新数据
         threading.Thread(target=self._fetch_data, daemon=True).start()
+
+    def _rollover_daily_trackers(self, now=None):
+        """跨交易日重置盘中状态（每日计数、触发标记、去重键）。
+
+        程序可能连续运行多天；若不重置，第一天的
+        daily_count/shared_count/triggered/broken_support 会一直压制后续交易日。
+        """
+        now = now or datetime.now()
+        today = now.date()
+        if getattr(self, "_intraday_tracker_date", None) == today:
+            return
+        self._intraday_tracker_date = today
+        for label, reset in (
+            ("盘中信号", lambda: getattr(self, "_intraday_tactics", None)
+             and self._intraday_tactics.reset_daily()),
+            ("持仓分析信号", reset_intraday_daily_state),
+            ("信号置信度", lambda: getattr(self, "_signal_confidence", None)
+             and self._signal_confidence.reset_daily()),
+        ):
+            try:
+                reset()
+            except Exception as error:
+                self.log(f"{label}每日状态重置失败: {error}", "WARNING")
+        signals = getattr(self, "_portfolio_signals", None)
+        if isinstance(signals, dict):
+            signals.clear()
+        self.log("盘中信号状态已按新交易日重置", "INFO")
 
     def _refresh_pnl_quote_cache(self):
         """批量刷新持仓盈亏所需行情，避免被逐股完整行情请求拖住。"""
@@ -3864,8 +4280,8 @@ class StockMenuBar(rumps.App):
             self._refresh_observation_pool(
                 self._observation_hits(round_result["strict"], round_result["relaxed"],
                                        round_result["five_one_three"],
-                                       round_result.get("strong", []),
-                                       self._limit_stocks.get("up", [])),
+                                       round_result.get("strong", []))
+                + self._limit_observation_hits(completed_at),
                 completed_at,
             )
             if mode == "auto":
@@ -3875,7 +4291,10 @@ class StockMenuBar(rumps.App):
                 self.log("手动选股扫描刷新成功", "INFO")
         finally:
             self.indicator_screen_lock.release()
-            rumps.Timer(self._on_indicator_screen_done, 0.001).start()
+            self._run_on_main_once(
+                lambda: self._on_indicator_screen_done(None),
+                tag='indicator-screen-done',
+            )
 
     def _screen_group_fresh(self, at):
         """该组内容还在保质期内吗？未知时间按不保留处理（宁可空着不拿旧命中断章取义）。"""
@@ -3958,7 +4377,11 @@ class StockMenuBar(rumps.App):
             )
         else:
             price_location = "MID"
-        average_volume20 = sum(volumes[-20:]) / min(20, len(volumes))
+        # 量比统一口径：当日量 ÷ 前20日均量（不含当日），与 entry_structure/观察池一致
+        prior_volumes = volumes[-21:-1]
+        average_volume20 = (
+            sum(prior_volumes) / len(prior_volumes) if prior_volumes else None
+        )
         recent_lows = lows[-3:]
         previous_lows = lows[-6:-3]
         result = assess_strong_continuation(StrongContinuationInput(
@@ -3969,12 +4392,13 @@ class StockMenuBar(rumps.App):
             ma20_prev=ma20_prev,
             price_location=price_location,
             bias_pct=(closes[-1] - ma20) / ma20 * 100 if ma20 else 0.0,
-            breakout_reference=max(closes[:-5]) if len(closes) > 5 else None,
+            breakout_reference=breakout_reference_from_closes(closes),
             volume_ratio=volumes[-1] / average_volume20 if average_volume20 else None,
             lower_pivots_rising=(
                 min(recent_lows) >= min(previous_lows) if previous_lows else None
             ),
-            support_holds=lows[-1] >= min(lows[-20:]),
+            # 必须与前19日支撑比较；把今日 low 放进 min() 会让条件恒为真。
+            support_holds=lows[-1] >= min(lows[-20:-1]),
             market_ok=None,
             sector_ok=None,
         ))
@@ -4012,7 +4436,11 @@ class StockMenuBar(rumps.App):
 
     @staticmethod
     def _observation_hits(strict, relaxed, five, strong=None, limit=None):
-        """把选股结果归一成观察池所需的信号来源。"""
+        """把选股结果归一成观察池所需的信号来源。
+
+        宽松档只是预警，未确认的 513 形态也只是观察中；两者都不直接进入
+        候选池，避免把大量弱信号塞进晋级链路。
+        """
         hits = []
         for stock in strict or []:
             hits.append({
@@ -4021,19 +4449,12 @@ class StockMenuBar(rumps.App):
                 "price": stock.get("price"),
                 "source": "strict",
             })
-        for stock in relaxed or []:
-            hits.append({
-                "code": stock.get("code"),
-                "name": stock.get("name"),
-                "price": stock.get("price"),
-                "source": "relaxed",
-            })
         for stock in five or []:
             stage = stock.get("stage")
             if stage == FiveOneThreeStage.CONFIRMED or str(stage).endswith("CONFIRMED"):
                 source = "five_confirmed"
             else:
-                source = "five_waiting"
+                continue
             hits.append({
                 "code": stock.get("code"),
                 "name": stock.get("name"),
@@ -4066,6 +4487,7 @@ class StockMenuBar(rumps.App):
                 "name": stock.get("name"),
                 "price": stock.get("price"),
                 "source": "limit",
+                "quote_date": stock.get('quote_date'),
                 "limit_candidate": limit_candidate,
                 "limit_streak": stock.get("limit_streak"),
                 "open_count": stock.get("open_count"),
@@ -4280,7 +4702,7 @@ class StockMenuBar(rumps.App):
             try:
                 targets = {record["code"] for record in self.observation_pool.active_records()}
                 targets.update(hit["code"] for hit in hits if re.fullmatch(r"(?:sh|sz)\d{6}", str(hit.get("code", ""))))
-                histories, names, errors = {}, {}, []
+                histories, names, quotes, flow_snapshots, errors = {}, {}, {}, {}, []
                 benchmark = []
                 if targets:
                     try:
@@ -4300,27 +4722,69 @@ class StockMenuBar(rumps.App):
                         except Exception as error:
                             bars = []
                             issues.append(str(error))
-                        return quote.get("name"), bars, issues
+                        try:
+                            flow_snapshot = fetch_stock_flow_snapshot(
+                                code,
+                                turnover_yi=(
+                                    float(quote.get("turnover") or 0) / 1e8
+                                    if quote else None
+                                ),
+                            )
+                        except Exception as error:
+                            flow_snapshot = None
+                            issues.append(f"资金流：{error}")
+                        return quote, bars, flow_snapshot, issues
 
                     with ThreadPoolExecutor(max_workers=4) as executor:
                         futures = {executor.submit(fetch_candidate, code): code for code in targets}
                         for future in as_completed(futures):
                             code = futures[future]
                             try:
-                                name, bars, issues = future.result()
+                                quote, bars, flow_snapshot, issues = future.result()
                                 histories[code] = bars
-                                if name:
-                                    names[code] = name
+                                quotes[code] = quote
+                                if quote.get("name"):
+                                    names[code] = quote["name"]
+                                if flow_snapshot is not None:
+                                    flow_snapshots[code] = flow_snapshot
                                 errors.extend(f"{code}：{issue}" for issue in issues)
                             except Exception as error:
                                 errors.append(f"{code}：{error}")
                 candidate_evidence = self._candidate_evidence_payloads(
                     targets, hits, histories, at
                 )
+                stock_data = getattr(self, "stock_data", None) or {}
+                limit_stocks = getattr(self, "_limit_stocks", None) or {}
+                market_environment = {
+                    "shanghai_change_pct": (stock_data.get("sh000001") or {}).get("change_pct"),
+                    "shenzhen_change_pct": (stock_data.get("sz399001") or {}).get("change_pct"),
+                    "limit_up_count": len(limit_stocks.get("up") or []),
+                    "limit_down_count": len(limit_stocks.get("down") or []),
+                    # 板块证据用于后续个股晋级的弱板块暂缓；缺失板块保持中性。
+                    "board_changes": [],
+                }
+                for record in self.observation_pool.active_records():
+                    self.observation_pool.apply_promotion_environment(
+                        record, market_environment, at=at,
+                    )
                 self.observation_pool.review(
                     hits, at, histories=histories, benchmark=benchmark,
                     names=names, candidate_evidence=candidate_evidence,
                 )
+                for code, snapshot in flow_snapshots.items():
+                    try:
+                        quote = quotes.get(code) or {}
+                        self.observation_pool.record_fund_flow_snapshot(
+                            code, snapshot, change_pct=quote.get("change_pct"),
+                        )
+                    except Exception as error:
+                        errors.append(f"{code}：资金流窗口写入失败：{error}")
+                # 新入池记录和本轮复核后的记录同样写入真实市场风险，供展示分层及排序使用。
+                for record in self.observation_pool.records.values():
+                    self.observation_pool.apply_promotion_environment(
+                        record, market_environment, at=at,
+                    )
+                self.observation_pool._save(self.observation_pool.records)
                 self._observation_entry_histories = histories
                 self._observation_entry_benchmark = benchmark
                 self._observation_entry_context_date = at.strftime("%Y-%m-%d")
@@ -4353,7 +4817,7 @@ class StockMenuBar(rumps.App):
         self._observation_next_refresh_at = now + timedelta(minutes=90)
         threading.Thread(
             target=self._refresh_observation_pool,
-            args=(self._limit_observation_hits(), now),
+            args=(self._limit_observation_hits(now), now),
             daemon=True,
         ).start()
 
@@ -4414,7 +4878,7 @@ class StockMenuBar(rumps.App):
 
     def _check_observation_entry_alerts(self, at=None):
         now = at or datetime.now()
-        if not is_entry_session(now):
+        if not is_entry_session(now) or not self.observation_pool.candidate_alerts_allowed(now):
             return
         if not self._observation_entry_lock.acquire(blocking=False):
             return
@@ -4423,7 +4887,7 @@ class StockMenuBar(rumps.App):
                     or not self._observation_entry_benchmark
                     or any(record.get("observation_days", 0) >= 2 and record.get("data_status", "").startswith("待复核")
                            for record in self.observation_pool.active_records())):
-                self._refresh_observation_pool(self._limit_observation_hits(), at=now)
+                self._refresh_observation_pool(self._limit_observation_hits(now), at=now)
             with self._observation_refresh_lock:
                 records = []
                 popup_retry_codes = set(
@@ -4453,7 +4917,13 @@ class StockMenuBar(rumps.App):
                 if not bars:
                     bars = self.get_stock_analysis_history(code, data_length=400).to_dict("records")
                 quote = self.get_stock_data(code)
-                snapshot = fetch_stock_flow_snapshot(code)
+                snapshot = fetch_stock_flow_snapshot(
+                    code,
+                    turnover_yi=(
+                        float((quote or {}).get("turnover") or 0) / 1e8
+                        if quote else None
+                    ),
+                )
                 divergence_evidence = self._build_observation_divergence_evidence(
                     code, float(quote.get("price") or 0), bars, at or datetime.now()
                 )
@@ -4476,6 +4946,8 @@ class StockMenuBar(rumps.App):
                             errors.append(f"{code}行情或资金数据暂缺，等待确认")
                         if alert:
                             with self._observation_refresh_lock:
+                                if not self.observation_pool.candidate_alerts_allowed(checked_at):
+                                    continue
                                 current = self.observation_pool.records.get(code) or {}
                                 if (current.get("status") not in {"observing", "ready"}
                                         or current.get("first_observed_date") != alert["first_observed_date"]
@@ -4684,8 +5156,13 @@ class StockMenuBar(rumps.App):
             return
 
         try:
+            self._maybe_refresh_limit_pool()
+            self._maybe_check_first_board_reclaim()
             self.maybe_refresh_observation_pool()
             self._maybe_check_observation_entries()
+            opportunity_check = getattr(self, '_maybe_check_holding_opportunities', None)
+            if opportunity_check:
+                opportunity_check()
             self.maybe_refresh_today_headlines()
             # 首次加载不受时间限制，之后仅在交易时段刷新
             is_first_load = not hasattr(self, '_first_load_done')
@@ -4706,7 +5183,11 @@ class StockMenuBar(rumps.App):
             # 获取A股数据（自选股 ∪ 持仓股）。
             # 盘中信号检测每 15 秒读 stock_data 缓存，持仓股若不在自选里
             # 永远拿不到实时价 → 信号被静默跳过（2026-09-30 体检发现）。
-            quote_targets = {item['code']: item for item in self.watchlist}
+            quote_targets = {
+                str(item.get("code") or "").lower(): item
+                for item in self.watchlist
+                if str(item.get("code") or "").strip()
+            }
             for position in self.portfolio.get("positions", []):
                 code = position.get("code")
                 if code and code not in quote_targets:
@@ -4764,10 +5245,6 @@ class StockMenuBar(rumps.App):
                             self.get_concept_summary_data()  # 建立缓存
                         except Exception:
                             pass
-                    try:
-                        self._limit_stocks = self.get_limit_stocks()
-                    except Exception as e:
-                        self.log(f"获取涨跌停数据失败: {e}", "ERROR")
 
             # 指标选股/持仓分析都可能跑数十分钟（尤其全市场深扫），独立线程执行，
             # 取数锁只管行情刷新本身（2026-09-30 菜单栏冻结事故）
@@ -4778,18 +5255,21 @@ class StockMenuBar(rumps.App):
             # 各检测独立兜底：任何一个抛异常都不能连累后面的预警饿死
             # （2026-10-22 上午 check_signal 参数错误连抛 772 次，
             # 下探回升/大盘预警整段被跳过）。
-            for name, fn in (
-                ("板块龙头检测", self._check_sector_leaders),
-                ("盘中信号检测", self._check_intraday_signals),
-                ("大盘预警检测", self._check_market_alerts),
-                ("下探回升检测", self._check_dip_rebound),
-                ("封板事件检测", self._check_seal_events),
-                ("盘中点火检测", self._check_ignition),
-            ):
-                try:
-                    fn()
-                except Exception as error:
-                    self.log(f"{name}异常（本轮跳过，不影响其余检测）: {error}", "ERROR")
+            # 这些检测都使用实时盘口；收盘后仍跑只会拿 15:00 的旧快照
+            # 补出一条“盘中”提醒，因此在交易时段外整体停跑。
+            if self._is_market_open() and self._quotes_are_for_today():
+                for name, fn in (
+                    ("板块龙头检测", self._check_sector_leaders),
+                    ("盘中信号检测", self._check_intraday_signals),
+                    ("大盘预警检测", self._check_market_alerts),
+                    ("下探回升检测", self._check_dip_rebound),
+                    ("封板事件检测", self._check_seal_events),
+                    ("盘中点火检测", self._check_ignition),
+                ):
+                    try:
+                        fn()
+                    except Exception as error:
+                        self.log(f"{name}异常（本轮跳过，不影响其余检测）: {error}", "ERROR")
             # 抑制状态落盘：重启后不重报当日已触发的提醒（每轮一次小原子写）。
             try:
                 self._save_tracker_states()
@@ -4804,7 +5284,10 @@ class StockMenuBar(rumps.App):
             # 首次加载完成后，在主线程立即更新显示，并触发首次指标选股
             if not hasattr(self, '_first_load_done'):
                 self._first_load_done = True
-                rumps.Timer(self._on_initial_data_loaded, 0.001).start()
+                self._run_on_main_once(
+                    lambda: self._on_initial_data_loaded(None),
+                    tag='initial-load',
+                )
 
         except Exception as e:
             self.log(f"_fetch_data 异常: {e}", "ERROR")
@@ -4812,7 +5295,6 @@ class StockMenuBar(rumps.App):
         finally:
             self._fetch_lock.release()
 
-    @rumps.clicked("🔄 立即刷新")
     def refresh_now(self, _):
         """手动刷新"""
         self.title = "刷新中…"
@@ -4822,11 +5304,12 @@ class StockMenuBar(rumps.App):
         """后台获取数据后，在主线程更新显示"""
         self._fetch_data()
         # 使用 rumps.Timer 的一次性回调在主线程更新显示
-        rumps.Timer(self._do_refresh_display, 0.001).start()
+        self._run_on_main_once(self._do_refresh_display, tag='refresh-display')
 
-    def _do_refresh_display(self, timer):
+    def _do_refresh_display(self, timer=None):
         """主线程更新显示（由 _fetch_data_and_refresh 触发）"""
-        timer.stop()
+        if timer is not None:
+            timer.stop()
         self.update_display()
 
     def _capital_flow_sector_names_for(self, code):
@@ -4947,7 +5430,14 @@ class StockMenuBar(rumps.App):
         sector_errors = []
         try:
             for code in codes:
-                snapshot = fetch_stock_flow_snapshot(code)
+                quote = (getattr(self, "stock_data", {}) or {}).get(code) or {}
+                snapshot = fetch_stock_flow_snapshot(
+                    code,
+                    turnover_yi=(
+                        float(quote.get("turnover") or 0) / 1e8
+                        if quote else None
+                    ),
+                )
                 if snapshot is not None:
                     stock_snapshots[code] = snapshot
             if sectors:
@@ -5224,16 +5714,181 @@ class StockMenuBar(rumps.App):
             lines.append("尚无逐笔记录；现有持仓已迁移为历史可卖底仓。")
         for trade in self._trade_ledger.trades[-20:]:
             side = "买入" if trade.side == "buy" else "卖出"
+            fee_text = f"｜费用{trade.fee:.2f}" if getattr(trade, "fee", 0.0) else ""
             lines.append(
-                f"{trade.trade_date} {trade.name} {side}{trade.quantity}股@{trade.price:.2f}"
+                f"{trade.trade_date} {trade.name} {side}{trade.quantity}股@{trade.price:.2f}{fee_text}"
             )
         return "\n".join(lines)
 
+    def _trade_log_report(self):
+        """生成只读交易日志，不修改账本或持仓。"""
+        ledger = getattr(self, "_trade_ledger", None)
+        if ledger is None:
+            return "交易日志\n\n⚠ 交易账本不可用，无法读取日志。"
+        entries = sorted(
+            ledger.transaction_log_entries(),
+            key=lambda item: (item.occurred_date, item.sequence),
+            reverse=True,
+        )
+        lines = [
+            "交易日志",
+            "",
+            "口径：卖出已实现盈亏按记录的真实买卖成交 FIFO 计算，已扣买入和卖出费用。",
+            "手工数量调整、成本修正和历史底仓不会伪装成真实成交；相关金额会标注估算或暂缺。",
+            "",
+        ]
+        if not entries:
+            lines.append("尚无交易或手工持仓调整记录。")
+            return "\n".join(lines)
+        for item in entries:
+            price = f"{item.price:.2f}" if item.price is not None else "—"
+            fee = f"{item.fee:.2f}" if item.fee is not None else "—"
+            quantity = f"{item.quantity:,}" if item.quantity else "—"
+            pnl = (
+                f"{item.realized_pnl:+,.2f} 元（{item.pnl_status}）"
+                if item.realized_pnl is not None else "—"
+            )
+            lines.extend([
+                f"{item.occurred_date}｜{item.kind}｜{item.name}（{item.code}）",
+                f"  数量 {quantity} 股｜成交/参考价 {price} 元｜费用 {fee} 元",
+                f"  已实现盈亏 {pnl}",
+                f"  说明：{item.note}",
+                "",
+            ])
+        return "\n".join(lines).rstrip()
+
+    def show_trade_log(self, _):
+        """写出并打开只读交易日志。"""
+        text = self._trade_log_report()
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.log_dir,
+                prefix=".trade_log.", suffix=".tmp", delete=False,
+            ) as handle:
+                temp_path = handle.name
+                handle.write(text)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, self.trade_log_file)
+            temp_path = None
+            subprocess.Popen(
+                ["open", "-a", "TextEdit", self.trade_log_file],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as error:
+            self.log(f"打开交易日志失败: {error}\n{traceback.format_exc()}", "ERROR")
+            self._alert(title="交易日志", message=f"打开失败：{error}")
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+
+    def _record_alert_history(self, title, subtitle, body, level, channel, history=None):
+        """仅在系统通知通道接受请求后，追加一条只读提醒记录。"""
+        store = getattr(self, "_alert_history_store", None)
+        if store is None:
+            return
+        extra = dict(history or {}) if isinstance(history, dict) else {}
+        payload = {
+            "type": extra.pop("type", title),
+            "category": extra.pop("category", "通知"),
+            "code": extra.pop("code", ""),
+            "name": extra.pop("name", ""),
+            "price": extra.pop("price", None),
+            "change_pct": extra.pop("change_pct", None),
+            "title": title,
+            "subtitle": subtitle,
+            "body": body,
+            "level": level,
+            "channel": channel,
+            "delivery_status": "submitted",
+        }
+        payload.update(extra)
+        try:
+            store.record(payload)
+        except Exception as error:
+            self.log(f"保存提醒记录失败: {error}", "WARNING")
+
+    def _alert_history_report(self):
+        store = getattr(self, "_alert_history_store", None)
+        records = store.load() if store is not None else []
+        records.sort(key=lambda item: str(item.get("at") or ""), reverse=True)
+        lines = [
+            "提醒记录",
+            "",
+            "仅记录应用已成功提交给系统通知通道的提醒；submitted 不代表已阅读或系统一定显示横幅。",
+            "",
+        ]
+        if not records:
+            lines.append("尚无提醒记录。")
+            return "\n".join(lines)
+        for record in records:
+            code = str(record.get("code") or "")
+            name = str(record.get("name") or "")
+            subject = f"{name}（{code}）" if name and code else name or code or "—"
+            price = record.get("price")
+            change = record.get("change_pct")
+            quote = []
+            if isinstance(price, (int, float)):
+                quote.append(f"现价 {price:.2f}")
+            if isinstance(change, (int, float)):
+                quote.append(f"涨跌 {change:+.2f}%")
+            quote_text = "｜".join(quote) if quote else "行情字段暂缺"
+            lines.extend([
+                f"{record.get('at', '—')}｜{record.get('category', '通知')}｜{record.get('type', '—')}",
+                f"  对象 {subject}｜{quote_text}｜级别 {record.get('level', 'info')}｜通道 {record.get('channel', '—')}",
+                f"  标题：{record.get('title', '')}",
+                f"  正文：{record.get('body', '')}",
+                "",
+            ])
+        return "\n".join(lines).rstrip()
+
+    def show_alert_history(self, _):
+        """将提醒历史写为只读文本后在 TextEdit 打开。"""
+        text = self._alert_history_report()
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.log_dir,
+                prefix=".alert_history.", suffix=".tmp", delete=False,
+            ) as handle:
+                temp_path = handle.name
+                handle.write(text)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, self.alert_history_report_file)
+            temp_path = None
+            subprocess.Popen(
+                ["open", "-a", "TextEdit", self.alert_history_report_file],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as error:
+            self.log(f"打开提醒记录失败: {error}\n{traceback.format_exc()}", "ERROR")
+            self._alert(title="提醒记录", message=f"打开失败：{error}")
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+
     def _sync_portfolio_from_trade_ledger(self):
+        if getattr(self, "_trade_ledger_available", True) is False:
+            # 空账本会把所有持仓数量当 0 写回；宁可暂停同步，也不能清空持仓。
+            self.log("交易账本不可用，跳过持仓同步", "ERROR")
+            return False
         positions = {
             str(item.get("code") or "").lower(): item
             for item in self.portfolio.get("positions", [])
         }
+        changes = []
         seen = set()
         for trade in self._trade_ledger.trades:
             seen.add(trade.code)
@@ -5248,10 +5903,18 @@ class StockMenuBar(rumps.App):
                 ]
                 trade_date = max(trade_dates, default="1970-01-01")
             summary = self._trade_ledger.position_summary(code, trade_date)
+            feedback_date = next(
+                (trade.trade_date for trade in reversed(self._trade_ledger.trades)
+                 if trade.code == code and trade.source != "legacy"), trade_date,
+            )
+            changes.append((code, feedback_date, (positions.get(code) or {}).get("quantity", 0), summary["quantity"]))
             if code in positions:
                 positions[code]["quantity"] = summary["quantity"]
                 positions[code]["cost"] = round(summary["average_cost"], 4)
-            elif summary["quantity"] > 0:
+            elif summary["quantity"] > 0 and code not in {
+                    str(item).lower()
+                    for item in (self.portfolio.get("removed_codes") or [])
+                }:
                 name = next(
                     (item.name for item in reversed(self._trade_ledger.trades)
                      if item.code == code),
@@ -5263,12 +5926,31 @@ class StockMenuBar(rumps.App):
                     "quantity": summary["quantity"],
                     "cost": round(summary["average_cost"], 4),
                 })
-        self._save_portfolio()
+        if self._save_portfolio():
+            for change in changes:
+                self._record_advice_position_change(*change)
+            self._refresh_portfolio_update_menu()
+            return True
+        return False
+
+    def _record_advice_position_change(self, code, effective_date, before, after):
+        store = getattr(self, "_daily_advice_store", None)
+        if store is None:
+            return
+        try:
+            store.reconcile_position(code, effective_date, int(before or 0), int(after or 0))
+        except (OSError, ValueError, TypeError) as error:
+            self.log(f"持仓已保存，但当日建议状态同步失败 {code}: {error}；后续动作需复核", "ERROR")
 
     def _apply_portfolio_quantity_change(
         self, code, new_quantity, cost, effective_date, reason,
-        refresh=True, persist=True,
+        refresh=True, persist=True, name=None,
     ):
+        if getattr(self, "_trade_ledger_available", True) is False:
+            raise ValueError(
+                "交易账本加载失败，已暂停持仓修改；请先修复或备份 "
+                "trade_ledger.json 后重启"
+            )
         if not hasattr(self, "_trade_ledger"):
             self._trade_ledger = TradeLedger()
             self._trade_ledger.sync_legacy_positions(
@@ -5277,6 +5959,14 @@ class StockMenuBar(rumps.App):
         normalized_code = str(code or "").lower().strip()
         if not normalized_code:
             raise ValueError("股票代码不能为空")
+        # 显式修改/新增该股即视为重新纳入监控，清除“已移出”墓碑。
+        previous_removed = list(self.portfolio.get("removed_codes") or [])
+        if previous_removed and normalized_code in {
+                str(item).lower() for item in previous_removed}:
+            self.portfolio["removed_codes"] = [
+                item for item in previous_removed
+                if str(item).lower() != normalized_code
+            ]
         try:
             target_quantity = int(new_quantity)
         except (TypeError, ValueError) as error:
@@ -5290,27 +5980,54 @@ class StockMenuBar(rumps.App):
             (row for row in positions if str(row.get("code") or "").lower() == normalized_code),
             None,
         )
-        name = (item or {}).get("name") or normalized_code
+        existing_name = str((item or {}).get("name") or "").strip()
+        resolved_name = self._display_stock_name(
+            normalized_code, name or existing_name or normalized_code
+        )
+        if not resolved_name or resolved_name.lower() == normalized_code:
+            resolved_name = existing_name or str(name or "").strip() or normalized_code
+        ledger_snapshot = self._trade_ledger.snapshot_state()
         self._trade_ledger.record_adjustment(
             normalized_code,
-            name,
+            resolved_name,
             effective_date,
             delta,
             cost,
             reason,
         )
+        added_item = item is None
         if item is None:
-            item = {"code": normalized_code, "name": name}
+            item = {"code": normalized_code, "name": resolved_name}
             positions.append(item)
+        elif resolved_name.lower() != normalized_code:
+            item["name"] = resolved_name
         previous_quantity = item.get("quantity")
         previous_cost = item.get("cost")
+        previous_name = item.get("name")
         item["quantity"] = target_quantity
         if float(cost or 0) > 0:
             item["cost"] = float(cost)
         if persist and not self._save_portfolio():
-            item["quantity"] = previous_quantity
-            item["cost"] = previous_cost
+            self.portfolio["removed_codes"] = previous_removed
+            if added_item:
+                positions.remove(item)
+            else:
+                item["quantity"] = previous_quantity
+                item["cost"] = previous_cost
+                item["name"] = previous_name
+            try:
+                self._trade_ledger.restore_state(ledger_snapshot, persist=True)
+            except Exception as ledger_error:
+                self.log(
+                    f"持仓保存失败后账本回滚也失败 {normalized_code}: {ledger_error}；"
+                    "持仓与账本可能不一致，需人工核对",
+                    "ERROR",
+                )
             raise ValueError("保存失败：持仓配置写入失败，本次修改未生效")
+        if persist:
+            self._record_advice_position_change(
+                normalized_code, effective_date, previous_quantity, target_quantity
+            )
         if refresh:
             self._refresh_portfolio_update_menu()
             self._last_portfolio_analysis_slot = None
@@ -5318,16 +6035,31 @@ class StockMenuBar(rumps.App):
         return self._trade_ledger.position_summary(normalized_code, effective_date)
 
     def show_trade_ledger(self, _):
-        response = self._window(
+        self._focus_app()
+        if getattr(self, "_trade_ledger_available", True) is False:
+            self._alert(
+                title="交易账本不可用",
+                message=(
+                    f"{getattr(self, '_trade_ledger_error', '账本加载失败')}\n\n"
+                    "为避免把持仓数量同步成 0，已暂停交易记录与持仓同步。\n"
+                    "请先备份并修复 trade_ledger.json，再重启程序。"
+                ),
+            )
+            return
+        response = ScrollableInputDialog(
             title="交易记录（A股T+1）",
             message=(
-                "每行一笔：方向,代码或名称,YYYY-MM-DD,数量,价格\n"
-                "示例：买入,北方铜业,2026-10-20,100,12.13\n"
-                "当日买入不可当日卖出；只新增记录，留空表示不修改。\n\n"
-                + self._trade_ledger_report()
+                "每行一笔：方向,代码或名称,YYYY-MM-DD,数量,价格[,费用]\n"
+                "示例：买入,北方铜业,2026-10-20,100,12.13,5.00\n"
+                "费用可省略并按 0 处理；只有逐笔交易会计入账户今日盈亏。\n"
+                "当日买入不可当日卖出；只新增记录，留空表示不修改。"
             ),
+            report=self._trade_ledger_report(),
+            report_title="当前账本与最近交易（可滚动查看）",
+            input_title="新增交易（每行一笔；留空表示不修改）",
             default_text="",
-            ok="记录", cancel="关闭", dimensions=(460, 230),
+            ok="记录",
+            cancel="关闭",
         ).run()
         if not response.clicked or not response.text.strip():
             return
@@ -5335,7 +6067,15 @@ class StockMenuBar(rumps.App):
             drafts = parse_trade_text(response.text, self._resolve_trade_stock)
             self._trade_ledger.record_many(drafts)
             self._trade_ledger_error = ""
-            self._sync_portfolio_from_trade_ledger()
+            if not self._sync_portfolio_from_trade_ledger():
+                self._alert(
+                    title="交易已记录，但持仓同步失败",
+                    message=(
+                        "交易批次已写入账本，但持仓文件保存失败，界面数字未更新。\n"
+                        "请检查磁盘/权限后重试；重启前账本可能领先于持仓。"
+                    ),
+                )
+                return
         except Exception as error:
             self.log(f"记录交易失败: {error}", "WARNING")
             self._alert(title="交易记录失败", message=str(error))
@@ -5347,6 +6087,59 @@ class StockMenuBar(rumps.App):
                 "盘中卖出、减仓和做T只使用今日可卖批次，当日新增仓位T+1。"
             ),
         )
+
+    def _restore_ledger_snapshot(self, snapshot):
+        """回滚账本到快照并重新落盘；失败只记录，不掩盖原始保存错误。"""
+        try:
+            self._trade_ledger.restore_state(snapshot, persist=True)
+            return True
+        except Exception as error:
+            self.log(
+                f"账本回滚落盘失败: {error}；持仓与账本可能不一致，需人工核对",
+                "ERROR",
+            )
+            return False
+
+    def _report_fingerprint_extras(self):
+        """日报定稿指纹的附加部分：账本成交/调整与资金配置。
+
+        只哈希持仓数量/成本会漏掉“补录成交价/费用、修改总资金”等变化，
+        导致收盘报告锁定在旧账户盈亏和旧加仓结论上。
+        """
+        ledger = getattr(self, "_trade_ledger", None)
+        trades = getattr(ledger, "trades", None) or []
+        adjustments = getattr(ledger, "adjustments", None) or []
+        trade_items = sorted(
+            (
+                str(getattr(item, "trade_id", "") or ""),
+                str(getattr(item, "side", "") or ""),
+                str(getattr(item, "code", "") or ""),
+                str(getattr(item, "trade_date", "") or ""),
+                int(getattr(item, "quantity", 0) or 0),
+                round(float(getattr(item, "price", 0.0) or 0.0), 4),
+                round(float(getattr(item, "fee", 0.0) or 0.0), 4),
+            )
+            for item in trades
+        )
+        adjustment_items = sorted(
+            (
+                str(getattr(item, "adjustment_id", "") or ""),
+                str(getattr(item, "code", "") or ""),
+                str(getattr(item, "effective_date", "") or ""),
+                int(getattr(item, "quantity_delta", 0) or 0),
+                round(float(getattr(item, "cost", 0.0) or 0.0), 4),
+            )
+            for item in adjustments
+        )
+        portfolio = self.portfolio or {}
+        funds = (
+            portfolio.get("total_capital"),
+            portfolio.get("available_capital"),
+            portfolio.get("max_position_pct"),
+            portfolio.get("initial_entry_pct"),
+        )
+        return {"trades": trade_items, "adjustments": adjustment_items,
+                "funds": funds}
 
     def _save_portfolio(self):
         temp_path = None
@@ -5365,7 +6158,10 @@ class StockMenuBar(rumps.App):
             # 持仓变更后解锁当日定稿。正确性其实靠 decide_report_mode 里的指纹比较，
             # 这里是双保险 —— 五处持仓写入都走本方法，比在每个 handler 里各记一次可靠。
             if (self._daily_report_state.get("portfolio_fingerprint")
-                    != portfolio_fingerprint(self.portfolio.get("positions", []))):
+                    != portfolio_fingerprint(
+                        self.portfolio.get("positions", []),
+                        self._report_fingerprint_extras(),
+                    )):
                 self._daily_report_state.pop("finalized_date", None)
             self.log(f"持仓配置已保存，共{len(self.portfolio['positions'])}只", "INFO")
             saved = True
@@ -5792,6 +6588,33 @@ class StockMenuBar(rumps.App):
             return
         self._alert(title="总资金已保存", message="总资金已更新，现有持仓列表未改变。")
 
+    def show_portfolio_available_capital_settings(self, _):
+        value = self.portfolio.get('available_capital')
+        response = self._window(
+            title='设置可用资金',
+            message=('请输入用于新增仓位的可用资金（元）。留空=未知，0=不安排新增。\n'
+                     '程序不会读取券商余额或自动扣款，请在成交后核实更新；不改变持仓。'),
+            default_text='' if value is None else str(value),
+            ok='保存', cancel='取消', dimensions=(380, 28),
+        ).run()
+        if not response.clicked:
+            return
+        try:
+            value = float(response.text.strip()) if response.text.strip() else None
+            if value is not None and (not math.isfinite(value) or value < 0):
+                raise ValueError
+        except ValueError:
+            self._alert(title='格式错误', message='可用资金必须为非负有限数字，或留空表示未知。')
+            return
+        previous = dict(self.portfolio)
+        self.portfolio['available_capital'] = value
+        if not self._save_portfolio():
+            self.portfolio.clear()
+            self.portfolio.update(previous)
+            self._alert(title='保存失败', message='可用资金未更新，保留原配置。')
+            return
+        self._alert(title='可用资金已保存', message='资金配置已更新，旧补仓评估失效；等待下轮完整复评，持仓未改变。')
+
     def _resolve_portfolio_stock(self, keyword):
         keyword = (keyword or "").strip()
         code = keyword.lower()
@@ -5888,27 +6711,204 @@ class StockMenuBar(rumps.App):
             return str(int(value))
         return repr(value)
 
+    def _position_allocation_for(self, item):
+        store = getattr(self, "_position_allocation_store", None)
+        policy = store.get_policy(item.get("code")) if store is not None else None
+        return allocate_position(item.get("quantity", 0), policy)
+
+    def _rolling_quantity(self, code, total):
+        store = getattr(self, '_position_allocation_store', None)
+        if store is None or store.load_error:
+            return 0
+        try:
+            return allocate_position(total, store.get_policy(code)).rolling
+        except (TypeError, ValueError):
+            return 0
+
+    def _position_allocation_label(self, item):
+        store = getattr(self, "_position_allocation_store", None)
+        if store is not None and store.load_error:
+            return "⚠️ 分仓配置读取失败，请先检查配置；不提供滚动仓数量"
+        try:
+            return self._position_allocation_for(item).label()
+        except ValueError:
+            return "⚠️ 持仓数量或分仓配置无效，请先修正"
+
+    def _position_allocation_recommendation(self, item):
+        results = getattr(self, "_last_portfolio_results", []) or []
+        code = str(item.get("code") or "").lower()
+        assessment = next((result for result in results
+                           if str(result.get("code") or "").lower() == code), None)
+        return recommend_position_allocation(item, assessment)
+
+    def _position_allocation_recommendation_label(self, item):
+        recommendation = self._position_allocation_recommendation(item)
+        if recommendation["mode"] == "risk":
+            return f"建议风险观察｜{recommendation['reason']}"
+        return (
+            f"建议底仓{recommendation['core_target']:,}股 · "
+            f"建议滚动仓{recommendation['rolling_target']:,}股｜{recommendation['reason']}"
+        )
+
+    def _save_position_allocation_policy(self, code, policy, source):
+        store = getattr(self, "_position_allocation_store", None)
+        if store is None or store.load_error:
+            self._alert(title="分仓设置不可用", message=store.load_error if store is not None else "分仓配置尚未加载。")
+            return
+        try:
+            store.set_policy(code, policy)
+        except (ValueError, OSError) as error:
+            self._alert(title="分仓保存失败", message=str(error))
+            return
+        self._refresh_portfolio_update_menu()
+        item = next((position for position in self.portfolio.get("positions", [])
+                     if str(position.get("code", "")).lower() == str(code).lower()), None)
+        name = self._display_stock_name(code, item.get("name") if item else code)
+        self._alert(
+            title="分仓设置已保存",
+            message=f"{name}\n{self._position_allocation_label(item)}\n来源：{source}\n实际持仓与交易记录未改变。",
+        )
+
+    def _apply_position_allocation_ratio(self, _, code, ratio):
+        item = next((position for position in self.portfolio.get("positions", [])
+                     if str(position.get("code", "")).lower() == str(code).lower()), None)
+        if item is None:
+            return
+        try:
+            quantity = max(0, int(float(item.get("quantity") or 0)))
+        except (TypeError, ValueError):
+            self._alert(title="分仓设置失败", message="当前持仓数量无效。")
+            return
+        target = min(quantity, int(quantity * float(ratio)) // 100 * 100)
+        self._save_position_allocation_policy(
+            code, {"mode": "core_rolling", "core_target": target},
+            f"底仓{int(float(ratio) * 100)}%预设",
+        )
+
+    def _apply_position_allocation_recommendation(self, _, code):
+        item = next((position for position in self.portfolio.get("positions", [])
+                     if str(position.get("code", "")).lower() == str(code).lower()), None)
+        if item is None:
+            return
+        recommendation = self._position_allocation_recommendation(item)
+        self._save_position_allocation_policy(
+            code, {"mode": recommendation["mode"], "core_target": recommendation["core_target"]},
+            "程序建议",
+        )
+
+    def _apply_position_allocation_risk(self, _, code):
+        self._save_position_allocation_policy(
+            code, {"mode": "risk", "core_target": 0}, "风险观察预设",
+        )
+
+    def show_portfolio_allocation_update(self, _, code=None):
+        normalized = str(code or "").lower()
+        item = next((position for position in self.portfolio.get("positions", [])
+                     if str(position.get("code", "")).lower() == normalized), None)
+        if item is None:
+            self._alert(title="分仓设置", message="没有找到要修改的持仓股票。")
+            return
+        store = getattr(self, "_position_allocation_store", None)
+        if store is None or store.load_error:
+            self._alert(title="分仓设置不可用", message=store.load_error if store is not None else "分仓配置尚未加载。")
+            return
+        name = self._display_stock_name(item.get("code"), item.get("name"))
+        policy = store.get_policy(normalized)
+        target = str(policy["core_target"]) if policy and policy["mode"] == "core_rolling" else "观察"
+        recommendation = self._position_allocation_recommendation(item)
+        response = self._window(
+            title=f"{name} · 底仓/滚动仓设置",
+            message=(
+                f"{name}（{item.get('code')}）｜持仓{item.get('quantity', 0):,.0f}股\n"
+                f"{self._position_allocation_label(item)}\n\n"
+                f"程序建议：{self._position_allocation_recommendation_label(item)}\n"
+                "输入“采用建议”才应用程序建议；直接取消或输入数值不会自动采用。\n\n"
+                "输入底仓目标股数（100股整数倍，可填0），余量自动归滚动仓；\n"
+                "输入“观察”则全部归风险观察仓，不预设接回。\n"
+                "持仓减少先扣滚动仓；底仓显示=min(持仓,目标)，新增余量归滚动仓。\n"
+                "清仓后显示均为0，但保留目标，重新持仓时继续适用；可随时修改。\n"
+                "仅调整管理分类，不买卖、不改变持股或成本；滚动仓不等于当日可卖。\n"
+                "底仓不是免卖仓，风险退出仍可覆盖；这些数量不替代交易信号。"
+            ),
+            default_text=target, ok="保存分仓", cancel="取消", dimensions=(430, 24),
+        ).run()
+        if not response.clicked:
+            return
+        text = response.text.strip()
+        if text == "采用建议":
+            policy = {
+                "mode": recommendation["mode"],
+                "core_target": recommendation["core_target"],
+            }
+        else:
+            policy = {"mode": "risk", "core_target": 0} if text == "观察" else {
+            "mode": "core_rolling", "core_target": text,
+            }
+        try:
+            store.set_policy(normalized, policy)
+        except (ValueError, OSError) as error:
+            self._alert(title="分仓保存失败", message=str(error))
+            return
+        self._refresh_portfolio_update_menu()
+        self._alert(title="分仓设置已保存", message=f"{name}\n{self._position_allocation_label(item)}\n仅调整分仓目标，实际持仓与交易记录未改变。")
+
     def _refresh_portfolio_update_menu(self):
         if getattr(self, "_portfolio_update_menu_ready", False):
             self._portfolio_update_menu_item.clear()
         self._portfolio_update_menu_ready = True
+        allocation_menu = getattr(self, "_portfolio_allocation_menu_item", None)
+        if allocation_menu is not None:
+            if getattr(self, "_portfolio_allocation_menu_ready", False):
+                allocation_menu.clear()
+            self._portfolio_allocation_menu_ready = True
         positions = self.portfolio.get("positions", [])
         if not positions:
             self._portfolio_update_menu_item.add(
                 rumps.MenuItem("暂无监控股票", callback=None)
             )
+            if allocation_menu is not None:
+                allocation_menu.add(rumps.MenuItem("暂无持仓股票可设置分仓", callback=None))
         for item in positions:
             code = str(item.get("code", ""))
             quantity = self._safe_float(item.get("quantity"))
             cost = self._safe_float(item.get("cost"))
             display_name = self._display_stock_name(code, item.get("name"))
             menu_item = rumps.MenuItem(
-                f"{display_name} ({code}) · {quantity:,.0f}股 @ {cost:.2f}",
+                f"{display_name} ({code}) · {quantity:,.0f}股 @ {cost:.2f} · {self._position_allocation_label(item)}",
                 callback=lambda sender, position_code=code: (
                     self.show_portfolio_position_update(sender, position_code)
                 ),
             )
             self._portfolio_update_menu_item.add(menu_item)
+            if allocation_menu is not None:
+                allocation_item = rumps.MenuItem(
+                    f"{display_name} · {quantity:,.0f}股 · {self._position_allocation_label(item)} · "
+                    f"{self._position_allocation_recommendation_label(item)}",
+                    callback=lambda sender, position_code=code: (
+                        self.show_portfolio_allocation_update(sender, position_code)
+                    ),
+                )
+                recommendation = self._position_allocation_recommendation(item)
+                allocation_item.add(rumps.MenuItem(
+                    f"采用程序建议（底仓{recommendation['core_target']:,}股）",
+                    callback=lambda sender, position_code=code: self._apply_position_allocation_recommendation(sender, position_code),
+                ))
+                allocation_item.add(rumps.MenuItem(
+                    f"风险观察（底仓0股）",
+                    callback=lambda sender, position_code=code: self._apply_position_allocation_risk(sender, position_code),
+                ))
+                for ratio in (0.30, 0.40, 0.50, 0.65):
+                    preset_target = min(int(quantity), int(int(quantity) * ratio) // 100 * 100)
+                    allocation_item.add(rumps.MenuItem(
+                        f"底仓{int(ratio * 100)}%（{preset_target:,}股）",
+                        callback=lambda sender, position_code=code, preset_ratio=ratio:
+                            self._apply_position_allocation_ratio(sender, position_code, preset_ratio),
+                    ))
+                allocation_item.add(rumps.MenuItem(
+                    "手动输入底仓股数…",
+                    callback=lambda sender, position_code=code: self.show_portfolio_allocation_update(sender, position_code),
+                ))
+                allocation_menu.add(allocation_item)
         self._portfolio_update_menu_item.add(
             rumps.MenuItem("📋 批量修改", callback=self.show_portfolio_update)
         )
@@ -6380,7 +7380,7 @@ class StockMenuBar(rumps.App):
             )
             additions.append({
                 "code": code,
-                "name": name,
+                "name": self._display_stock_name(code, name),
                 "quantity": quantity,
                 "cost": cost,
                 "effective_date": effective_date,
@@ -6403,14 +7403,19 @@ class StockMenuBar(rumps.App):
                         "manual_add",
                         refresh=False,
                         persist=False,
+                        name=item["name"],
                     )
                 if not self._save_portfolio():
                     raise ValueError("保存失败：持仓配置写入失败，本次追加未生效。")
             except ValueError as error:
-                self._trade_ledger.restore_state(ledger_snapshot)
+                self._restore_ledger_snapshot(ledger_snapshot)
                 self.portfolio["positions"][:] = original_positions
                 self._alert(title="保存失败", message=str(error))
                 return
+            for item in additions:
+                self._record_advice_position_change(
+                    item["code"], item["effective_date"], 0, item["quantity"]
+                )
             self._refresh_portfolio_update_menu()
         message = f"已追加{len(added)}只股票。"
         if skipped:
@@ -6439,7 +7444,10 @@ class StockMenuBar(rumps.App):
             title=f"修改{name}",
             message=(
                 f"{name}（{item.get('code', '')}）\n"
-                f"当前：{quantity:,.0f}股 @ {cost:.2f}\n\n"
+                f"当前：{quantity:,.0f}股 @ {cost:.2f}\n"
+                f"{self._position_allocation_label(item)}\n"
+                "保存数量后自动重算分仓；底仓目标可在“底仓/滚动仓设置”调整。\n"
+                "滚动仓不等于当日可卖数量，也不是新的买卖指令。\n\n"
                 "输入：数量,参考成本,生效日期（YYYY-MM-DD）\n"
                 "数量增加当天锁定，受A股T+1限制；仅修成本可填原数量。"
             ),
@@ -6581,13 +7589,18 @@ class StockMenuBar(rumps.App):
             if updated and not self._save_portfolio():
                 raise ValueError("保存失败：持仓配置写入失败，本次批量修改未生效")
         except ValueError as error:
-            self._trade_ledger.restore_state(ledger_snapshot)
+            self._restore_ledger_snapshot(ledger_snapshot)
             for item, old_quantity, old_cost in previous_values:
                 item["quantity"] = old_quantity
                 item["cost"] = old_cost
             self._alert(title="保存失败", message=str(error))
             return
         if updated:
+            for item, old_quantity, old_cost in previous_values:
+                effective_date = staged[id(item)][3]
+                self._record_advice_position_change(
+                    item.get("code"), effective_date, old_quantity, item.get("quantity")
+                )
             self._refresh_portfolio_update_menu()
             # 数量影响盘中信号判定，立即触发一轮持仓分析（交易时段内约1分钟生效）
             self._last_portfolio_analysis_slot = None
@@ -6650,6 +7663,7 @@ class StockMenuBar(rumps.App):
             self._trade_ledger = TradeLedger()
             self._trade_ledger.sync_legacy_positions(positions)
         ledger_snapshot = self._trade_ledger.snapshot_state()
+        advice_changes = []
         try:
             for item in positions:
                 code = str(item.get("code") or "").lower()
@@ -6658,6 +7672,7 @@ class StockMenuBar(rumps.App):
                 effective_date = self._current_trade_date(
                     code, (getattr(self, "stock_data", {}) or {}).get(code)
                 ) or datetime.now().date().isoformat()
+                advice_changes.append((code, effective_date, item.get("quantity"), 0))
                 self._apply_portfolio_quantity_change(
                     code,
                     0,
@@ -6674,10 +7689,12 @@ class StockMenuBar(rumps.App):
             if not self._save_portfolio():
                 raise ValueError("保存失败：持仓配置写入失败，本次删除未生效。")
         except ValueError as error:
-            self._trade_ledger.restore_state(ledger_snapshot)
+            self._restore_ledger_snapshot(ledger_snapshot)
             self.portfolio["positions"] = original_positions
             self._alert(title="保存失败", message=str(error))
             return
+        for change in advice_changes:
+            self._record_advice_position_change(*change)
         self._refresh_portfolio_update_menu()
         message = f"已删除{len(names)}只股票。"
         if not_found:
@@ -6736,8 +7753,15 @@ class StockMenuBar(rumps.App):
             item for item in positions
             if str(item.get("code") or "").lower() not in target_codes
         ]
+        # 记录“主动移出监控”的代码：账本仍保留数量，后续任意交易同步
+        # 不得把它们自动加回持仓；用户显式重新添加时再移除墓碑。
+        original_removed = list(self.portfolio.get("removed_codes") or [])
+        removed = {str(code).lower() for code in original_removed}
+        removed |= target_codes
+        self.portfolio["removed_codes"] = sorted(removed)
         if not self._save_portfolio():
             self.portfolio["positions"] = original_positions
+            self.portfolio["removed_codes"] = original_removed
             self._alert(
                 title="保存失败",
                 message="保存失败：移出监控未生效，交易账本未改变。",
@@ -6839,7 +7863,25 @@ class StockMenuBar(rumps.App):
             self.log(f"打开买卖成本计算失败: {error}", "ERROR")
             self._alert(title="买卖成本计算", message=text[:500])
 
-    @rumps.clicked("💰 买卖成本计算")
+    def _trade_holding_from_portfolio(self, stock_code, stock_name=None):
+        normalized_code = str(stock_code or "").lower().strip()
+        normalized_name = str(stock_name or "").strip()
+        for position in self.portfolio.get("positions", []):
+            code = str(position.get("code") or "").lower().strip()
+            name = str(position.get("name") or "").strip()
+            if normalized_code and code != normalized_code:
+                continue
+            if not normalized_code and normalized_name and name != normalized_name:
+                continue
+            holding_shares = self._safe_float(position.get("quantity"), 0.0)
+            average_cost = self._safe_float(position.get("cost"), 0.0)
+            if holding_shares > 0 and average_cost > 0:
+                return {
+                    "holding_shares": holding_shares,
+                    "average_cost": average_cost,
+                }
+        return None
+
     def show_trade_calculator(self, _):
         """计算单次买卖后的持仓成本；输入股票时附带当前浮盈/浮亏。"""
         stock_response = self._window(
@@ -6873,22 +7915,29 @@ class StockMenuBar(rumps.App):
                 live_data = None
             stock_label = f"{stock_name}（{stock_code}）"
 
-        holding_response = self._window(
-            title="操作前持仓",
-            message="请输入：持仓股数,平均成本\n示例：1000,18.20",
-            default_text="0,0",
-            ok="下一步", cancel="取消", dimensions=(240, 32),
-        ).run()
-        if not holding_response.clicked:
-            return
-        try:
-            holding_fields = [item.strip() for item in holding_response.text.replace("，", ",").split(",")]
-            if len(holding_fields) != 2:
-                raise ValueError
-            holding_shares, average_cost = map(float, holding_fields)
-        except ValueError:
-            self._alert(title="格式错误", message="持仓格式应为：股数,平均成本，例如 1000,18.20")
-            return
+        holding = self._trade_holding_from_portfolio(
+            stock_code, stock_name if stock_label else None
+        )
+        if holding:
+            holding_shares = holding["holding_shares"]
+            average_cost = holding["average_cost"]
+        else:
+            holding_response = self._window(
+                title="操作前持仓",
+                message="请输入：持仓股数,平均成本\n示例：1000,18.20",
+                default_text="0,0",
+                ok="下一步", cancel="取消", dimensions=(240, 32),
+            ).run()
+            if not holding_response.clicked:
+                return
+            try:
+                holding_fields = [item.strip() for item in holding_response.text.replace("，", ",").split(",")]
+                if len(holding_fields) != 2:
+                    raise ValueError
+                holding_shares, average_cost = map(float, holding_fields)
+            except ValueError:
+                self._alert(title="格式错误", message="持仓格式应为：股数,平均成本，例如 1000,18.20")
+                return
 
         operation_response = self._window(
             title="本次操作",
@@ -6934,7 +7983,6 @@ class StockMenuBar(rumps.App):
         report = format_trade_report(result, stock_label or None, fee_note)
         self._show_trade_calculation_in_textedit(report)
 
-    @rumps.clicked("🎯 目标成本策略")
     def show_target_cost_strategy(self, _):
         """结合实时行情和日线技术分析，规划达到更低目标持仓成本的条件式策略。"""
         stock_response = self._window(
@@ -7027,11 +8075,11 @@ class StockMenuBar(rumps.App):
             live_data = self.get_stock_data(stock_code)
             if not live_data or live_data.get("price") is None:
                 raise ValueError("实时行情获取失败，无法结合当前行情制定策略")
-            history = self.get_stock_analysis_history(stock_code, data_length=240)
+            history = self.get_stock_analysis_history(stock_code, data_length=320)
             benchmark = None
             if stock_code != "sh000001":
                 try:
-                    benchmark = self.get_stock_analysis_history("sh000001", data_length=240)
+                    benchmark = self.get_stock_analysis_history("sh000001", data_length=320)
                 except Exception as error:
                     self.log(f"目标成本策略获取大盘基准失败: {error}", "WARNING")
             technical = analyze_history(
@@ -7042,10 +8090,14 @@ class StockMenuBar(rumps.App):
                 benchmark_history=benchmark,
             )
             trade_date = self._current_trade_date(stock_code, live_data)
-            sellable_quantity = 0
-            if trade_date:
+            sellable_quantity = None
+            if trade_date and getattr(self, "_trade_ledger_available", True):
                 summary = self._trade_ledger.position_summary(stock_code, trade_date)
-                sellable_quantity = int(summary.get("sellable_quantity") or 0)
+                if summary.get("consistent", True):
+                    # 用可执行可卖量；账本不一致时不能拿原始批次数量当可卖。
+                    sellable_quantity = int(
+                        summary.get("actionable_sellable_quantity") or 0
+                    )
             result = plan_target_cost(
                 holding_shares,
                 average_cost,
@@ -7079,7 +8131,167 @@ class StockMenuBar(rumps.App):
         return str(text).replace("\\", "\\\\").replace('"', '\\"')
 
     def _notify(self, title, subtitle=None, body=None, sound=True, level=None,
-                force_popup=False, popup_body=None):
+                force_popup=False, popup_body=None, *, history=None,
+                record_history=True, allow_after_hours=False, at=None):
+        delivery = dict(
+            title=title, subtitle=subtitle, body=body, sound=sound, level=level,
+            force_popup=force_popup, popup_body=popup_body, history=history,
+            record_history=record_history, allow_after_hours=allow_after_hours, at=at,
+        )
+        store = getattr(self, "_daily_advice_store", None)
+        if store is None or not record_history:
+            return self._deliver_notification(**delivery)
+        if not allow_after_hours and not self._is_market_open(at):
+            return False
+        metadata = dict(history or {})
+        if metadata.get('kind') == 'FIRST_BOARD_RECLAIM_OBSERVATION':
+            return self._deliver_notification(**delivery)
+        code = str(metadata.get("code") or "").lower()
+        positions = (getattr(self, "portfolio", {}) or {}).get("positions", [])
+        matches = [item for item in positions if (
+            str(item.get("code") or "").lower() == code if code else
+            bool(item.get("name") and str(item["name"]) in str(title))
+        )]
+        if len(matches) != 1:
+            if (metadata.get("advice") or {}).get("confirmed"):
+                self.log("当前监控持仓无法唯一匹配，忽略已失效的操作通知", "WARNING")
+                return False
+            return self._deliver_notification(**delivery)
+        position = matches[0]
+        code = str(position["code"]).lower()
+        advice = metadata.get("advice") or None
+        if (advice and priority_number(position.get('quantity')) > 0
+                and getattr(self, '_opportunity_feature_enabled', False)
+                and not self._opportunity_advice_allowed(code, advice, at or datetime.now())):
+            return False
+        if not advice and not re.search(
+            r"持有|现在不卖|减仓|离场|买入|卖出|补仓|接回|加仓|做T|减出",
+            f"{title} {body}",
+        ):
+            return self._deliver_notification(**delivery)
+        live = (getattr(self, "stock_data", {}) or {}).get(code) or {}
+        trade_date = str(metadata.get("quote_date") or live.get("date") or "")[:10]
+        today = (at or datetime.now()).date().isoformat()
+        if trade_date != today:
+            if advice and advice.get("confirmed"):
+                delivery.update(
+                    title=f"{position['name']}｜行情待核实",
+                    body="行情交易日期缺失或已过期，暂停本次操作建议；不沿用旧价格和数量。",
+                    popup_body=None,
+                )
+            return self._deliver_notification(**delivery)
+        price = metadata.get("price", live.get("price"))
+        if advice and advice.get("confirmed") and priority_number(price) <= 0:
+            delivery.update(
+                title=f"{position['name']}｜行情待核实",
+                body="当前有效价格暂缺，暂停本次操作建议，不使用无效价格估算盈亏。",
+                popup_body=None,
+            )
+            return self._deliver_notification(**delivery)
+        with store.lock:
+            if advice and advice.get('confirmed') and advice.get('side') == 'sell':
+                try:
+                    ledger = getattr(self, '_trade_ledger', None)
+                    summary = ledger.position_summary(code, trade_date) if ledger is not None else {}
+                except (OSError, ValueError, TypeError) as error:
+                    self.log(f'发送前可卖资格核对失败 {code}: {error}', 'WARNING')
+                    return False
+                total = int(position.get('quantity') or 0)
+                eligible = PositionEligibility(total_quantity=total,
+                                              sellable_quantity=int(summary.get('sellable_quantity') or 0),
+                                              rolling_quantity=(self._rolling_quantity(code, total)
+                                                                if advice.get('kind') in {'t_sell', 'normal_exit'} else 0))
+                limit = (ordinary_sell_quantity(eligible) if advice.get('kind') in {'t_sell', 'normal_exit'}
+                         else min(total, eligible.sellable_quantity))
+                allowed = min(limit, int(advice.get('quantity') or 0))
+                if (allowed <= 0 or not summary.get('consistent', True) or summary.get('quantity') != total
+                        or self._current_trade_date(code, live) != trade_date
+                        or priority_number(live.get('price')) != priority_number(price)):
+                    return False
+                advice = {**advice, 'quantity': allowed}
+            if (advice and advice.get('kind') == 'holding_add' and advice.get('confirmed')
+                    and getattr(self, '_opportunity_feature_enabled', False)):
+                delivery_now = datetime.now()
+                if (not self._is_market_open(delivery_now)
+                        or not self._opportunity_advice_allowed(code, advice, delivery_now)):
+                    return False
+            try:
+                if getattr(self, "_daily_advice_state_failed", False):
+                    raise ValueError("此前建议持久化失败，需要修复后重启")
+                proposal = store.prepare(
+                    code=code, name=position["name"], trade_date=trade_date,
+                    title=str(title), body=str(body or ""),
+                    quantity=position.get("quantity", 0), cost=position.get("cost"),
+                    price=price, advice=advice,
+                )
+            except (OSError, ValueError, TypeError) as error:
+                self.log(f"当日建议状态不可用 {code}: {error}", "ERROR")
+                delivery.update(
+                    title=f"{position['name']}｜操作计划待复核",
+                    body="当日建议记录不可用，暂停生成操作指令；请核对已有建议与实际持仓。",
+                    popup_body=None,
+                )
+                return self._deliver_notification(**delivery)
+            if proposal is None:
+                if advice and advice.get("confirmed"):
+                    delivery.update(
+                        title=f"{position['name']}｜操作计划待复核",
+                        body="当前持仓数量或交易条件不支持原建议，暂停本次操作指令，请核对持仓。",
+                        popup_body=None,
+                    )
+                return self._deliver_notification(**delivery)
+            if not proposal.send:
+                try:
+                    store.commit(proposal)
+                except (OSError, ValueError, TypeError) as error:
+                    self._daily_advice_state_failed = True
+                    self.log(f"当日建议静默状态保存失败 {code}: {error}", "ERROR")
+                return False
+            metadata.update({
+                "code": code, "name": position["name"], "quote_date": trade_date,
+                "price": price, "advice_plan": proposal.plan,
+                "advice": {**(advice or {}), "confirmed": proposal.action_quantity > 0, "quantity": proposal.action_quantity},
+            })
+            delivery.update(
+                title=proposal.title, body=proposal.body,
+                popup_body=proposal.body, history=metadata,
+            )
+            pending_review = bool(proposal.plan.get("delivery_pending"))
+            try:
+                if not pending_review:
+                    store.reserve(proposal)
+            except (OSError, ValueError, TypeError) as error:
+                self._daily_advice_state_failed = True
+                self.log(f"当日建议发送前保存失败 {code}: {error}", "ERROR")
+                delivery.update(
+                    title=f"{position['name']}｜操作计划待复核",
+                    body="当日建议记录不可用，暂停操作指令；请核对已有建议与实际持仓。",
+                    popup_body=None, history=history,
+                )
+                return self._deliver_notification(**delivery)
+            try:
+                sent = self._deliver_notification(**delivery)
+            except Exception:
+                self._daily_advice_state_failed = True
+                raise
+            if sent:
+                try:
+                    store.commit(proposal)
+                except (OSError, ValueError, TypeError) as error:
+                    self._daily_advice_state_failed = True
+                    self.log(f"通知已提交但当日建议记录保存失败 {code}: {error}", "ERROR")
+                    return False
+            elif not pending_review:
+                try:
+                    store.rollback(proposal)
+                except (OSError, ValueError, TypeError) as error:
+                    self._daily_advice_state_failed = True
+                    self.log(f"通知发送失败且待发送记录回滚失败 {code}: {error}", "ERROR")
+            return sent
+
+    def _deliver_notification(self, title, subtitle=None, body=None, sound=True, level=None,
+                              force_popup=False, popup_body=None, *, history=None,
+                              record_history=True, allow_after_hours=False, at=None):
         """发 macOS 系统通知。
 
         通道优先级（2026-09-30 实测定型）：
@@ -7100,7 +8312,15 @@ class StockMenuBar(rumps.App):
         body。真预警时两边本就该显示同一份告警内容；只有自测这类"验通道
         本身"的文案才需要分流，否则通知和对话框各弹一份同样的字，用户看不出
         自己在验哪一层。body 归系统通知，popup_body 归屏幕打断。
+
+        盘中提醒只在 A 股交易时段送达。收盘后重算持仓或补生成定稿时仍会
+        计算信号，但不会补发已经失去时效的系统通知；只有用户主动点击
+        「测试通知」时才用 allow_after_hours=True 绕过。
         """
+        if not allow_after_hours and not self._is_market_open(at):
+            if hasattr(self, "log"):
+                self.log(f"非交易时段，跳过系统通知: {title}", "DEBUG")
+            return False
         title = str(title)[:120]
         body = str(body or "")[:1000]
         # 横幅正文缺省复用通知正文；显式传了才分流
@@ -7119,6 +8339,10 @@ class StockMenuBar(rumps.App):
             )
             if ok:
                 self.log(f"通知已发送 [{channel}] level={level_name}: {title}", "INFO")
+                if record_history:
+                    self._record_alert_history(
+                        title, subtitle, body, level_name, channel, history
+                    )
                 if urgent:
                     self._raise_urgency(title, subtitle, body, popup_body, level_name,
                                         force_popup=force_popup)
@@ -7141,6 +8365,10 @@ class StockMenuBar(rumps.App):
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
                 self.log(f"通知已发送 [terminal-notifier] level={level_name}: {title}", "INFO")
+                if record_history:
+                    self._record_alert_history(
+                        title, subtitle, body, level_name, "terminal-notifier", history
+                    )
                 if urgent:
                     self._raise_urgency(title, subtitle, body, popup_body, level_name,
                                         force_popup=force_popup)
@@ -7162,7 +8390,15 @@ class StockMenuBar(rumps.App):
                 ["osascript", "-e", script], check=True, timeout=10,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-            self.log(f"通知已发送 [osascript] level={level_name}: {title}", "INFO")
+            self.log(
+                f"通知命令已执行 [osascript] level={level_name}: {title}；"
+                "该通道退出码为 0 不代表系统实际展示，送达未确认",
+                "WARNING",
+            )
+            if record_history:
+                self._record_alert_history(
+                    title, subtitle, body, level_name, "osascript", history
+                )
             if urgent:
                 self._raise_urgency(title, subtitle, body, popup_body, level_name,
                                     force_popup=force_popup)
@@ -7401,7 +8637,8 @@ class StockMenuBar(rumps.App):
                 "🚨 告警打断测试",
                 "danger 级 · 与盘中暴跌同一链路",
                 "系统通知：应弹出提醒。若只落进通知列表，是被专注模式压掉了。",
-                level='danger', force_popup=True,
+                level='danger', force_popup=True, record_history=False,
+                allow_after_hours=True,
                 popup_body="置顶横幅：走盘中暴跌那条 danger 级打断链路，必定置顶可见。\n"
                            "点「知道了」关闭。音效 + Dock 弹跳同属这层。",
             )
@@ -7483,6 +8720,8 @@ class StockMenuBar(rumps.App):
                         f"🧪 模拟信号（不执行）｜{scenario['name']}",
                         f"现价 {scenario['params']['price']:.2f}",
                         guarded.text,
+                        record_history=False,
+                        allow_after_hours=True,
                         )
                     sent_count += 1
                     self.log(f"测试盘中信号: {scenario['name']}", "INFO")
@@ -7506,7 +8745,6 @@ class StockMenuBar(rumps.App):
         if intraday:
             intraday_key = f"{result['code']}_{intraday['type']}"
             if intraday_key not in self._portfolio_signals:
-                self._portfolio_signals[intraday_key] = True
                 trade_date = (
                     result.get("trade_date")
                     or result.get("data_as_of")
@@ -7538,12 +8776,17 @@ class StockMenuBar(rumps.App):
                     action_kind_for_signal(intraday.get("type"), raw_intraday_text),
                     default_label=intraday.get("type") or "",
                 )
+                sent = False
                 try:
-                    self._notify(
+                    sent = self._notify(
                         notification_title,
                         f"现价 {result['price']:.2f}",
                         notification_body,
-                        )
+                    )
+                except Exception as error:
+                    self.log(f"发送盘中信号提醒失败: {error}", "WARNING")
+                if sent:
+                    self._portfolio_signals[intraday_key] = True
                     self.log(
                         f"盘中信号通知: {notification_title} - {notification_body}",
                         "INFO",
@@ -7553,67 +8796,26 @@ class StockMenuBar(rumps.App):
                         f"｜原始提示：{intraday.get('notification_body') or ''}",
                         "DEBUG",
                     )
-                except Exception as error:
-                    self.log(f"发送盘中信号提醒失败: {error}", "WARNING")
+                else:
+                    # 通知失败不能当作已提醒：退还信号计数，下一轮可重试。
+                    release_intraday_signal(
+                        result["code"], intraday.get("type")
+                    )
+                    self.log(
+                        f"盘中信号通知未送达，保留待重试: {notification_title}",
+                        "WARNING",
+                    )
 
-        # ── 持仓状态变化通知 ──
-        signal = result["signal"]
+        decision = decision_for_result(result)
+        state_key = f"{decision['state']}|{decision['fresh']}|{decision['reason']}"
         previous = self._portfolio_signals.get(result["code"])
-        self._portfolio_signals[result["code"]] = signal
-        # 「买入确认」已随突破信号一并退役（回测显示突破负超额，不再产生买入确认）
-        if signal == previous or signal not in ("买入观察", "减仓风险", "趋势转弱观察", "冲高做T"):
+        self._portfolio_signals[result["code"]] = state_key
+        if previous == state_key or decision["state"] not in {"EXIT", "REDUCE", "WATCH"}:
             return
-        short_actions = {
-            "买入观察": "回踩上行 M20 企稳，等待确认后分批观察",
-            "减仓风险": "高位趋势走坏或确认破位，清仓离场（可分批执行）",
-            "趋势转弱观察": "M20失守｜暂不加仓，等收回确认",
-            "冲高做T": "乖离过大，可分批做 T，回踩接回",
-        }
-        if signal == "减仓风险" and not result.get("exit_directive_ok", True):
-            # 基本面未亮红灯 + 价格不高 + 仓位小：不喊「清仓离场」，
-            # 只提示风险事实（2026-10-22 招商证券被直接劝退）。
-            short_actions["减仓风险"] = (
-                "确认破位：基本面未亮红灯、价格不高、仓位轻，仅提示风险事实；"
-                "是否处置等盘中确认，不必直接撤出"
-            )
-        subtitle = f"现价 {result['price']:.2f}"
-        raw_message = short_actions.get(signal, "请查看持仓分析报告")
-        trade_date = (
-            result.get("trade_date")
-            or result.get("data_as_of")
-            or self._current_trade_date(
-                result["code"],
-                (getattr(self, "stock_data", {}) or {}).get(result["code"]),
-            )
-        )
-        guarded_state = guard_intraday_signal(
-            signal,
-            raw_message,
-            PositionEligibility(
-                total_quantity=int(result.get("quantity") or 0),
-                sellable_quantity=int(result.get("sellable_quantity") or 0),
-                today_locked_quantity=int(result.get("today_locked_quantity") or 0),
-            ),
-            evidence=None,
-            trade_date=trade_date,
-            invalidation_price=result.get("support") or 0.0,
-        )
-        message = guarded_state.text
-        title = guarded_notification_title(
-            guarded_state,
-            result["name"],
-            action_kind_for_signal(signal, raw_message),
-            default_label=signal,
-            separator="·",
-        )
         try:
-            self._notify(
-                title,
-                subtitle,
-                message,
-            )
+            self._notify(f"{result['name']}·{decision['label']}", f"现价 {result['price']:.2f}", decision["reason"])
         except Exception as error:
-            self.log(f"发送持仓提醒失败: {error}", "WARNING")
+            self.log(f"发送持仓状态提醒失败: {error}", "WARNING")
 
     def _fundamental_health_for(self, code, name, price=None, cost=0.0, support=0.0):
         """读基本面健康缓存；对浮亏较深或已破位的持仓按需后台补拉（有缓存用缓存）。
@@ -7647,8 +8849,23 @@ class StockMenuBar(rumps.App):
             from fundamentals import fetch_and_analyze
 
             result, _report = fetch_and_analyze(code, name)
-            analyzed_at = datetime.now().strftime("%Y-%m-%d %H:%M")
-            fh.publish(code, fh.grade_result(result, analyzed_at=analyzed_at))
+            # analyzed_at 优先用数据实际报告期（最新报告期期末日），
+            # 与 PortfolioAdditionService 的口径一致
+            latest = getattr(result, "latest", None)
+            report_date = getattr(latest, "date", "")
+            analyzed_at = (
+                report_date[:10]
+                if isinstance(report_date, str) and len(report_date) >= 10
+                else ""
+            ) or datetime.now().strftime("%Y-%m-%d %H:%M")
+            # 双缓存统一：一次抓取同时写 fh 内存缓存与加仓链持久快照，
+            # 避免「提醒链认为 14 天要补拉、加仓链认为 30 天新鲜」各拉各的
+            store = getattr(self.addition_service, "store", None)
+            fh.publish_shared(
+                code, result, analyzed_at=analyzed_at,
+                fetched_at=datetime.now().isoformat(timespec="seconds"),
+                store=store,
+            )
             self.log(f"基本面健康判断已更新: {name}", "INFO")
         except Exception as error:
             self.log(f"基本面补拉失败 {name}: {error}", "WARNING")
@@ -7718,7 +8935,12 @@ class StockMenuBar(rumps.App):
                 name=data.get("name", code),
                 price=price,
                 change_pct=float(data.get("change_pct", 0) or 0),
-                volume_ratio=data.get("volume_ratio") or None,
+                volume_ratio=(
+                    (result or {}).get("volume_ratio")
+                    or (result or {}).get("unified_volume_ratio")
+                    or data.get("volume_ratio")
+                    or None
+                ),
                 cumulative_turnover=float(data.get("turnover", 0) or 0),
                 timestamp=clock.at.timestamp(),
                 atr_pct=(float(atr_value) / price * 100) if atr_value and price > 0 else None,
@@ -7828,43 +9050,64 @@ class StockMenuBar(rumps.App):
         for code, name, data in self._iter_holding_ticks():
             try:
                 clock = parse_quote_clock(data)
-                if clock is None:
+                if clock is None or not is_ignition_detection_time(clock.at):
                     continue
                 sample = IgnitionSample(
                     code=code,
                     name=name,
                     price=float(data.get("price") or 0),
                     cumulative_volume=float(data.get("volume") or 0),
-                    timestamp=clock.at.timestamp(),
+                    cumulative_turnover=float(data.get("turnover") or 0),
+                    session_high=float(data.get("high") or data.get("price") or 0),
+                    timestamp=session_elapsed_seconds(clock.at),
                 )
-                alert = self._ignition_tracker.update(sample, clock.day)
+                flow_snapshot = self._capital_flow_cache.get(code, now=clock.at)
+                fund_flow = None
+                if flow_snapshot is not None and flow_snapshot.net_yi is not None:
+                    fund_flow = self._intraday_flow_tracker.observe(
+                        key=code,
+                        day=flow_snapshot.quote_date or clock.day,
+                        at=flow_snapshot.as_of,
+                        net_yi=flow_snapshot.net_yi,
+                        net_ratio_pct=flow_snapshot.net_ratio_pct,
+                        turnover_yi=flow_snapshot.turnover_yi,
+                    )
+                alert = self._ignition_tracker.update(
+                    sample, clock.day, fund_flow=fund_flow
+                )
                 if alert is not None:
                     self._notify_ignition(alert)
             except Exception as error:
                 self.log(f"盘中点火检测失败 {name}: {error}", "WARNING")
 
     def _notify_ignition(self, alert):
-        """盘中点火强提醒：通知 + 弹窗双通道（用户明确要求弹窗）。"""
+        """量价异动通知；高质量点火额外强提醒。"""
         body = (
             f"5 分钟量能约为前 30 分钟均量的 {alert.volume_ratio:.1f} 倍，"
-            f"现价 {alert.price:.2f} 突破整理平台上沿 {alert.platform_top:.2f}。"
-            "盘面异动事实，非买入指令。"
+            f"5 分钟成交额 {alert.short_turnover / 10000:.0f} 万元；"
+            f"现价 {alert.price:.2f}，较整理平台上沿 {alert.platform_top:.2f} "
+            f"突破 {alert.breakout_pct * 100:.2f}%。"
+            f"{alert.fund_flow_summary} "
+            "仅为量价异动事实，不代表趋势启动，非买入指令。"
         )
-        title = f"🔥 {alert.name} 盘中点火"
+        if alert.level == "ignition":
+            title = f"🔥 {alert.name} {'尾盘强势异动' if alert.tail else '盘中点火'}"
+        else:
+            title = f"📊 {alert.name} {'尾盘量价异动' if alert.tail else '量价异动'}"
+        notify_level = "warning" if alert.level == "ignition" else "info"
         try:
-            self._notify(title, f"现价 {alert.price:.2f}", body, level="warning")
-            self.log(f"盘中点火: {title} - {body}", "INFO")
+            self._notify(title, f"现价 {alert.price:.2f}", body, level=notify_level)
+            self.log(f"量价异动: {title} - {body}", "INFO")
         except Exception as error:
-            self.log(f"盘中点火通知失败: {error}", "WARNING")
-        # 强提醒弹窗：走告警对话框，强制弹出（不理会冷却——点火是罕见事件，
-        # 每只每天最多一次，由 tracker 保证不刷屏）。
-        try:
-            self._show_alert_dialog(
-                title, f"现价 {alert.price:.2f}", body, "warning",
-                label="盘中异动",
-            )
-        except Exception as error:
-            self.log(f"盘中点火弹窗失败: {error}", "WARNING")
+            self.log(f"量价异动通知失败: {error}", "WARNING")
+        if alert.level == "ignition":
+            try:
+                self._show_alert_dialog(
+                    title, f"现价 {alert.price:.2f}", body, "warning",
+                    label="盘中异动",
+                )
+            except Exception as error:
+                self.log(f"盘中点火弹窗失败: {error}", "WARNING")
 
     @staticmethod
     def _intraday_policy_intent(signal):
@@ -7919,7 +9162,43 @@ class StockMenuBar(rumps.App):
         volume_inputs=None,
         divergence_context=None,
     ):
-        intent = self._intraday_policy_intent(signal)
+        if signal.signal_type == IntradaySignalType.PULLBACK:
+            volume_args = volume_inputs or {}
+            market_bottom = build_intraday_volume_context(
+                market_turnover=volume_args.get("market_turnover"),
+                recent_market_turnovers=volume_args.get("recent_market_turnovers") or (),
+                market_change_pct=volume_args.get("market_change_pct"),
+                market_price=volume_args.get("market_index_price"),
+                market_low_price=volume_args.get("market_index_low_price"),
+            )
+            market_change = self._safe_float(volume_args.get("market_change_pct"), None)
+            if market_change is not None and market_change < 0 and not market_bottom.market_bottom_confirmed:
+                message = (
+                    "大盘仍处下跌过程中，需先看到下跌动能减弱（从日内低点反弹至少0.5%）"
+                    "且两市预估成交额达到近5日中位数的1.2倍；当前条件未同时确认，仅观察，不抄底。"
+                )
+                return IntradaySignal(
+                    signal_type=IntradaySignalType.TRADE_WAIT,
+                    title=f"🔎 {name} 大盘抄底条件待确认",
+                    body=message,
+                    notification_body=message,
+                )
+            if market_change is not None and market_change < 0:
+                message = (
+                    "大盘当日跌幅达到0.8%，且现价较日内低点反弹至少0.5%，"
+                    "且两市预估成交额达到近5日中位数的1.2倍；仅构成可能的抄底观察点，"
+                    "不代表买入信号，仍需个股条件和本地动作守卫确认。"
+                )
+                return IntradaySignal(
+                    signal_type=signal.signal_type,
+                    title=f"🔎 {name} 大盘止跌条件初步满足",
+                    body=message,
+                    notification_body=message,
+                    advice=signal.advice,
+                )
+            return signal
+        intent = ("reentry" if signal.signal_type in {IntradaySignalType.T_BUY, IntradaySignalType.RECLAIM_SUPPORT}
+                  else self._intraday_policy_intent(signal))
         if intent == "hold":
             return signal
         now = now or datetime.now()
@@ -7988,12 +9267,61 @@ class StockMenuBar(rumps.App):
                 price_location=divergence_context.get("price_location"),
                 bias_pct=divergence_context.get("bias_pct"),
             )
+            volume_args = volume_inputs or {}
             volume_context = build_intraday_volume_context(
-                **(volume_inputs or {}),
+                market_turnover=volume_args.get("market_turnover"),
+                recent_market_turnovers=volume_args.get("recent_market_turnovers") or (),
+                market_change_pct=volume_args.get("market_change_pct"),
+                market_price=volume_args.get("market_index_price"),
+                market_low_price=volume_args.get("market_index_low_price"),
+                stock_volume_ratio=volume_args.get("stock_volume_ratio"),
+                price_change_pct=volume_args.get("price_change_pct"),
                 bars15=bars15,
                 price=price,
                 support=support,
             )
+            volume_context = {
+                key: getattr(volume_context, key)
+                for key in (
+                    "market_turnover_ratio", "market_expanding", "market_bottom_confirmed",
+                    "stock_volume_ratio",
+                    "stock_volume_confirming", "bar_volume_ratio", "bar_volume_confirming",
+                    "absorption_confirmed", "blowoff_risk",
+                )
+            }
+            current_bars15 = [
+                bar for bar in bars15
+                if str(bar.get("timestamp") or "")[:10] == str(trade_date)[:10]
+            ]
+            pullback_volume_confirmed = False
+            if len(current_bars15) >= 2:
+                previous_bar, last_bar = current_bars15[-2:]
+                try:
+                    pullback_volume_confirmed = bool(
+                        (volume_inputs or {}).get("stock_volume_ratio") is not None
+                        and float((volume_inputs or {}).get("stock_volume_ratio")) <= 1.0
+                        and float(last_bar["volume"]) >= float(previous_bar["volume"])
+                    )
+                except (KeyError, TypeError, ValueError):
+                    pullback_volume_confirmed = False
+            market_change = (volume_inputs or {}).get("market_change_pct")
+            sector_change = (volume_inputs or {}).get("sector_change_pct")
+            volume_context.update({
+                "market_change_pct": market_change,
+                "pullback_volume_confirmed": pullback_volume_confirmed,
+                "market_reentry_confirmed": bool(
+                    (
+                        volume_context.get("market_expanding") is True
+                        and self._safe_float(market_change, None) is not None
+                        and self._safe_float(market_change, 0.0) >= 0
+                    )
+                    or volume_context.get("market_bottom_confirmed") is True
+                ),
+                "sector_reentry_confirmed": bool(
+                    self._safe_float(sector_change, None) is not None
+                    and self._safe_float(sector_change, 0.0) >= 0
+                ),
+            })
         except Exception as error:
             self.log(f"盘中双周期证据获取失败 {name}: {error}", "WARNING")
             bars15, bars30, bars60 = [], [], []
@@ -8010,12 +9338,34 @@ class StockMenuBar(rumps.App):
                 price_location=divergence_context.get("price_location"),
                 bias_pct=divergence_context.get("bias_pct"),
             )
+            volume_args = volume_inputs or {}
             volume_context = build_intraday_volume_context(
-                **(volume_inputs or {}),
+                market_turnover=volume_args.get("market_turnover"),
+                recent_market_turnovers=volume_args.get("recent_market_turnovers") or (),
+                market_change_pct=volume_args.get("market_change_pct"),
+                market_price=volume_args.get("market_index_price"),
+                market_low_price=volume_args.get("market_index_low_price"),
+                stock_volume_ratio=volume_args.get("stock_volume_ratio"),
+                price_change_pct=volume_args.get("price_change_pct"),
                 bars15=[],
                 price=price,
                 support=support,
             )
+            volume_context = {
+                key: getattr(volume_context, key)
+                for key in (
+                    "market_turnover_ratio", "market_expanding", "market_bottom_confirmed",
+                    "stock_volume_ratio",
+                    "stock_volume_confirming", "bar_volume_ratio", "bar_volume_confirming",
+                    "absorption_confirmed", "blowoff_risk",
+                )
+            }
+            volume_context.update({
+                "market_change_pct": (volume_inputs or {}).get("market_change_pct"),
+                "pullback_volume_confirmed": False,
+                "market_reentry_confirmed": False,
+                "sector_reentry_confirmed": False,
+            })
 
         try:
             summary = self._trade_ledger.position_summary(code, trade_date)
@@ -8032,17 +9382,41 @@ class StockMenuBar(rumps.App):
             today_locked_quantity=int(summary.get("today_locked_quantity") or 0),
             buy_capacity_quantity=int(buy_capacity_quantity or 0),
             ledger_consistent=bool(summary.get("consistent", True)),
+            rolling_quantity=(self._rolling_quantity(code, summary.get('quantity', 0))
+                              if intent in {'t_sell', 'do_t', 'normal_exit'} else 0),
         )
+        t_round_trip = None
+        if intent in {"t_sell", "do_t"}:
+            planned = ordinary_sell_quantity(eligibility)
+            atr_pct = priority_number((volume_inputs or {}).get('atr_pct'))
+            band = min(2., max(.5, atr_pct * .3)) / 100.
+            anchor = max(price * (1 - band), (signal.t_rebuy_anchor or support) * (1 + band))
+            t_round_trip = estimate_t_round_trip(
+                code,
+                price,
+                anchor,
+                planned,
+            )
         invalidation = (
             support
-            if intent == "buy"
+            if intent in {"buy", "reentry", "t_buy"}
             else float((historical_context or {}).get("invalidation_price") or 0)
         )
         decision = evaluate_trade_action(
             intent, evidence, eligibility, invalidation_price=invalidation,
             permissions=permissions, trend=trend, high_position=high_position,
-            volume_context=volume_context,
+            volume_context=volume_context, t_round_trip=t_round_trip,
         )
+        advice = {
+            "side": "buy" if intent in {"buy", "add", "reentry", "t_buy"} else "sell",
+            "intent": intent,
+            "confirmed_at": evidence.last_completed_15m,
+            "kind": decision.action.name.lower(),
+            "quantity": decision.max_buy_quantity or decision.max_sell_quantity,
+            "confirmed": False,
+        }
+        if intent in {'t_sell', 'do_t'}:
+            advice['rebuy_anchor'] = anchor
 
         if decision.action == DecisionAction.WAIT:
             guarded = guard_actionable_copy(
@@ -8050,6 +9424,7 @@ class StockMenuBar(rumps.App):
                 trade_date=trade_date, invalidation_price=invalidation,
                 max_quantity=decision.max_sell_quantity,
                 volume_context=volume_context,
+                t_round_trip=t_round_trip,
             )
             tactics = getattr(self, "_intraday_tactics", None)
             if tactics is not None:
@@ -8063,6 +9438,7 @@ class StockMenuBar(rumps.App):
                 title=guarded_notification_title(guarded, name, intent),
                 body=f"{guarded.text}\n原始盘口条件已记录，等待确认后再评估。",
                 notification_body=guarded.text,
+                advice=advice,
             )
         if decision.action == DecisionAction.NEXT_DAY_REVIEW:
             guarded = guard_actionable_copy(
@@ -8070,16 +9446,18 @@ class StockMenuBar(rumps.App):
                 trade_date=trade_date, invalidation_price=invalidation,
                 max_quantity=decision.max_sell_quantity,
                 volume_context=volume_context,
+                t_round_trip=t_round_trip,
             )
             return IntradaySignal(
                 signal_type=IntradaySignalType.NEXT_DAY_REVIEW,
                 title=guarded_notification_title(guarded, name, intent),
                 body=guarded.text,
                 notification_body=guarded.text,
+                advice=advice,
             )
         if decision.action == DecisionAction.BUY_SMALL:
             guarded = guard_actionable_copy(
-                "buy", decision.message, eligibility, evidence,
+                intent, decision.message, eligibility, evidence,
                 trade_date=trade_date, invalidation_price=invalidation,
                 volume_context=volume_context,
             )
@@ -8088,6 +9466,7 @@ class StockMenuBar(rumps.App):
                 title=guarded_notification_title(guarded, name, "buy"),
                 body=guarded.text,
                 notification_body=guarded.text,
+                advice={**advice, "confirmed": guarded.level == "actionable"},
             )
         if decision.action == DecisionAction.RISK_EXIT:
             guarded = guard_actionable_copy(
@@ -8101,6 +9480,7 @@ class StockMenuBar(rumps.App):
                 title=guarded_notification_title(guarded, name, "risk_exit"),
                 body=guarded.text,
                 notification_body=guarded.text,
+                advice={**advice, "confirmed": guarded.level == "actionable"},
             )
         if decision.action == DecisionAction.RISK_REDUCE:
             guarded = guard_actionable_copy(
@@ -8114,6 +9494,7 @@ class StockMenuBar(rumps.App):
                 title=guarded_notification_title(guarded, name, "risk_reduce"),
                 body=guarded.text,
                 notification_body=guarded.text,
+                advice={**advice, "confirmed": guarded.level == "actionable"},
             )
         if decision.action == DecisionAction.NORMAL_EXIT:
             guarded = guard_actionable_copy(
@@ -8126,18 +9507,22 @@ class StockMenuBar(rumps.App):
                 title=guarded_notification_title(guarded, name, "normal_exit"),
                 body=guarded.text,
                 notification_body=guarded.text,
+                advice={**advice, "confirmed": guarded.level == "actionable"},
             )
         if decision.action == DecisionAction.T_SELL:
             guarded = guard_actionable_copy(
                 "t_sell", decision.message, eligibility, evidence,
                 trade_date=trade_date,
+                max_quantity=decision.max_sell_quantity,
                 volume_context=volume_context,
+                t_round_trip=t_round_trip,
             )
             return IntradaySignal(
                 signal_type=IntradaySignalType.T_SELL,
                 title=guarded_notification_title(guarded, name, "t_sell"),
                 body=guarded.text,
                 notification_body=guarded.text,
+                advice={**advice, "confirmed": guarded.level == "actionable"},
             )
         return signal
 
@@ -8163,6 +9548,10 @@ class StockMenuBar(rumps.App):
             # 获取实时行情
             live = self.stock_data.get(code)
             if not live or live.get("price") is None:
+                continue
+            quote_day = str(live.get("date") or "")[:10]
+            if quote_day and quote_day != datetime.now().strftime("%Y-%m-%d"):
+                # 工作日节假日/行情滞后时不能拿上一交易日快照生成“盘中”信号。
                 continue
             trade_date = self._current_trade_date(code, live)
 
@@ -8210,7 +9599,9 @@ class StockMenuBar(rumps.App):
                 cost=cost,
                 atr_pct=atr_pct,
                 total_capital=float(self.portfolio.get("total_capital", 0) or 0),
-                available_capital=float(self.portfolio.get("available_capital", 0) or 0),
+                # 可用资金双义：键缺失/None = 未填（未知，不拿它卡数量）；
+                # 显式 0 = 真实无现金（不给补仓数量）。不能再用 `or 0` 折叠
+                available_capital=self._optional_capital("available_capital"),
                 initial_entry_pct=float(self.portfolio.get("initial_entry_pct", 5) or 5),
                 max_position_pct=float(self.portfolio.get("max_position_pct", 20) or 20),
                 fundamental_health=health,
@@ -8387,10 +9778,16 @@ class StockMenuBar(rumps.App):
                     high_position=entry.get("high_position"),
                     historical_context=historical_context,
                     volume_inputs={
+                        'atr_pct': atr_pct,
                         "market_turnover": market_context["values"].get("predicted_market_turnover"),
                         "recent_market_turnovers": market_context["values"].get("recent_market_turnovers") or (),
                         "stock_volume_ratio": vr,
                         "price_change_pct": change_pct,
+                        "market_change_pct": market_context["values"].get("market_change_pct"),
+                        "market_index_price": market_context["values"].get("market_index_price"),
+                        "market_index_low_price": market_context["values"].get("market_index_low_price"),
+                        "market_index_high_price": market_context["values"].get("market_index_high_price"),
+                        "sector_change_pct": market_context["values"].get("sector_change_pct"),
                     },
                     divergence_context={
                         "price_location": price_location,
@@ -8474,20 +9871,32 @@ class StockMenuBar(rumps.App):
                     if flow_level == "danger":
                         notification_body += "｜资金确认风险"
                 # 发送通知
+                sent = False
                 try:
-                    self._notify(
+                    sent = self._notify(
                         signal.title,
                         f"现价 {price:.2f}",
                         notification_body,
                         level=flow_level,
-                        )
+                        history={
+                            "code": code, "name": name, "quote_date": trade_date,
+                            "price": price, "advice": signal.advice,
+                        },
+                    )
+                except Exception as error:
+                    self.log(f"发送盘中信号提醒失败: {error}", "WARNING")
+                if sent:
                     self.log(
                         f"盘中信号通知: {signal.title} - {notification_body}",
                         "INFO",
                     )
                     self.log(f"盘中信号详情: {signal.body}", "DEBUG")
-                except Exception as error:
-                    self.log(f"发送盘中信号提醒失败: {error}", "WARNING")
+                else:
+                    self._intraday_tactics.release_signal(code, signal.signal_type)
+                    self.log(
+                        f"盘中信号通知未送达，保留待重试: {signal.title}",
+                        "WARNING",
+                    )
 
     def _intraday_market_context(self, code):
         """返回做T环境过滤所需的统一市场、板块上下文。"""
@@ -8561,6 +9970,7 @@ class StockMenuBar(rumps.App):
             "leader_note": "",
             "market_index_price": self._safe_float(index_quote.get("price"), None),
             "market_index_high_price": self._safe_float(index_quote.get("high"), None),
+            "market_index_low_price": self._safe_float(index_quote.get("low"), None),
             "industry_breadth": industry_breadth,
             "concept_breadth": concept_breadth,
             "recent_market_turnovers": recent_turnovers,
@@ -8756,8 +10166,12 @@ class StockMenuBar(rumps.App):
                 name=row.get("name", code),
                 price=float(row.get("price") or 0),
                 prev_close=float(row.get("prev") or 0),
-                ask1_vol=float(row.get("ask1_vol") or 0),
-                ask1_price=float(row.get("ask1_price") or 0),
+                ask1_vol=(
+                    float(row["ask1_vol"]) if row.get("ask1_vol") is not None else None
+                ),
+                ask1_price=(
+                    float(row["ask1_price"]) if row.get("ask1_price") is not None else None
+                ),
                 amount=float(row.get("amount") or 0),
                 volume=float(row.get("volume") or 0),
             )
@@ -8915,6 +10329,10 @@ class StockMenuBar(rumps.App):
         """盘中每个半小时槽位最多分析一次。"""
         if not self.portfolio.get("positions"):
             return
+        # 工作日节假日没有官方日历；用指数行情日期判断，上一交易日的快照
+        # 不再当成今天盘中数据做持仓分析。
+        if not self._quotes_are_for_today():
+            return
         slot = self._intraday_indicator_slot(datetime.now())
         if slot is None or slot == self._last_portfolio_analysis_slot:
             return
@@ -8930,6 +10348,7 @@ class StockMenuBar(rumps.App):
     def _run_portfolio_analysis(self, slot):
         results = []
         technical_by_code = {}
+        opportunity_fingerprint = portfolio_opportunity_fingerprint(self.portfolio)
         try:
             for position in self.portfolio.get("positions", []):
                 try:
@@ -8945,11 +10364,11 @@ class StockMenuBar(rumps.App):
                         "", str(position.get("code") or "").strip().lower()
                     ):
                         position["name"] = live_name
-                    history = self.get_stock_analysis_history(position["code"], data_length=240)
+                    history = self.get_stock_analysis_history(position["code"], data_length=320)
                     benchmark = None
                     if position["code"] != "sh000001":
                         try:
-                            benchmark = self.get_stock_analysis_history("sh000001", data_length=240)
+                            benchmark = self.get_stock_analysis_history("sh000001", data_length=320)
                         except Exception as benchmark_error:
                             self.log(f"获取相对大盘基准失败: {benchmark_error}", "WARNING")
                     technical = analyze_history(
@@ -8959,6 +10378,10 @@ class StockMenuBar(rumps.App):
                         live_data=live,
                         benchmark_history=benchmark,
                     )
+                    if getattr(self, '_opportunity_feature_enabled', False):
+                        technical = self._with_live_holding_permissions(
+                            position['code'], technical, live, {**self.portfolio, **position}, datetime.now(),
+                        )
                     technical_by_code[position["code"]] = technical
                     leader_hold, leader_note = self._leader_hold_for(position["code"])
                     result = evaluate_position(
@@ -8972,6 +10395,25 @@ class StockMenuBar(rumps.App):
                         leader_hold=leader_hold,
                         leader_note=leader_note,
                     )
+                    try:
+                        priority_now = datetime.now()
+                        priority_bars = self._intraday_bar_fetcher(position["code"], 15, 80, priority_now)
+                        priority_evidence = build_timeframe_evidence(
+                            priority_bars, [], price=result["price"], support=result["support"],
+                            resistance=result["resistance"], now=priority_now, quote_date=result.get("trade_date"),
+                        )
+                        confirmed = (priority_evidence.risk_complete and priority_evidence.risk_confirmed
+                                     and priority_evidence.risk_confirmations >= 3)
+                        atr_pct = priority_number((result.get("volatility") or {}).get("atr_pct"))
+                        exit_reference = result["support"] * (1 - max(2.0, atr_pct * 1.5) / 100)
+                        result["priority_evidence"] = {
+                            "risk_confirmed": confirmed,
+                            "exit_triggered": confirmed and result["price"] < exit_reference
+                                and result["price"] < priority_number(result.get("ma20")) * 0.995,
+                        }
+                    except Exception as priority_error:
+                        result["priority_evidence"] = {}
+                        self.log(f"持仓优先级确认证据暂缺 {position['code']}: {priority_error}", "WARNING")
                     results.append(result)
                     self._send_portfolio_notification(result)
                 except Exception as error:
@@ -8982,14 +10424,23 @@ class StockMenuBar(rumps.App):
             self._last_portfolio_results = results
             self.risk_results = results
 
-            # 原始逐股 dump：不进菜单，只作排查用（紧凑版砍掉的字段都在这里）
-            try:
-                report = format_portfolio_report(results, self.portfolio)
-                with open(self.portfolio_analysis_file, "w", encoding="utf-8") as handle:
-                    handle.write(report)
-            except Exception:
-                self.log(f"持仓原始 dump 写入失败:\n{traceback.format_exc()}", "ERROR")
+            # 原始逐股 dump：不进菜单，只作排查用（紧凑版砍掉的字段都在这里）。
+            # 统一在加仓评估与 priority_buy_approved 注入之后写一次，
+            # 避免同一路径连续两次写同一文件、第一次立即被覆盖。
 
+            addition_holdings = [
+                {"code": item.get("code"), "name": item.get("name"), "quantity": item.get("quantity")}
+                for item in self.portfolio.get("positions", [])
+                if priority_number(item.get("quantity")) > 0
+            ]
+            unresolved = any(decision_for_result(item)["order"] <= 3 for item in results)
+            analyzed_codes = {item.get("code") for item in results}
+            unresolved = unresolved or any(
+                item["code"] not in analyzed_codes for item in addition_holdings
+            )
+            self._last_addition_assessment = {
+                "holdings": addition_holdings, "paused": unresolved, "evaluations": (),
+            }
             try:
                 now = datetime.now()
                 addition_inputs = self.addition_service.prepare_inputs(
@@ -9000,6 +10451,11 @@ class StockMenuBar(rumps.App):
                 addition_evaluations = tuple(
                     assess_holding(item, now) for item in addition_inputs
                 )
+                self._last_addition_assessment["evaluations"] = addition_evaluations
+                self._last_addition_assessment.update({
+                    "inputs": {item.code: item for item in addition_inputs if getattr(item, 'code', None)},
+                    "generated_at": now.isoformat(), "fingerprint": opportunity_fingerprint,
+                })
                 addition_recommendation = select_addition_candidate(
                     addition_inputs,
                     now,
@@ -9011,14 +10467,35 @@ class StockMenuBar(rumps.App):
                     and isinstance(item.fundamental.analyzed_at, str)
                     and item.fundamental.analyzed_at
                 ]
-                self._last_addition_assessment = {
+                if unresolved and addition_recommendation is not None:
+                    from dataclasses import replace
+                    addition_recommendation = replace(
+                        addition_recommendation, selected=False, shares=0, amount=0,
+                        reasons=("先处理未解决风险或缺失数据，暂不新增",),
+                    )
+                for item in results:
+                    item["priority_buy_approved"] = bool(
+                        not getattr(self, '_opportunity_feature_enabled', False)
+                        and not unresolved and addition_recommendation is not None
+                        and addition_recommendation.selected
+                        and addition_recommendation.shares > 0 and item["code"] == addition_recommendation.code)
+                self._last_addition_assessment.update({
                     "recommendation": addition_recommendation,
                     "evaluations": addition_evaluations,
                     "data_date": max(addition_dates) if addition_dates else "",
-                }
+                })
             except Exception as error:
-                self._last_addition_assessment = {"error": str(error)}
+                self._last_addition_assessment["error"] = str(error)
                 self.log(f"加仓评估失败: {error}", "WARNING")
+
+            if getattr(self, '_opportunity_feature_enabled', False):
+                self._refresh_holding_focus(datetime.now())
+
+            try:
+                with open(self.portfolio_analysis_file, "w", encoding="utf-8") as handle:
+                    handle.write(format_portfolio_report(results, self.portfolio))
+            except Exception as priority_report_error:
+                self.log(f"持仓统一报告写入失败: {priority_report_error}", "WARNING")
 
             # 今日报告：菜单上「📦 持仓信息」的正文
             try:
@@ -9032,35 +10509,22 @@ class StockMenuBar(rumps.App):
         finally:
             self._portfolio_analysis_lock.release()
 
-    def _today_acquisition_pnl_basis(self, as_of):
-        ledger = getattr(self, "_trade_ledger", None)
-        if ledger is None:
-            return {}
-        trade_date = as_of.date().isoformat()
-        acquisitions = {}
-        for position in self.portfolio.get("positions", []):
-            code = str(position.get("code") or "").lower()
-            if not code:
-                continue
-            summary = ledger.position_summary(code, trade_date)
-            quantity = self._safe_float(
-                summary.get("today_acquisition_quantity"), 0.0
-            )
-            if quantity <= 0:
-                continue
-            acquisitions[code] = {
-                "quantity": quantity,
-                "cost": summary.get("today_acquisition_cost"),
-            }
-        return acquisitions
-
     def _quote_date_of(self):
         """行情日期：交易日判据。节假日时它会停在上一交易日，别拿去定稿今天。
 
-        多只票的 date 不一致时取最早的（最保守：宁可不定稿），并记一条 WARNING。
+        只统计 quantity > 0 的实际持仓（观察股行情不设门槛）；多只票 date
+        不一致时取最新的——个别持仓停牌/行情滞后时，其余持仓照常生成报告，
+        缺行情个股由 compute_pnl 的 missing / 口径不足机制如实标注，
+        不能让单只旧行情冻结全天（含盘中版）报告。并记一条 WARNING。
         """
         dates = set()
         for position in self.portfolio.get("positions", []):
+            try:
+                quantity = float(position.get("quantity") or 0)
+            except (TypeError, ValueError):
+                quantity = 0.0
+            if quantity <= 0:
+                continue
             live = self.stock_data.get(position.get("code", "")) or {}
             raw = str(live.get("date") or "")[:10]
             if raw:
@@ -9068,23 +10532,26 @@ class StockMenuBar(rumps.App):
         if not dates:
             return None
         if len(dates) > 1:
-            self.log(f"持仓行情日期不一致: {sorted(dates)}，取最早的", "WARNING")
-        return sorted(dates)[0]
+            self.log(f"持仓行情日期不一致: {sorted(dates)}，取最新的", "WARNING")
+        return sorted(dates)[-1]
 
     def _update_daily_report(self, results, slot):
         """生成「📦 持仓信息」。盘中覆盖重写，收盘后定稿不再动。"""
         now = datetime.now()
         positions = self.portfolio.get("positions", [])
-        pnl = compute_pnl(
-            positions,
-            self.stock_data,
-            as_of=now,
-            today_acquisitions=self._today_acquisition_pnl_basis(now),
-        )
-        fingerprint = portfolio_fingerprint(positions)
+        pnl = self._portfolio_pnl(now)
+        fingerprint = portfolio_fingerprint(positions, self._report_fingerprint_extras())
         quote_date = self._quote_date_of()
+        account = pnl.get("account") or {}
+        pnl_complete = (
+            pnl.get("status") == "complete"
+            and (not account or account.get("status") == "complete")
+        )
 
-        mode = decide_report_mode(now, quote_date, self._daily_report_state, fingerprint)
+        mode = decide_report_mode(
+            now, quote_date, self._daily_report_state, fingerprint,
+            complete=pnl_complete,
+        )
         if mode == "skip":
             return
 
@@ -9239,18 +10706,28 @@ class StockMenuBar(rumps.App):
         if addition is None and addition_assessment.get("error"):
             addition = addition_assessment
         evaluations = addition_assessment.get("evaluations") or ()
+        meta["addition_paused"] = bool(addition_assessment.get("paused"))
+        meta["addition_holdings"] = [
+            {"code": item.get("code"), "name": item.get("name"), "quantity": item.get("quantity")}
+            for item in positions if priority_number(item.get("quantity")) > 0
+        ]
         meta["addition_data_date"] = (
             addition_assessment.get("data_date")
             or self._addition_data_date(evaluations)
         )
+        if getattr(self, '_opportunity_feature_enabled', False):
+            meta['opportunity_lines'] = self._opportunity_display_lines(now)
+            meta['addition_execution_pending'] = True
         # 七、近两日利好/利空：独立兜底，任何失败只丢这一节、不伤报告主体。
         news_impact = None
+        wallstreetcn_leads = None
         try:
             if getattr(self, "_news_impact_service", None) is None:
                 self._news_impact_service = NewsImpactService(self.log_dir, log=self.log)
             news_impact = self._news_impact_service.get_impacts(
                 positions, quote_date, final_refresh=(mode == "finalize"),
             )
+            wallstreetcn_leads = self._news_impact_service.get_wallstreetcn_leads()
         except Exception as error:
             self.log(f"近两日利好利空汇总失败: {error}", "WARNING")
         text = format_daily_report(
@@ -9261,6 +10738,7 @@ class StockMenuBar(rumps.App):
             addition=addition,
             evaluations=evaluations,
             news_impact=news_impact,
+            wallstreetcn_leads=wallstreetcn_leads,
         )
 
         temp_path = None
@@ -9325,7 +10803,10 @@ class StockMenuBar(rumps.App):
             return
         if not self.portfolio.get("positions"):
             return
-        fingerprint = portfolio_fingerprint(self.portfolio.get("positions", []))
+        fingerprint = portfolio_fingerprint(
+            self.portfolio.get("positions", []),
+            self._report_fingerprint_extras(),
+        )
         state = self._daily_report_state or {}
         if (state.get("finalized_date") == now.strftime("%Y-%m-%d")
                 and state.get("portfolio_fingerprint") == fingerprint):
@@ -9344,7 +10825,7 @@ class StockMenuBar(rumps.App):
             daemon=True,
         ).start()
 
-    def get_stock_analysis_history(self, code, data_length=240):
+    def get_stock_analysis_history(self, code, data_length=320):
         """使用新浪日线接口获取单股分析数据，避免启动慢的批量 AkShare 筛选链路。"""
         url = "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData"
         response = requests.get(
@@ -9415,16 +10896,22 @@ class StockMenuBar(rumps.App):
             return
         pct = data.get("change_pct", 0)
         arrow = "▲" if pct > 0 else "▼" if pct < 0 else "─"
+        quote_date = str(data.get("date") or "")[:10]
+        stale_note = (
+            f"\n行情日期：{quote_date}（非今天，按收盘/旧行情显示，不是实时价）"
+            if quote_date and quote_date != datetime.now().strftime("%Y-%m-%d")
+            else ""
+        )
         self._alert(
             title=f"{name or code} 行情",
             message=(
                 f"代码：{code}\n"
                 f"价格：{data.get('price', 0):.2f}\n"
                 f"涨跌幅：{arrow}{abs(pct):.2f}%"
+                f"{stale_note}"
             ),
         )
 
-    @rumps.clicked("🔍 个股分析")
     def show_stock_technical_analysis(self, _):
         """输入股票名称或代码，按需生成单股技术分析。"""
         if self._technical_analysis_lock.locked():
@@ -9515,11 +11002,11 @@ class StockMenuBar(rumps.App):
             live = self.get_stock_data(code)
             if not live or live.get("price") is None:
                 raise ValueError("实时行情获取失败，已停止分析，不使用历史收盘价代替当前价")
-            history = self.get_stock_analysis_history(code, data_length=240)
+            history = self.get_stock_analysis_history(code, data_length=320)
             benchmark = None
             if code != "sh000001":
                 try:
-                    benchmark = self.get_stock_analysis_history("sh000001", data_length=240)
+                    benchmark = self.get_stock_analysis_history("sh000001", data_length=320)
                 except Exception as benchmark_error:
                     self.log(f"获取相对大盘基准失败: {benchmark_error}", "WARNING")
             result = analyze_history(
@@ -9568,7 +11055,6 @@ class StockMenuBar(rumps.App):
     # 基本面分析
     # ═══════════════════════════════════════
 
-    @rumps.clicked("📊 基本面分析")
     def show_fundamentals_analysis(self, _):
         """输入股票名称或代码，生成基本面分析报告。"""
         response = self._window(
@@ -9640,11 +11126,11 @@ class StockMenuBar(rumps.App):
             entry = None
             try:
                 live = self.get_stock_data(code) or {}
-                history = self.get_stock_analysis_history(code, data_length=240)
+                history = self.get_stock_analysis_history(code, data_length=320)
                 benchmark = None
                 if code != "sh000001":
                     try:
-                        benchmark = self.get_stock_analysis_history("sh000001", data_length=240)
+                        benchmark = self.get_stock_analysis_history("sh000001", data_length=320)
                     except Exception as benchmark_error:
                         self.log(f"基本面分析取大盘基准失败: {benchmark_error}", "WARNING")
                 technical = analyze_history(
@@ -9703,7 +11189,6 @@ class StockMenuBar(rumps.App):
     # 港美股基本面分析
     # ═══════════════════════════════════════
 
-    @rumps.clicked("🌎 港美股分析")
     def show_global_analysis(self, _):
         """输入美股/港股名称或代码，生成基本面 + 技术面报告。"""
         response = self._window(
@@ -9768,7 +11253,6 @@ class StockMenuBar(rumps.App):
     # AI 分析（DeepSeek）
     # ═══════════════════════════════════════
 
-    @rumps.clicked("🤖 AI 分析")
     def show_ai_analysis(self, _):
         """自由提问：模型按需调用程序报告/接口与网络检索，给出简洁结论。"""
         response = self._window(
@@ -9787,6 +11271,12 @@ class StockMenuBar(rumps.App):
         keyword = response.text.strip()
         if not keyword:
             return
+        # 防重入：ask() 含网络重试（429/5xx 等待 2s 重试一次），等待期间
+        # 重复点击会并发两个 ask 各自独立重试并先后覆盖同一报告文件
+        if getattr(self, "_ai_analysis_running", False):
+            self._alert(title="AI 分析", message="上一轮 AI 分析仍在进行中，请等它完成后再提问。")
+            return
+        self._ai_analysis_running = True
         replace_menu_item_title(self._ai_menu_item, "🤖 思考中…")
         threading.Thread(
             target=self._run_ai_analysis,
@@ -9824,6 +11314,7 @@ class StockMenuBar(rumps.App):
             self.log(traceback.format_exc(), "ERROR")
 
         def _finish():
+            self._ai_analysis_running = False
             replace_menu_item_title(self._ai_menu_item, "🤖 AI 分析")
             if report:
                 path = os.path.join(self.log_dir, ai_analysis.REPORT_FILE)
@@ -9838,7 +11329,13 @@ class StockMenuBar(rumps.App):
                     self.log(f"AI问答已生成并打开: {path}", "INFO")
                 except Exception as error:
                     self.log(f"打开AI问答失败: {error}", "ERROR")
-                    self._alert(title="AI 分析", message=report[:500])
+                    # 文件打开失败的弹窗兜底：保留首尾（末尾可能带动作守卫
+                    # ⚠️ 警示，纯截头会把警示截掉）
+                    if len(report) > 600:
+                        message = f"{report[:400]}\n…（中间省略）…\n{report[-180:]}"
+                    else:
+                        message = report
+                    self._alert(title="AI 分析", message=message)
             else:
                 self._alert(
                     title="AI 分析失败",
@@ -9847,7 +11344,6 @@ class StockMenuBar(rumps.App):
 
         self._dispatch_to_main(_finish)
 
-    @rumps.clicked("➕ 添加股票")
     def add_stock_dialog(self, _):
         """添加股票对话框（支持代码、名称、拼音）"""
         # 创建输入窗口
@@ -9873,7 +11369,7 @@ class StockMenuBar(rumps.App):
                 return
 
             # 判断输入类型
-            if re.match(r'^(sh|sz)\d{6}$', keyword.lower()):
+            if re.match(r'^(sh|sz|bj)\d{6}$', keyword.lower()):
                 # 直接输入了股票代码
                 code = keyword.lower()
                 self.log(f"用户直接输入股票代码: {code}", "INFO")
@@ -9920,7 +11416,7 @@ class StockMenuBar(rumps.App):
                 if response2.clicked:
                     code = response2.text.strip().lower()
                     self.log(f"用户选择添加: {code}", "INFO")
-                    if re.match(r'^(sh|sz)\d{6}$', code):
+                    if re.match(r'^(sh|sz|bj)\d{6}$', code):
                         try:
                             self._add_stock_by_code(code)
                         except Exception as e:
@@ -9981,9 +11477,16 @@ class StockMenuBar(rumps.App):
 
         # 检查是否已存在
         for item in self.watchlist:
-            if item['code'] == code:
-                # 如果已存在但未显示，设置为显示
+            if str(item.get("code") or "").lower() == code:
+                # 如果已存在但未显示，设置为显示；必须落盘，否则重启后恢复 false。
                 item['show_in_bar'] = True
+                if not self.save_watchlist():
+                    self._alert(
+                        title="保存失败",
+                        message=f"{stock_name} ({code}) 的显示设置未能写入配置文件，"
+                                "请检查磁盘/权限。",
+                    )
+                    return
                 self.log(f"{code} 已在列表中，设为显示", "INFO")
                 self._alert(
                     title="已存在",
@@ -10002,7 +11505,14 @@ class StockMenuBar(rumps.App):
             "show_in_bar": True
         })
 
-        self.save_watchlist()
+        if not self.save_watchlist():
+            self.watchlist.pop()
+            self._alert(
+                title="添加失败",
+                message=f"{stock_name} ({code}) 未能写入配置文件，"
+                        "请检查磁盘/权限；本次添加未生效。",
+            )
+            return
         self.log(f"股票 {stock_name} ({code}) 已添加到列表，当前共 {len(self.watchlist)} 只", "INFO")
 
         # 更新显示（已在主线程，直接更新UI）
@@ -10015,7 +11525,6 @@ class StockMenuBar(rumps.App):
                     f"涨跌: {data['change_pct']:+.2f}%"
         )
 
-    @rumps.clicked("➖ 删除股票")
     def delete_stock_dialog(self, _):
         """删除股票对话框（支持代码、名称、拼音）"""
         # 获取当前显示的个股列表
@@ -10059,7 +11568,7 @@ class StockMenuBar(rumps.App):
                 return
 
             # 判断输入类型
-            if re.match(r'^(sh|sz)\d{6}$', keyword.lower()):
+            if re.match(r'^(sh|sz|bj)\d{6}$', keyword.lower()):
                 # 直接输入了股票代码
                 code = keyword.lower()
                 self._delete_stock_by_code(code)
@@ -10102,7 +11611,7 @@ class StockMenuBar(rumps.App):
 
                     if response2.clicked:
                         code = response2.text.strip().lower()
-                        if re.match(r'^(sh|sz)\d{6}$', code):
+                        if re.match(r'^(sh|sz|bj)\d{6}$', code):
                             self._delete_stock_by_code(code)
                         else:
                             self._alert(
@@ -10127,8 +11636,15 @@ class StockMenuBar(rumps.App):
 
                 # 删除股票
                 stock_name = item['name']
-                self.watchlist.pop(i)
-                self.save_watchlist()
+                removed_item = self.watchlist.pop(i)
+                if not self.save_watchlist():
+                    self.watchlist.insert(i, removed_item)
+                    self._alert(
+                        title="删除失败",
+                        message=f"{stock_name} ({code}) 未能写入配置文件，"
+                                "请检查磁盘/权限；本次删除未生效。",
+                    )
+                    return
 
                 # 更新显示（已在主线程，直接更新UI）
                 self.update_display()
@@ -10146,7 +11662,6 @@ class StockMenuBar(rumps.App):
                     "请检查代码是否正确。"
         )
 
-    @rumps.clicked(SETTINGS_TITLE)
     def show_settings(self, _):
         """显示设置"""
         self._alert(
@@ -10194,7 +11709,6 @@ class StockMenuBar(rumps.App):
             self._menu_tracking_observers = []
             self.log(f"菜单展开监听注册失败: {error}", "WARNING")
 
-    @rumps.clicked("❌ 退出")
     def quit_app(self, _):
         """退出应用"""
         if self._screen_observer is not None:

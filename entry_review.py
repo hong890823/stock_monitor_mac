@@ -5,7 +5,9 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 import math
 
 
-STRATEGY_VERSION = "observation-pullback-v1"
+# 观察池买点提醒的策略版本号（唯一出处）：observation_alerts 的事件与
+# entry_review_service 的历史事件缺省 tag 都用它，避免 v1/v3 混记
+STRATEGY_VERSION = "observation-pullback-v3-normal-divergence"
 DEFAULT_POLICY = {
     "version": "daily-paper-v1", "budget": 10000.0, "lot_size": 100,
     "slippage": .001, "commission_rate": .00025, "minimum_commission": 5.0,
@@ -93,7 +95,9 @@ def _simulate(event, stock, sessions):
     if not entry or entry["volume"] == 0:
         return dict(result, status="pending_data", reason="下一交易日个股日线缺失/停牌，未假设成交")
     price = _fill_price(entry["open"], "buy", policy)
-    if (not entry["low"] < entry["open"] < entry["high"] or price > entry["high"]
+    # 开盘价贴当日最低/最高（低开即全天最低等）是合法日线（completed_rows
+    # 本身按闭区间校验），严格不等号会把这类正常交易日误判为 unfilled
+    if (not entry["low"] <= entry["open"] <= entry["high"] or price > entry["high"]
             or abs(Decimal(str(entry["open"])) - Decimal(str(event["price"])))
             > Decimal(str(event["price"])) * Decimal(str(policy["max_entry_gap"]))
             or entry["open"] <= event["stop_price"]):

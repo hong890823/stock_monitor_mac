@@ -67,8 +67,8 @@ def assess_high_position(value: HighPositionInput) -> HighPositionAssessment:
         missing.append("现价缺失或无效")
     if value.price_location not in {"HIGH", "MID", "LOW"}:
         missing.append("价格位置缺失")
-    if value.timeframe is None and value.price_location == "HIGH":
-        missing.append("15/30分钟证据缺失")
+    # 15/30 分钟证据只用于 SECOND_WAVE_CONFIRMED 的最终确认；缺失时不能
+    # 把整个高位结构判成 MISSING，否则日线复核里派发风险/高位整理全部失效。
     if missing:
         return HighPositionAssessment(
             HighPositionState.MISSING, (), (), tuple(missing), "低", None, None,

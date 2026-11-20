@@ -7,7 +7,7 @@ from unittest.mock import patch
 from observation_pool import ObservationPool
 
 
-def _hit(source="relaxed", name="测试股份"):
+def _hit(source="strict", name="测试股份"):
     return {"code": "sh600001", "name": name, "price": 10.0, "source": source}
 
 
@@ -47,6 +47,18 @@ def _high_break_bars(end="2026-10-14"):
     return bars
 
 
+def _declining_bars(end="2026-10-14"):
+    """持续下行、从未站上80日突破参考位的普通候选。"""
+    bars = _bars(end, "neutral")
+    for index, bar in enumerate(bars):
+        close = 12.0 - index * 0.03
+        bar.update(
+            open=close, high=close + 0.1, low=close - 0.1,
+            close=close, volume=100,
+        )
+    return bars
+
+
 class ObservationPoolTests(unittest.TestCase):
     def review(self, pool, date="2026-10-14", kind="pullback", hits=None, benchmark=True):
         bars = _bars(date, kind)
@@ -61,16 +73,45 @@ class ObservationPoolTests(unittest.TestCase):
         self.assertEqual(pool.records["sh600001"]["status"], "observing")
         self.assertEqual(pool.records["sh600001"]["observation_days"], 0)
 
-    def test_entry_structure_stays_observing_until_strong_candidate(self):
+    def test_breakout_failure_is_not_applied_to_plain_candidates(self):
+        pool = ObservationPool()
+        pool.review(
+            [_hit("relaxed")], datetime(2026, 10, 14, 18),
+            histories={"sh600001": _declining_bars()},
+            benchmark=_bars("2026-10-14"),
+        )
+        record = pool.records["sh600001"]
+        kinds = {item["kind"] for item in record["risk_facts"]}
+        self.assertNotIn("BREAKOUT_FAILED", kinds)
+        self.assertNotIn("突破失败", record["reason"])
+        self.assertEqual(record["strong_state"], "NOT_STRONG")
+
+    def test_breakout_failure_is_kept_for_strong_source(self):
+        pool = ObservationPool()
+        pool.review(
+            [_hit("strong")], datetime(2026, 10, 14, 18),
+            histories={"sh600001": _declining_bars()},
+            benchmark=_bars("2026-10-14"),
+        )
+        record = pool.records["sh600001"]
+        kinds = {item["kind"] for item in record["risk_facts"]}
+        self.assertIn("BREAKOUT_FAILED", kinds)
+
+    def test_ordinary_candidate_promotes_after_two_complete_days(self):
+        # 文档《选股持续观察池》状态规则：日线候选 = 至少两个完整交易日 +
+        # entry.can_buy + 大盘过滤；不得隐含要求强势延续来源（否则普通命中永不晋级）
         pool = ObservationPool()
         self.review(pool, "2026-10-13", hits=[_hit()])
+        first_day = pool.records["sh600001"]
+        self.assertEqual(first_day["observation_days"], 1)
+        self.assertEqual(first_day["status"], "observing")
+        self.assertIn("未满2个完整交易日", first_day["reason"])
+
         self.review(pool)
         record = pool.records["sh600001"]
         self.assertEqual(record["observation_days"], 2)
-        self.assertEqual(record["status"], "observing")
-        self.assertFalse(record["can_enter"])
-        self.assertIn("M20 上行", record["reason"])
-        self.assertIn("回踩", record["reason"])
+        self.assertEqual(record["status"], "ready")
+        self.assertTrue(record["can_enter"])
         self.assertGreater(record["stop_price"], 0)
 
     def test_daily_ready_does_not_require_intraday_permissions(self):
@@ -180,15 +221,20 @@ class ObservationPoolTests(unittest.TestCase):
         pool = ObservationPool()
         self.review(pool, "2026-10-13", hits=[_hit()])
         self.review(pool, benchmark=False)
-        self.assertEqual(pool.records["sh600001"]["status"], "observing")
-        self.assertIn("大盘", pool.records["sh600001"]["reason"])
+        record = pool.records["sh600001"]
+        self.assertNotEqual(record["state"], "BUY_CANDIDATE")
+        self.assertFalse(record["can_enter"])
+        self.assertIn("待复核", record["data_status"])
+        self.assertIn("大盘", record["reason"])
 
     def test_missing_benchmark_does_not_expire_a_valid_structure_on_day_five(self):
         pool = ObservationPool()
         self.review(pool, "2026-10-12", hits=[_hit()])
         self.review(pool, "2026-10-16", benchmark=False)
         record = pool.records["sh600001"]
-        self.assertEqual(record["status"], "observing")
+        self.assertNotEqual(record["state"], "BUY_CANDIDATE")
+        self.assertNotEqual(record["state"], "ELIMINATED")
+        self.assertFalse(record["can_enter"])
         self.assertIn("待复核", record["data_status"])
 
     def test_terminal_record_requires_five_new_bars_and_a_fresh_hit_to_reenter(self):
@@ -204,15 +250,15 @@ class ObservationPoolTests(unittest.TestCase):
         self.assertEqual(record["observation_days"], 1)
         self.assertEqual(record["previous_rounds"][0]["status"], "eliminated")
 
-    def test_report_contains_daily_decisions_and_prices(self):
+    def test_report_is_compact_and_contains_current_status(self):
         pool = ObservationPool()
         self.review(pool, "2026-10-13", hits=[_hit()])
         self.review(pool)
         report = pool.report()
-        self.assertIn("逐日复核", report)
-        self.assertIn("2026-10-13", report)
-        self.assertIn("2026-10-14", report)
-        self.assertIn("首个完整交易日", report)
+        self.assertIn("一、当前状态", report)
+        self.assertIn("三、复核口径", report)
+        self.assertIn("持续观察池", report)
+        self.assertIn("确认", report)
 
     def test_three_complete_weak_days_eliminate_and_keep_reason(self):
         pool = ObservationPool()
@@ -222,7 +268,7 @@ class ObservationPoolTests(unittest.TestCase):
         record = pool.records["sh600001"]
         self.assertEqual(record["status"], "eliminated")
         self.assertIn("趋势", record["reason"])
-        self.assertIn("淘汰", "\n".join(pool.menu_lines()))
+        self.assertIn("淘汰", record["eliminated_reason"])
 
     def test_ten_unconfirmed_bars_eliminate_even_if_original_rule_still_hits(self):
         pool = ObservationPool()
@@ -238,7 +284,35 @@ class ObservationPoolTests(unittest.TestCase):
         self.review(pool, "2026-10-13", hits=[_hit()])
         self.review(pool)
         self.review(pool, "2026-10-15", "neutral")
-        self.assertEqual(pool.records["sh600001"]["status"], "observing")
+        self.assertEqual(pool.records["sh600001"]["state"], "NEAR_ENTRY")
+
+    def test_watch_risk_pauses_promotion_without_resetting_rounds(self):
+        # 周线转弱属于观察级证据：降一档待确认，但不清空已累计轮次。
+        # 只有确定性破位（有效跌破M20等）才允许清零并重新等待。
+        pool = ObservationPool()
+        self.review(pool, "2026-10-13", hits=[_hit()])
+        self.review(pool)
+        self.assertEqual(pool.records["sh600001"]["state"], "BUY_CANDIDATE")
+
+        weak_snapshot = {
+            "code": "sh600001", "name": "测试股份", "as_of": "2026-10-15",
+            "weekly_trend": "WEAK", "monthly_trend": "UP",
+        }
+        pool.review(
+            [],
+            datetime(2026, 10, 15, 18),
+            histories={"sh600001": _bars("2026-10-15")},
+            benchmark=_bars("2026-10-15"),
+            candidate_evidence={
+                "sh600001": {"technical_trend_snapshot": weak_snapshot},
+            },
+        )
+        demoted = pool.records["sh600001"]
+        self.assertEqual(demoted["state"], "NEAR_ENTRY")
+        self.assertEqual(demoted["confirmation_rounds"], 2)
+        self.assertIsNone(demoted.get("entry_confirmed_at"))
+        self.assertIn("保留确认轮次", demoted["reason"])
+        self.assertIn("周线转弱", demoted["reason"])
 
     def test_st_name_eliminates_without_waiting_for_history(self):
         pool = ObservationPool()
@@ -246,6 +320,40 @@ class ObservationPoolTests(unittest.TestCase):
         pool.review([], datetime(2026, 10, 14, 18), names={"sh600001": "*ST测试"})
         self.assertEqual(pool.records["sh600001"]["status"], "eliminated")
         self.assertIn("ST", pool.records["sh600001"]["reason"])
+
+    def test_st_elimination_survives_reload(self):
+        # ST 淘汰必须同步写 state：_normalize_record 加载时按 state 反算 status，
+        # 只改 status 不改 state 会让 ST 记录重启后“复活”回观察中
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            pool = ObservationPool(state_path=path)
+            self.review(pool, "2026-10-13", hits=[_hit()])
+            pool.review(
+                [], datetime(2026, 10, 14, 18),
+                histories={"sh600001": _bars("2026-10-13")},
+                benchmark=_bars("2026-10-13"),
+                names={"sh600001": "*ST测试"},
+            )
+            self.assertEqual(pool.records["sh600001"]["status"], "eliminated")
+
+            reloaded = ObservationPool(state_path=path)
+            record = reloaded.records["sh600001"]
+            self.assertEqual(record["status"], "eliminated")
+            self.assertEqual(record["state"], "ELIMINATED")
+            self.assertFalse(record["status"] in ObservationPool.ACTIVE_STATUSES)
+
+    def test_breakout_reference_uses_scanner_window_not_full_history(self):
+        # 入池扫描约用120个自然日（~80根）判定强势；复核端若用全部400根的
+        # 历史最高收盘当参考位，正常回踩会被判 REJECTED_BREAKOUT 误淘汰
+        from strong_continuation_policy import (
+            BREAKOUT_REFERENCE_LOOKBACK,
+            breakout_reference_from_closes,
+        )
+        closes = [10.0] * (BREAKOUT_REFERENCE_LOOKBACK + 10)
+        closes[-6] = 4.27          # 窗口外的远期高点不应成为参考位
+        closes[-(BREAKOUT_REFERENCE_LOOKBACK // 2)] = 12.0  # 窗口内的真实前高
+        self.assertAlmostEqual(breakout_reference_from_closes(closes), 12.0)
+        self.assertIsNone(breakout_reference_from_closes([10.0, 10.1, 10.2]))
 
     def test_nonfinite_or_invalid_bar_is_pending_not_a_signal(self):
         for bad_price in (float("inf"), float("nan"), -1):
@@ -262,7 +370,7 @@ class ObservationPoolTests(unittest.TestCase):
         with TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / "pool.json"
             pool = ObservationPool(path)
-            self.review(pool, "2026-10-13", hits=[_hit(), _hit("strict")])
+            self.review(pool, "2026-10-13", hits=[_hit("relaxed"), _hit("strict")])
             restored = ObservationPool(path)
             self.review(restored, "2026-10-13")
             record = restored.records["sh600001"]

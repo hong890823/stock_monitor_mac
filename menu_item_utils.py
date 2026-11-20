@@ -8,11 +8,24 @@ import rumps
 
 
 def replace_menu_item_title(item, title):
-    """Replace a rumps menu item's native object while preserving its wrapper."""
+    """Update a menu item's title in place; only replace when AppKit refuses.
+
+    旧实现每次无条件新建原生项并 remove/insert：标题未变也替换，菜单展开
+    期间还会删掉当前项；rumps 的 `_ns_to_py_and_callback` 注册表又不清理，
+    每 15 秒刷新会持续泄漏。原地 setTitle_ 保留 callback/submenu/注册表。
+    """
+    text = str(title)
     native_item = getattr(item, "_menuitem", None)
     if native_item is None:
-        item.title = str(title)
+        item.title = text
         return item
+    if str(getattr(item, "title", "")) == text:
+        return item
+    try:
+        native_item.setTitle_(text)
+        return item
+    except Exception:
+        pass
 
     replacement = rumps.MenuItem(
         str(title),
@@ -25,6 +38,12 @@ def replace_menu_item_title(item, title):
     if menu is not None:
         for index in range(menu.numberOfItems()):
             if menu.itemAtIndex_(index) is native_item:
+                # 清理 rumps 的回调注册表，避免旧原生项被永久持有。
+                try:
+                    from AppKit import NSApp
+                    NSApp._ns_to_py_and_callback.pop(native_item, None)
+                except Exception:
+                    pass
                 menu.removeItemAtIndex_(index)
                 menu.insertItem_atIndex_(replacement._menuitem, index)
                 break

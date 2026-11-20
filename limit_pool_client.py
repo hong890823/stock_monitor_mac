@@ -84,6 +84,7 @@ def _rows(text: Any) -> list[Mapping[str, Any]]:
 
 
 def _normalize(row: Mapping[str, Any], *, down: bool) -> dict:
+    streak = _number(row.get("lbc"))
     fund_yi = _scaled(row.get("fund"), 1e8)
     amount_yi = _scaled(row.get("amount"), 1e8)
     float_yi = _scaled(row.get("ltsz"), 1e8)
@@ -100,7 +101,11 @@ def _normalize(row: Mapping[str, Any], *, down: bool) -> dict:
         "open_count": int(_number(row.get("oc" if down else "zbc")) or 0),
         "first_seal_time": _time_text(row.get("fbt")),
         "last_seal_time": _time_text(row.get("lbt")),
-        "limit_streak": int(_number(row.get("lbc")) or (1 if not down else 0)),
+        # lbc 缺失时不能默认 1：会把多板当首板，写错 first_board_date、
+        # 放行首板观察并按错误连板数决定确认轮次。未知就保持 None。
+        "limit_streak": (
+            int(streak) if streak is not None else (0 if down else None)
+        ),
         "industry": str(row.get("hybk") or "").strip() or None,
         "source": EASTMONEY_LIMIT_POOL,
     }

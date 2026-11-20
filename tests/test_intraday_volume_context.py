@@ -26,6 +26,39 @@ class IntradayVolumeContextTest(unittest.TestCase):
         self.assertTrue(context.market_expanding)
         self.assertTrue(context.stock_volume_confirming)
 
+    def test_market_bottom_confirmation_requires_rebound_and_expanding_turnover(self):
+        context = build_intraday_volume_context(
+            market_turnover=120,
+            recent_market_turnovers=[100, 100, 100, 100, 100],
+            market_change_pct=-0.9,
+            market_price=100.6,
+            market_low_price=100.0,
+        )
+
+        self.assertTrue(context.market_bottom_confirmed)
+
+    def test_market_bottom_confirmation_fails_without_expanding_turnover(self):
+        context = build_intraday_volume_context(
+            market_turnover=119,
+            recent_market_turnovers=[100, 100, 100, 100, 100],
+            market_change_pct=-0.9,
+            market_price=100.6,
+            market_low_price=100.0,
+        )
+
+        self.assertFalse(context.market_bottom_confirmed)
+
+    def test_market_bottom_confirmation_fails_without_sufficient_rebound(self):
+        context = build_intraday_volume_context(
+            market_turnover=130,
+            recent_market_turnovers=[100, 100, 100, 100, 100],
+            market_change_pct=-0.9,
+            market_price=100.4,
+            market_low_price=100.0,
+        )
+
+        self.assertFalse(context.market_bottom_confirmed)
+
     def test_absorption_requires_recovery_and_volume(self):
         context = build_intraday_volume_context(
             market_turnover=130,

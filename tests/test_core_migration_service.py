@@ -43,7 +43,7 @@ class TodayHeadlinesServiceTests(unittest.TestCase):
             self.assertEqual(app._today_headlines_state.items[0].publisher_source, "第一财经")
             self.assertEqual(app._today_headlines_state.items[0].fetch_channel, "EASTMONEY")
             self.assertTrue(Path(app.today_headlines_file).exists())
-            text = app.today_headlines_text(detail=True)
+            text = app.today_headlines_text(detail=True, now=NOW)
             self.assertIn("来源：第一财经", text)
             self.assertIn("抓取渠道：东方财富", text)
 

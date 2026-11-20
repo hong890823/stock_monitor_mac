@@ -32,8 +32,13 @@ def _clean_number(value: Any) -> Optional[float]:
     return number if math.isfinite(number) else None
 
 
-def parse_amount_yi(value: Any) -> Optional[float]:
-    """把资金金额统一为亿元，兼容亿元、万元和元。"""
+def parse_amount_yi(value: Any, unit: str = "auto") -> Optional[float]:
+    """把资金金额统一为亿元，兼容亿元、万元和元。
+
+    unit 显式声明来源单位时不做数值大小猜测；东财分钟资金流是元，
+    akshare 板块资金流是亿元，靠 abs>10000 猜单位会在开盘小额区间
+    把 3500 元当成 3500 亿。
+    """
     if value is None:
         return None
     text = str(value).strip().replace(",", "")
@@ -50,6 +55,13 @@ def parse_amount_yi(value: Any) -> Optional[float]:
         return None
     if multiplier != 1.0:
         return number * multiplier
+    normalized_unit = str(unit or "auto").lower()
+    if normalized_unit in {"yuan", "元"}:
+        return number / 1e8
+    if normalized_unit in {"yi", "亿", "亿元"}:
+        return number
+    if normalized_unit in {"wan", "万", "万元"}:
+        return number / 1e4
     return number / 1e8 if abs(number) > 10000 else number
 
 
@@ -122,6 +134,8 @@ def normalize_flow_frame(
     large_net_column: Optional[str] = None,
     super_large_net_column: Optional[str] = None,
     turnover_column: Optional[str] = None,
+    amount_unit: str = "auto",
+    stale: bool = False,
 ) -> Dict[str, CapitalFlowSnapshot]:
     result = {}
     for row in _iter_rows(frame):
@@ -137,16 +151,17 @@ def normalize_flow_frame(
             source=source,
             scope=scope,
             session=session,
-            net_yi=parse_amount_yi(row.get(net_column)),
+            net_yi=parse_amount_yi(row.get(net_column), unit=amount_unit),
             net_ratio_pct=parse_ratio_pct(row.get(ratio_column)) if ratio_column else None,
-            inflow_yi=parse_amount_yi(row.get(inflow_column)) if inflow_column else None,
-            outflow_yi=parse_amount_yi(row.get(outflow_column)) if outflow_column else None,
-            large_net_yi=parse_amount_yi(row.get(large_net_column)) if large_net_column else None,
+            inflow_yi=parse_amount_yi(row.get(inflow_column), unit=amount_unit) if inflow_column else None,
+            outflow_yi=parse_amount_yi(row.get(outflow_column), unit=amount_unit) if outflow_column else None,
+            large_net_yi=parse_amount_yi(row.get(large_net_column), unit=amount_unit) if large_net_column else None,
             super_large_net_yi=(
-                parse_amount_yi(row.get(super_large_net_column))
+                parse_amount_yi(row.get(super_large_net_column), unit=amount_unit)
                 if super_large_net_column else None
             ),
-            turnover_yi=parse_amount_yi(row.get(turnover_column)) if turnover_column else None,
+            turnover_yi=parse_amount_yi(row.get(turnover_column), unit=amount_unit) if turnover_column else None,
+            stale=stale,
         )
         result[key] = snapshot
     return result
@@ -244,6 +259,14 @@ def flow_confirmation_state(
     return None
 
 
+def _continuous_session(at: datetime) -> bool:
+    """连续竞价时段（工作日 9:30-11:30、13:00-15:00）。"""
+    if at.weekday() >= 5:
+        return False
+    minute = at.hour * 60 + at.minute
+    return (570 <= minute < 690) or (780 <= minute < 900)
+
+
 def fetch_sector_flow(
     kind: str = "industry",
     *,
@@ -256,6 +279,7 @@ def fetch_sector_flow(
         import akshare as ak
         fetcher = ak.stock_fund_flow_industry if kind == "industry" else ak.stock_fund_flow_concept
     frame = fetcher("即时")
+    in_session = _continuous_session(as_of)
     return normalize_flow_frame(
         frame,
         kind="sector",
@@ -269,7 +293,9 @@ def fetch_sector_flow(
         as_of=as_of,
         source=f"AkShare.stock_fund_flow_{kind}",
         scope="行业/概念板块",
-        session="intraday",
+        session="intraday" if in_session else "paused",
+        amount_unit="yi",
+        stale=not in_session,
     )
 
 
@@ -287,6 +313,7 @@ def fetch_stock_flow_snapshot(
     *,
     as_of: Optional[datetime] = None,
     requester: Optional[Callable[..., Any]] = None,
+    turnover_yi: Optional[float] = None,
 ) -> Optional[CapitalFlowSnapshot]:
     """读取东方财富个股 1 分钟资金流最后一条，失败返回 None。"""
     as_of = as_of or datetime.now()
@@ -324,10 +351,14 @@ def fetch_stock_flow_snapshot(
             source="EastMoney.fflow.kline",
             scope="个股",
             session="intraday",
-            net_yi=parse_amount_yi(parts[1]),
+            net_yi=parse_amount_yi(parts[1], unit="yuan"),
             net_ratio_pct=parse_ratio_pct(parts[6]),
-            large_net_yi=parse_amount_yi(parts[4]),
-            super_large_net_yi=parse_amount_yi(parts[5]),
+            large_net_yi=parse_amount_yi(parts[4], unit="yuan"),
+            super_large_net_yi=parse_amount_yi(parts[5], unit="yuan"),
+            turnover_yi=(
+                float(turnover_yi)
+                if turnover_yi is not None and float(turnover_yi) > 0 else None
+            ),
         )
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, requests.RequestException):
         return None

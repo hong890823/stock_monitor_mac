@@ -7,11 +7,12 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 import math
+import threading
 from typing import Any, Dict, List, Mapping, Optional
 
 import pandas as pd
 
-from fundamental_health import grade_result
+from fundamental_health import grade_result, publish_shared
 from fundamentals import fetch_and_analyze
 from portfolio_addition import FundamentalSnapshot, HoldingAssessmentInput
 from portfolio_addition_store import PortfolioAdditionStore
@@ -25,54 +26,37 @@ def _finite(value: Any, default: float = 0.0) -> float:
     return number if math.isfinite(number) else default
 
 
-def _snapshot_from_result(
-    result: Any,
-    analyzed_at: str,
-    health_level: str,
-) -> FundamentalSnapshot:
-    quarters = list(getattr(result, "quarters", []) or [])
-    quarter_trends = []
-    for quarter in quarters:
-        revenue = getattr(quarter, "revenue_yoy", None)
-        profit = getattr(quarter, "profit_yoy", None)
-        if profit is None:
-            profit = getattr(quarter, "net_profit_yoy", None)
-        if revenue is not None and profit is not None:
-            quarter_trends.append((float(revenue), float(profit)))
-    latest = quarters[-1] if quarters else None
-    revenue_yoy = getattr(latest, "revenue_yoy", None) if latest else None
-    profit_yoy = getattr(latest, "profit_yoy", None) if latest else None
-    if latest and profit_yoy is None:
-        profit_yoy = getattr(latest, "net_profit_yoy", None)
-    risks = []
-    for risk in list(getattr(result, "risks", []) or []):
-        text = str(getattr(risk, "text", "") or "")
-        if text:
-            risks.append(text)
-    return FundamentalSnapshot(
-        analyzed_at=analyzed_at,
-        score=int(getattr(result, "score", 0)),
-        health_level=health_level,
-        revenue_yoy=None if revenue_yoy is None else float(revenue_yoy),
-        profit_yoy=None if profit_yoy is None else float(profit_yoy),
-        deduct_ratio=getattr(result, "deduct_ratio", None),
-        gross_margin=getattr(result, "gross_margin", None),
-        net_margin=getattr(result, "net_margin", None),
-        ocf_to_profit=getattr(result, "ocf_to_profit", None),
-        roe=getattr(result, "roe", None),
-        current_pe=getattr(result, "current_pe", None),
-        current_pb=getattr(result, "current_pb", None),
-        pe_percentile=getattr(result, "pe_percentile", None),
-        pb_percentile=getattr(result, "pb_percentile", None),
-        fair_low=getattr(result, "fair_low", None),
-        fair_high=getattr(result, "fair_high", None),
-        risks=tuple(risks),
-        notes=tuple(str(note) for note in list(getattr(result, "notes", []) or [])),
-        quarter_trends=tuple(quarter_trends),
-    )
+def _optional_capital(value: Any) -> Optional[float]:
+    """可用资金双义修复（2026-10）：键缺失/None/无效 → None（未填=未知）；
+    显式数值（含 0）→ 该数值，0 表示真实无现金。"""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _report_period_date(result: Any) -> Optional[str]:
+    """数据实际报告期（最新报告期 date，如 "2026-09-30"）；取不到返回 None。"""
+    latest = getattr(result, "latest", None)
+    date = getattr(latest, "date", None)
+    if not isinstance(date, str) or len(date) < 10:
+        return None
+    candidate = date[:10]
+    try:
+        datetime.strptime(candidate, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return candidate
 
 
 class PortfolioAdditionService:
+    # 持久性失败节流（参照 fundamental_health.RETRY_AFTER_FAILURE_MS 的模式）：
+    # 失败后 4 小时内不再对该股白等网络，缓存到期也直接用旧快照/按缺失处理。
+    RETRY_AFTER_FAILURE_MS = 4 * 60 * 60 * 1000
+
     def __init__(
         self,
         *,
@@ -87,6 +71,8 @@ class PortfolioAdditionService:
         self.fundamentals_fetcher = fundamentals_fetcher
         self.health_grader = health_grader
         self.max_workers = max(1, min(int(max_workers), 2))
+        self._failure_at_ms: Dict[str, float] = {}
+        self._failure_lock = threading.Lock()
 
     @staticmethod
     def _positions(positions) -> List[Mapping[str, Any]]:
@@ -95,6 +81,21 @@ class PortfolioAdditionService:
         else:
             candidates = positions or []
         return [item for item in candidates if _finite(item.get("quantity"), 0.0) > 0]
+
+    def _failure_throttled(self, code: str, now: datetime) -> bool:
+        with self._failure_lock:
+            last = self._failure_at_ms.get(code)
+            if last is None:
+                return False
+            return now.timestamp() * 1000 - last < self.RETRY_AFTER_FAILURE_MS
+
+    def _mark_failure(self, code: str, now: datetime) -> None:
+        with self._failure_lock:
+            self._failure_at_ms[code] = now.timestamp() * 1000
+
+    def _clear_failure(self, code: str) -> None:
+        with self._failure_lock:
+            self._failure_at_ms.pop(code, None)
 
     def _fundamental(
         self,
@@ -106,14 +107,30 @@ class PortfolioAdditionService:
         cached = self.store.load(code)
         if cached is not None and self.store.is_fresh(cached, now):
             return cached
+        if self._failure_throttled(code, now):
+            # 近期失败过节流中：不再白等网络；无缓存时按缺失交代一句。
+            if cached is None:
+                missing.append("基本面近期拉取失败，4 小时内不重试，本次按缺失处理")
+            return cached
         try:
             result, _report = self.fundamentals_fetcher(code, name)
-            analyzed_at = now.strftime("%Y-%m-%d")
-            health = self.health_grader(result, analyzed_at=analyzed_at)
-            snapshot = _snapshot_from_result(result, analyzed_at, health.level)
-            self.store.save(code, snapshot)
+            # analyzed_at 优先用数据实际报告期（最新报告期期末日），
+            # 取不到再退回运行日。
+            analyzed_at = _report_period_date(result) or now.strftime("%Y-%m-%d")
+            # 双缓存统一发布：一次成功抓取同时写提醒链内存缓存（fh.publish）
+            # 与加仓链持久快照（store.save）。
+            _health, snapshot = publish_shared(
+                code,
+                result,
+                analyzed_at=analyzed_at,
+                fetched_at=now.isoformat(timespec="seconds"),
+                store=self.store,
+                grader=self.health_grader,
+            )
+            self._clear_failure(code)
             return snapshot
         except Exception as error:
+            self._mark_failure(code, now)
             reason = f"基本面更新失败：{error}"
             missing.append(reason)
             return cached
@@ -148,7 +165,7 @@ class PortfolioAdditionService:
             cost=_finite(position.get("cost")),
             price=price,
             total_capital=_finite(position.get("total_capital")),
-            available_capital=_finite(position.get("available_capital")),
+            available_capital=_optional_capital(position.get("available_capital")),
             max_position_pct=_finite(position.get("max_position_pct"), 20.0),
             daily_history=history,
             technical=dict(technical),
@@ -195,7 +212,9 @@ class PortfolioAdditionService:
                         cost=_finite(position.get("cost")),
                         price=_finite(position.get("price")),
                         total_capital=_finite(position.get("total_capital")),
-                        available_capital=_finite(position.get("available_capital")),
+                        available_capital=_optional_capital(
+                            position.get("available_capital")
+                        ),
                         max_position_pct=_finite(position.get("max_position_pct"), 20),
                         daily_history=pd.DataFrame(),
                         technical=dict(technical_by_code.get(code) or {}),

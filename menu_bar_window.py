@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import json
 import math
 import os
@@ -54,17 +55,16 @@ def build_window_layout(
     )
 
 
+MAIN_MENU_ORDER = (
+    "market", "watchlist", "selection", "analysis_group", "portfolio_info", None,
+    "sector_group", "report_group", "settings",
+    None, "refresh", None, "quit",
+)
+
+
 def order_main_menu(entries: Mapping[str, object]):
-    order = (
-        "market", "watchlist", None,
-        "top_sector", "bottom_sector", "concept", "limit",
-        "selection", "technical", "fundamentals", "global", "ai",
-        "portfolio_info", "portfolio_settings", "sector_leaders",
-        "trade_calculator", "target_cost",
-        "summary", "headlines", "settings",
-        None, "add", "remove", "refresh", None, "quit",
-    )
-    return [None if key is None else entries[key] for key in order]
+    """一级菜单：顶部保留实时摘要，其余入口按使用场景收进分组。"""
+    return [None if key is None else entries[key] for key in MAIN_MENU_ORDER]
 
 
 def resolve_close_action(safe_area_top, menu_bar_thickness=24.0):
@@ -76,6 +76,7 @@ def resolve_close_action(safe_area_top, menu_bar_thickness=24.0):
 
 
 def build_watchlist_quotes(watchlist, positions, stock_data, include_missing=False):
+    today = datetime.now().strftime("%Y-%m-%d")
     rows = {}
     for group, items in (("自选股", watchlist), ("持仓股", positions)):
         for item in items:
@@ -85,12 +86,16 @@ def build_watchlist_quotes(watchlist, positions, stock_data, include_missing=Fal
             data = stock_data.get(code)
             if not data and not include_missing:
                 continue
+            quote_date = str((data or {}).get("date") or "")[:10]
+            stale = bool(data and quote_date and quote_date != today)
             row = rows.setdefault(code, {
                 "code": code,
                 "name": item.get("name") or code,
                 "price": data.get("price", 0) if data else 0,
                 "pct": data.get("change_pct", 0) if data else 0,
                 "available": bool(data),
+                "quote_date": quote_date,
+                "stale": stale,
                 "groups": [],
             })
             if group not in row["groups"]:
@@ -170,6 +175,209 @@ def native_menu_root(app):
     return app._menu._menu
 
 
+@dataclass(frozen=True)
+class ScrollableInputLayout:
+    width: float
+    height: float
+    report_label_y: float
+    report_y: float
+    report_height: float
+    input_label_y: float
+    input_y: float
+    input_height: float
+
+
+def build_scrollable_input_layout(
+    width=620.0,
+    report_height=240.0,
+    input_height=92.0,
+    label_height=18.0,
+    gap=5.0,
+    section_gap=10.0,
+):
+    input_label_y = 0.0
+    input_y = label_height + gap
+    report_label_y = input_y + input_height + section_gap
+    report_y = report_label_y + label_height + gap
+    return ScrollableInputLayout(
+        width=float(width),
+        height=report_y + report_height,
+        report_label_y=report_label_y,
+        report_y=report_y,
+        report_height=float(report_height),
+        input_label_y=input_label_y,
+        input_y=input_y,
+        input_height=float(input_height),
+    )
+
+
+@dataclass(frozen=True)
+class InputDialogResponse:
+    clicked: int
+    text: str
+
+
+class ScrollableInputDialog:
+    """固定尺寸的滚动报告 + 多行输入对话框。
+
+    NSAlert 会按提示正文和 accessory view 自动增高。把整份账本继续塞进
+    informativeText 会把窗口撑出屏幕，底部按钮也就点不到了；这里让报告
+    只在固定滚动区内显示，按钮仍由 NSAlert 管理。
+    """
+
+    WIDTH = 620.0
+    REPORT_HEIGHT = 240.0
+    INPUT_HEIGHT = 92.0
+
+    def __init__(
+        self,
+        title,
+        message,
+        report,
+        report_title="报告",
+        input_title="输入",
+        default_text="",
+        ok="记录",
+        cancel="关闭",
+    ):
+        self.title = str(title)
+        self.message = str(message)
+        self.report = str(report or "")
+        self.report_title = str(report_title)
+        self.input_title = str(input_title)
+        self.default_text = str(default_text or "")
+        self.ok = str(ok)
+        self.cancel = str(cancel)
+        self._input_text = None
+
+    @classmethod
+    def accessory_size(cls):
+        layout = build_scrollable_input_layout(
+            width=cls.WIDTH,
+            report_height=cls.REPORT_HEIGHT,
+            input_height=cls.INPUT_HEIGHT,
+        )
+        return layout.width, layout.height
+
+    @staticmethod
+    def _make_label(text, frame):
+        from AppKit import NSColor, NSFont, NSTextField
+
+        label = NSTextField.alloc().initWithFrame_(frame)
+        label.setStringValue_(text)
+        label.setBezeled_(False)
+        label.setBordered_(False)
+        label.setDrawsBackground_(False)
+        label.setEditable_(False)
+        label.setSelectable_(False)
+        label.setFont_(NSFont.systemFontOfSize_weight_(12.0, 0.2))
+        label.setTextColor_(NSColor.secondaryLabelColor())
+        return label
+
+    @staticmethod
+    def _make_text_scroll(frame, text, editable):
+        from AppKit import (
+            NSBezelBorder,
+            NSColor,
+            NSFont,
+            NSMakeRect,
+            NSMakeSize,
+            NSScrollView,
+            NSTextView,
+            NSViewWidthSizable,
+        )
+
+        scroll = NSScrollView.alloc().initWithFrame_(frame)
+        scroll.setBorderType_(NSBezelBorder)
+        scroll.setHasVerticalScroller_(True)
+        scroll.setHasHorizontalScroller_(False)
+        scroll.setAutohidesScrollers_(True)
+        scroll.setDrawsBackground_(False)
+
+        text_view = NSTextView.alloc().initWithFrame_(
+            NSMakeRect(0, 0, frame.size.width, frame.size.height)
+        )
+        text_view.setEditable_(editable)
+        text_view.setSelectable_(True)
+        text_view.setRichText_(False)
+        text_view.setDrawsBackground_(True)
+        text_view.setBackgroundColor_(NSColor.textBackgroundColor())
+        text_view.setFont_(NSFont.monospacedSystemFontOfSize_weight_(11.5, 0.0))
+        text_view.setTextContainerInset_(NSMakeSize(6.0, 6.0))
+        text_view.setVerticallyResizable_(True)
+        text_view.setHorizontallyResizable_(False)
+        text_view.setAutoresizingMask_(NSViewWidthSizable)
+        text_view.setMinSize_(NSMakeSize(0.0, frame.size.height))
+        text_view.setMaxSize_(NSMakeSize(frame.size.width, 100000.0))
+        text_view.textContainer().setContainerSize_(
+            NSMakeSize(max(1.0, frame.size.width - 12.0), 100000.0)
+        )
+        text_view.textContainer().setWidthTracksTextView_(True)
+        text_view.setString_(str(text or ""))
+        if editable:
+            text_view.setAllowsUndo_(True)
+            text_view.setAutomaticQuoteSubstitutionEnabled_(False)
+            text_view.setAutomaticDashSubstitutionEnabled_(False)
+        scroll.setDocumentView_(text_view)
+        return scroll, text_view
+
+    def _build_accessory(self):
+        from AppKit import NSMakeRect, NSView, NSViewWidthSizable
+
+        layout = build_scrollable_input_layout(
+            width=self.WIDTH,
+            report_height=self.REPORT_HEIGHT,
+            input_height=self.INPUT_HEIGHT,
+        )
+        view = NSView.alloc().initWithFrame_(
+            NSMakeRect(0, 0, layout.width, layout.height)
+        )
+        view.setAutoresizingMask_(NSViewWidthSizable)
+
+        report_label = self._make_label(
+            self.report_title,
+            NSMakeRect(0, layout.report_label_y, layout.width, 18.0),
+        )
+        view.addSubview_(report_label)
+        report_scroll, _ = self._make_text_scroll(
+            NSMakeRect(0, layout.report_y, layout.width, layout.report_height),
+            self.report,
+            editable=False,
+        )
+        view.addSubview_(report_scroll)
+
+        input_label = self._make_label(
+            self.input_title,
+            NSMakeRect(0, layout.input_label_y, layout.width, 18.0),
+        )
+        view.addSubview_(input_label)
+        input_scroll, self._input_text = self._make_text_scroll(
+            NSMakeRect(0, layout.input_y, layout.width, layout.input_height),
+            self.default_text,
+            editable=True,
+        )
+        view.addSubview_(input_scroll)
+        return view
+
+    def run(self):
+        import AppKit
+
+        alert = AppKit.NSAlert.alloc().init()
+        alert.setMessageText_(self.title)
+        alert.setInformativeText_(self.message)
+        alert.setAlertStyle_(AppKit.NSAlertStyleInformational)
+        alert.addButtonWithTitle_(self.ok)
+        alert.addButtonWithTitle_(self.cancel)
+        alert.setAccessoryView_(self._build_accessory())
+
+        window = alert.window()
+        window.setInitialFirstResponder_(self._input_text)
+        window.makeFirstResponder_(self._input_text)
+        result = alert.runModal()
+        clicked = 1 if result == AppKit.NSAlertFirstButtonReturn else 0
+        return InputDialogResponse(clicked=clicked, text=str(self._input_text.string()))
+
+
 def safe_show(window, on_error):
     try:
         window.show()
@@ -182,9 +390,8 @@ def safe_show(window, on_error):
 
 def build_summary(menu, turnover_lines=()):
     indicator = menu.get("indicator", {})
-    buy_count = int(indicator.get("buy_count", 0) or 0)
-    ready_count = int(indicator.get("ready_count", 0) or 0)
-    lines = [f"📋 今日曾提醒{buy_count}  🟡 候选{ready_count}"]
+    near_buy_count = int(indicator.get("near_buy_count", 0) or 0)
+    lines = [f"📈 重点候选{near_buy_count}"]
 
     rows = (
         menu.get("watchlist", {}).get("items", [])
@@ -210,9 +417,13 @@ def build_summary(menu, turnover_lines=()):
         for item in unique_rows[start:start + 2]:
             pct = item.get("pct", 0)
             arrow = "▲" if pct > 0 else "▼" if pct < 0 else "─"
-            cells.append(
-                f"{item.get('name', '')} {item.get('price', 0):.2f} {arrow}{abs(pct):.2f}%"
+            cell = (
+                f"{item.get('name', '')} {item.get('price', 0):.2f} "
+                f"{arrow}{abs(pct):.2f}%"
             )
+            if item.get("stale"):
+                cell += " 收盘"
+            cells.append(cell)
         lines.append("  |  ".join(cells))
     if len(unique_rows) > 6:
         lines.append(f"其余{len(unique_rows) - 6}只见菜单")

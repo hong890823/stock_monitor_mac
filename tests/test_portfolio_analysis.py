@@ -61,7 +61,8 @@ def _technical(price=30.0, support=30.5, resistance=32.5, trend_weak=False,
 
 
 def _evaluate(cost=45.0, price=30.0, support=30.5, trend_weak=False,
-              health=None, price_location=None, continuation_hold=None):
+              health=None, price_location=None, continuation_hold=None,
+              portfolio=None):
     return evaluate_position(
         position={"code": "sh600522", "name": "中天科技", "quantity": 500, "cost": cost},
         technical=_technical(
@@ -72,7 +73,7 @@ def _evaluate(cost=45.0, price=30.0, support=30.5, trend_weak=False,
             continuation_hold=continuation_hold,
         ),
         live_data={},
-        portfolio={
+        portfolio=portfolio or {
             "total_capital": 400_000,
             "available_capital": 100_000,
             "initial_entry_pct": 5,
@@ -191,6 +192,44 @@ class TestBreakActions(unittest.TestCase):
         self.assertIn("基本面暂无数据", result["action"])
 
 
+class TestAvailableCapitalSemantics(unittest.TestCase):
+    """可用资金双义修复（2026-10）：缺失=未知（不封顶，给参考股数）；
+    显式 0=真实无现金（不给数量，按真实原因解释）。"""
+
+    def _deep_break_portfolio(self, **changes):
+        portfolio = {
+            "total_capital": 400_000,
+            "initial_entry_pct": 5,
+            "max_position_pct": 20,
+        }
+        portfolio.update(changes)
+        return portfolio
+
+    def test_missing_available_capital_keeps_reference_quantity(self):
+        # 未填（键不存在）→ None=未知：保持“未知不封顶”，深套剧本②仍给约300股
+        result = _evaluate(portfolio=self._deep_break_portfolio())
+        self.assertIn("约300股", result["action"])
+        self.assertNotIn("可用资金为0", result["action"])
+
+    def test_zero_available_capital_gives_no_quantity(self):
+        # 显式 0 → 真实无现金：不再输出补仓数量
+        result = _evaluate(
+            portfolio=self._deep_break_portfolio(available_capital=0)
+        )
+        self.assertNotIn("约300股", result["action"])
+        self.assertIn("可用资金为0", result["action"])
+
+    def test_position_cap_note_is_not_blamed_on_cash(self):
+        # 仓位顶到上限时按真实原因解释，不再误说“补仓口径本就减半”
+        result = _evaluate(
+            portfolio=self._deep_break_portfolio(
+                available_capital=100_000, max_position_pct=3,
+            )
+        )
+        self.assertIn("仓位已到上限", result["action"])
+        self.assertNotIn("数量不足一手（补仓口径本就减半）", result["action"])
+
+
 class TestExitDirectiveGate(unittest.TestCase):
     """2026-10-22 招商证券：基本面好、位置低位、小仓位，盘中被「不保留确定观察仓」
     直接劝退。基本面非红灯 + 价格不高 + 仓位小 → 只提示风险事实，不喊撤出。"""
@@ -271,6 +310,32 @@ class TestPassthroughFields(unittest.TestCase):
         result = _evaluate()
         self.assertAlmostEqual(result["price_change"], -1.2)
 
+    def test_unified_volume_ratio_wins_over_legacy_raw(self):
+        technical = _technical()
+        technical["volume_ratio"] = 0.5
+        technical["unified_volume_ratio"] = 2.0
+        result = evaluate_position(
+            position={"code": "sh600522", "name": "中天科技", "quantity": 500, "cost": 45.0},
+            technical=technical,
+            live_data={},
+            portfolio={"total_capital": 400_000, "available_capital": 0,
+                       "initial_entry_pct": 5, "max_position_pct": 20},
+        )
+        self.assertAlmostEqual(result["volume_ratio"], 2.0)
+
+    def test_atr_falls_back_to_volatility_block(self):
+        technical = _technical()
+        technical.pop("atr")
+        technical["volatility"] = {"atr": 0.9}
+        result = evaluate_position(
+            position={"code": "sh600522", "name": "中天科技", "quantity": 500, "cost": 45.0},
+            technical=technical,
+            live_data={},
+            portfolio={"total_capital": 400_000, "available_capital": 0,
+                       "initial_entry_pct": 5, "max_position_pct": 20},
+        )
+        self.assertAlmostEqual(result["atr"], 0.9)
+
     def test_benchmark_ok_follows_entry_structure(self):
         technical = _technical()
         technical["entry_structure"]["benchmark_ok"] = False
@@ -286,6 +351,21 @@ class TestPassthroughFields(unittest.TestCase):
     def test_benchmark_ok_is_none_when_not_judged(self):
         """None 是「没判」，不是「被降级」——组合过滤影响面只数显式 False。"""
         self.assertIsNone(_evaluate()["benchmark_ok"])
+
+    def test_capital_intent_is_published_with_obv_fields(self):
+        technical = _technical()
+        technical["obv_change"] = -800
+        technical["obv_divergence"] = {"state": "TOP"}
+        technical["relative_strength"] = -5.0
+        result = evaluate_position(
+            position={"code": "sh600522", "name": "中天科技", "quantity": 500, "cost": 45.0},
+            technical=technical,
+            live_data={},
+            portfolio={"total_capital": 400_000, "available_capital": 0,
+                       "initial_entry_pct": 5, "max_position_pct": 20},
+        )
+        self.assertEqual(result["obv_change"], -800)
+        self.assertEqual(result["capital_intent"].label, "偏派发")
 
     def test_atr_pct_helper_reads_result(self):
         from portfolio_daily_report import atr_pct_of

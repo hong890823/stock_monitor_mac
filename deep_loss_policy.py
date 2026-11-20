@@ -74,7 +74,7 @@ def suggested_add_quantity(
     price: float,
     holding_quantity: float,
     total_capital: float,
-    available_capital: float,
+    available_capital: Optional[float],
     initial_entry_pct: float,
     max_position_pct: float,
 ) -> float:
@@ -82,16 +82,26 @@ def suggested_add_quantity(
 
     再受最大仓位和可用资金约束，按手向下取整。没有总资金、可用资金不足一手
     或仓位已顶到上限都返回 0，调用方退回文字建议。
+
+    可用资金口径（2026-10 双义修复）：
+    - None / 无法解析 = 未填（未知）：不拿未知数据卡数量，保持“未知不封顶”；
+    - 数值 0（或负数）= 真实无现金：直接返回 0，不给补仓数量。
     """
     try:
         price = float(price)
         holding_quantity = float(holding_quantity or 0)
         total_capital = float(total_capital)
-        available_capital = float(available_capital or 0)
         initial_entry_pct = float(initial_entry_pct)
         max_position_pct = float(max_position_pct)
     except (TypeError, ValueError):
         return 0.0
+    if available_capital is not None:
+        try:
+            available_capital = float(available_capital)
+            if not math.isfinite(available_capital):
+                available_capital = None
+        except (TypeError, ValueError):
+            available_capital = None
     if not math.isfinite(price) or price <= 0:
         return 0.0
     if not math.isfinite(total_capital) or total_capital <= 0:
@@ -100,12 +110,14 @@ def suggested_add_quantity(
         return 0.0
     if initial_entry_pct <= 0 or max_position_pct <= 0:
         return 0.0
+    if available_capital is not None and available_capital <= 0:
+        return 0.0
     initial_shares = total_capital * initial_entry_pct * ADD_ENTRY_RATIO / 100.0 / price
     headroom = total_capital * max_position_pct / 100.0 - holding_quantity * price
     if headroom <= 0:
         return 0.0
     shares = min(initial_shares, headroom / price)
-    # 可用资金没填（0）视为未知，不拿它卡数量；填了就按实际购买力封顶。
-    if math.isfinite(available_capital) and available_capital > 0:
+    # 可用资金未填（None）视为未知，不拿它卡数量；填了正数就按实际购买力封顶。
+    if available_capital is not None and available_capital > 0:
         shares = min(shares, available_capital / price)
     return math.floor(shares / LOT) * LOT

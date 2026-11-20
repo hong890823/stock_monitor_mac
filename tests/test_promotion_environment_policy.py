@@ -32,12 +32,13 @@ class PromotionEnvironmentPolicyTests(unittest.TestCase):
         self.assertTrue(decision.blocked)
         self.assertIn("跌停数量", decision.reason)
 
-    def test_enabled_all_known_boards_weak_blocks(self):
+    def test_enabled_all_known_boards_weak_does_not_hard_block(self):
         decision = evaluate_environment(
             PromotionEnvironmentInput(0.0, 0.0, 100, 1, [-1.0, -1.2]), enabled=True
         )
-        self.assertTrue(decision.blocked)
-        self.assertIn("板块同步转弱", decision.reason)
+        self.assertFalse(decision.blocked)
+        self.assertIsNone(decision.reason)
+        self.assertEqual(decision.market_risk, "NORMAL")
 
     def test_unknown_data_does_not_block(self):
         decision = evaluate_environment(

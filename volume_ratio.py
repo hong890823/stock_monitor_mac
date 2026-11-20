@@ -37,10 +37,10 @@ def trading_minutes_elapsed(hour: int, minute: int) -> int:
 
     if total <= 120:        # 9:30 – 11:30
         return total
-    elif total < 150:       # 11:30 – 13:00  (lunch break)
+    if hour < 13:           # 11:31 – 12:59 午休
         return 120
-    else:                   # 13:00 – 15:00
-        return total - 30   # subtract 90-min lunch window minus 60 already counted
+    # 13:00 – 15:00：午休共90分钟（11:30–13:00），从自然分钟差里整体扣除
+    return total - 90
 
 
 # ─── VolumeRatio ──────────────────────────────────────────────────────────────

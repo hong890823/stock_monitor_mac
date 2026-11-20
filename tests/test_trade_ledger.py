@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from trade_ledger import LedgerAdjustment, Trade, TradeLedger
+from trade_ledger import LedgerAdjustment, Trade, TradeLedger, parse_trade_text
 
 
 class TradeLedgerTest(unittest.TestCase):
@@ -129,6 +129,19 @@ class TradeLedgerTest(unittest.TestCase):
 
             self.assertEqual(loaded.sellable_quantity("sz000737", "2026-10-20"), 500)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["version"], 1)
+
+    def test_trade_fee_round_trip_and_optional_parser_field(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "trade_ledger.json"
+            ledger = TradeLedger(path)
+            drafts = parse_trade_text(
+                "买入,sz000737,2026-10-19,100,12.50,5.00",
+                lambda _keyword: ("sz000737", "北方铜业"),
+            )
+            ledger.record_many(drafts)
+            loaded = TradeLedger(path)
+
+            self.assertAlmostEqual(loaded.trades[0].fee, 5.0)
 
 
 if __name__ == "__main__":

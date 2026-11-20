@@ -24,12 +24,14 @@ import html as html_lib
 import json
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote
 
 import requests
+from market_news_client import ImportantNews, fetch_wallstreetcn_important
 from market_timing import format_market_timing_data
 from market_cycle_policy import MarketCycleInput, assess_market_cycle, format_market_cycle_assessment
 from turnover_tracker import TurnoverTracker
@@ -39,6 +41,15 @@ DEFAULT_MODEL = "deepseek-flash"
 CONFIG_FILE = "ai_config.json"
 REPORT_FILE = "_ai_analysis.txt"
 REPORT_MAX_CHARS = 12000
+
+# 工具结果喂给模型的字符上限：报告类工具与缓存口径（12000）一致，其余 8000；
+# 超限必须显式标记截断，禁止无标记静默砍掉报告尾部证据。
+TOOL_RESULT_MAX_CHARS = 8000
+REPORT_TOOL_RESULT_CHARS = REPORT_MAX_CHARS
+REPORT_TOOL_NAMES = {"get_portfolio_report", "get_analysis_bundle", "get_market_summary"}
+
+# chat/completions 对 429/5xx 的指数退避重试间隔（秒），只重试一次
+_CHAT_RETRY_DELAY_SECONDS = 2.0
 
 INDEX_ALIASES = {
     "上证指数": "sh000001",
@@ -63,6 +74,9 @@ SYSTEM_PROMPT = (
     "   - 兑现/资金回笼窗口（周五、月末、节前）只作为弱先验，必须结合成交额、北向和板块宽度，"
     "不得把日期本身写成主力必然兑现；\n"
     "4. 语气客观克制，不夸大，不作收益承诺；结论给出置信度，并指出会改变判断的关键变量。\n"
+    "5. 华尔街见闻重要快讯仅是媒体事件线索：只在与问题相关时引用，并注明“华尔街见闻”和发布时间；"
+    "未匹配某标的不等于该标的没有事件。重大事项尽量交叉核验公司公告、交易所或监管来源，"
+    "不得将快讯直接定性为利好或利空。\n"
     "专业术语必须就地用通俗中文解释：M20（20日均线）、ATR（近期正常波动幅度）、"
     "量比（当前成交量相对常态）等，不只写缩写或公式；涉及做T价差时，把价差门槛换算成具体卖出价与接回价示例，"
     "并说明ATR不是保证收益的硬性阈值，还要考虑交易成本和滑点。\n"
@@ -80,7 +94,12 @@ SYSTEM_PROMPT = (
     "结尾固定附一行：本分析基于公开数据与模型生成，不构成投资建议。\n"
     "最高优先级约束：盘中买卖、补仓、减仓、清仓和做T只服从本地动作守卫；"
     "未收到明确的actionable状态、行情交易日期、15/30分钟新鲜证据和T+1可卖量时，"
-    "不得直接下达交易动作，只能写观察、风险事实、停止执行条件或下一交易日复核。"
+    "不得直接下达交易动作，只能写观察、风险事实、停止执行条件或下一交易日复核。\n"
+    "操作条件一致性：有多条备选观察路径时，逐条列出并明确标为‘或’，不要再写‘两者都成立’；"
+    "每条路径分别说明触发条件与对应失效条件。核对条件的先后关系和价位顺序，"
+    "若到达触发条件前必然先触发失效条件，该路径不可执行，必须明确指出冲突，不能同时保留两者；"
+    "例如回踩目标价低于更高的失效价、下跌途中会先触发失效的，不得仍列为有效回踩路径；"
+    "失效只代表当前方案作废，后续出现新结构时须重新评估并重新通过本地动作守卫，不得视为原方案自动恢复。"
 )
 
 
@@ -90,7 +109,11 @@ SYSTEM_PROMPT = (
 
 
 def load_config(project_dir: str = ".") -> Dict[str, str]:
-    """api_key / model / base_url：ai_config.json 为基础，环境变量优先。"""
+    """api_key / model / base_url：ai_config.json 为基础，环境变量优先。
+
+    文件损坏时不抛出（保持向后兼容），但在 config_error 里记下原因，
+    供上层把「文件损坏」与「未配置」区分开。
+    """
     config = {
         "api_key": "",
         "model": DEFAULT_MODEL,
@@ -101,11 +124,13 @@ def load_config(project_dir: str = ".") -> Dict[str, str]:
         try:
             with open(path, encoding="utf-8") as handle:
                 data = json.load(handle)
+            if not isinstance(data, dict):
+                raise ValueError("配置必须是 JSON 对象")
             for key in ("api_key", "model", "base_url"):
                 if data.get(key):
                     config[key] = str(data[key])
-        except Exception:
-            pass
+        except (OSError, ValueError) as error:
+            config["config_error"] = f"{CONFIG_FILE} 读取或解析失败（{error}），已忽略该文件"
     env_map = {
         "api_key": "DEEPSEEK_API_KEY",
         "model": "DEEPSEEK_MODEL",
@@ -130,16 +155,46 @@ class AnalysisContext:
     name: str
     kind: str                      # stock / index / global
     price: Optional[float] = None
+    price_date: Optional[str] = None  # 现价对应的日线日期（前复权收盘）
     technical_text: str = ""
     fundamentals_text: str = ""
     portfolio_text: str = ""
     trend_text: str = ""
     news_lines: List[str] = field(default_factory=list)
+    important_news_lines: List[str] = field(default_factory=list)
     market_text: str = ""
     recent_market_text: str = ""
     market_timing_text: str = ""
     capital_flow_text: str = ""
     missing: List[str] = field(default_factory=list)
+
+
+def _api_key_error(project_dir: str, config: Dict[str, str]) -> str:
+    """「未配置 API Key」错误文案；文件损坏时附带上原因，避免误报为未配置。"""
+    hint = f"（注意：{config['config_error']}）" if config.get("config_error") else ""
+    return (
+        "未配置 DeepSeek API Key："
+        f"在项目目录 {os.path.join(project_dir, CONFIG_FILE)} 写入 "
+        f"{json.dumps({'api_key': 'sk-...'}, ensure_ascii=False)}"
+        f"，或设置环境变量 DEEPSEEK_API_KEY{hint}"
+    )
+
+
+def _last_date_text(history: Any) -> Optional[str]:
+    """取日线最后一根的日期（YYYY-MM-DD）；没有日期列或格式异常返回 None。"""
+    dates = _series(history, ["date", "日期", "交易日期"])
+    if dates is None or len(dates) == 0:
+        return None
+    text = str(dates.iloc[-1])[:10].replace("/", "-")
+    return text if re.match(r"^\d{4}-\d{2}-\d{2}$", text) else None
+
+
+def _price_as_of_note(price_date: Optional[str], kind: str) -> str:
+    """现价的数据时点标注：没有日期就不标，A股日线为前复权口径。"""
+    if not price_date:
+        return ""
+    adjusted = "，前复权" if kind == "stock" else ""
+    return f"（{price_date} 收盘{adjusted}）"
 
 
 def kind_of(code: str) -> str:
@@ -247,6 +302,28 @@ def fetch_news(code: str, limit: int = 8) -> List[str]:
         if title:
             lines.append(f"{when} {title}".strip())
     return lines
+
+
+def format_important_news_lines(
+    items: List[ImportantNews], *, limit: int = 12,
+) -> List[str]:
+    """将重要快讯压缩为模型可溯源的来源、时间、标题和链接行。"""
+    lines = []
+    for item in (items or [])[:max(0, limit)]:
+        line = f"华尔街见闻｜{item.published_at:%Y-%m-%d %H:%M}｜{item.title}"
+        if item.url:
+            line += f"｜{item.url}"
+        lines.append(line)
+    return lines
+
+
+def load_important_news_context() -> tuple[List[str], Optional[str]]:
+    """单次重要快讯请求的 AI 上下文；失败由调用方明确披露但不阻断分析。"""
+    try:
+        lines = format_important_news_lines(fetch_wallstreetcn_important())
+    except Exception:
+        return [], "华尔街见闻重要快讯暂缺"
+    return lines, None
 
 
 def fetch_history(kind: str, code: str) -> Any:
@@ -759,6 +836,9 @@ def gather_context(
     """把技术面/基本面/持仓/走势/新闻/盘面汇总成一个上下文。"""
     kind = kind_of(code)
     context = AnalysisContext(code=code, name=name, kind=kind)
+    context.important_news_lines, important_news_error = load_important_news_context()
+    if important_news_error:
+        context.missing.append(important_news_error)
     context.market_text = load_market_context(project_dir)
     context.portfolio_text = load_portfolio_context(project_dir)
     context.recent_market_text = load_recent_market_context(project_dir)
@@ -789,6 +869,7 @@ def gather_context(
         close = _series(history, ["close", "收盘", "收盘价"])
         if close is not None and len(close) > 0:
             context.price = float(close.iloc[-1])
+            context.price_date = _last_date_text(history)
         try:
             from stock_analysis import analyze_history
             from technical_summary import TechnicalSummary, format_summary
@@ -1003,7 +1084,12 @@ def _normalize_code(raw: str, search_fn: Optional[Callable] = None) -> Optional[
     if not text:
         return None
     if re.match(r"^\d{6}$", text):
-        text = ("sh" if text[0] == "6" else "sz") + text
+        if text[0] == "6":
+            text = "sh" + text
+        elif text.startswith(("83", "87", "88", "92")):
+            text = "bj" + text  # 北交所
+        else:
+            text = "sz" + text
     return resolve_input(text, search_fn=search_fn)
 
 
@@ -1206,7 +1292,10 @@ def _dispatch(
         trend = trend_overview(history)
         close = _series(history, ["close", "收盘", "收盘价"])
         price = float(close.iloc[-1]) if close is not None and len(close) > 0 else None
-        price_line = f"现价 {price:.2f}" if price is not None else "现价未取到"
+        if price is None:
+            price_line = "现价未取到"
+        else:
+            price_line = f"现价 {price:.2f}{_price_as_of_note(_last_date_text(history), kind)}"
         return f"{target_name}（{code}）{price_line}\n{trend}"
 
     if name == "get_trend_volume":
@@ -1242,6 +1331,97 @@ def _dispatch(
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# 工具结果截断（显式标记，禁止静默砍尾）
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def _tool_result_text(result: Any, limit: int = TOOL_RESULT_MAX_CHARS) -> str:
+    """工具结果超过 limit 时截断，并追加一行标记说明原文长度。
+
+    无标记的硬切会让模型不知道尾部数据（数据口径/深套警示等）缺失，
+    误以为证据完整；标记后模型至少能如实交代「末尾内容未提供」。
+    """
+    text = result if isinstance(result, str) else str(result)
+    if len(text) <= limit:
+        return text
+    marker = f"（已截断，原文 {len(text)} 字符，末尾内容未提供）"
+    return text[: limit - len(marker)] + marker
+
+
+def _tool_result_limit(tool_name: str) -> int:
+    """报告类工具（缓存口径 12000）放宽到 12000，其余维持 8000。"""
+    if tool_name in REPORT_TOOL_NAMES:
+        return REPORT_TOOL_RESULT_CHARS
+    return TOOL_RESULT_MAX_CHARS
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# AI 输出动作守卫：固定披露 + 直接交易指令检测告警
+# 文档契约：AI 只能解释已通过本地守卫的动作或输出条件式教育说明；
+# 这里的披露和检测是程序侧的最后一道防线，只追加文本，不改写 AI 正文。
+# ──────────────────────────────────────────────────────────────────────────────
+
+ACTION_GUARD_DISCLOSURE = (
+    "【本地动作守卫】以下为 AI 参考分析，未经本地动作守卫核验，不构成交易指令；"
+    "确定性动作以盯盘系统的守卫结论为准。"
+)
+TRADE_INSTRUCTION_WARNING = (
+    "⚠️ 检测到疑似直接交易指令（未通过本地动作守卫），请勿直接执行，以系统守卫结论为准。"
+)
+
+_TRADE_ACTION_VERBS = ("买入", "加仓", "补仓", "建仓", "卖出", "减仓", "清仓")
+_TRADE_IMMEDIATE_WORDS = ("立即", "马上", "现在", "直接", "此刻", "果断")
+_TRADE_QUANTITY_RE = re.compile(
+    r"\d+(?:\.\d+)?万?[股手]"
+    r"|\d+(?:\.\d+)?成[仓位]?"
+    r"|[一二两三四五六七八九十半]+成[仓位]?"
+)
+_TRADE_NEGATION_RE = re.compile(
+    r"(不建议|不要|不应|不得|不宜|不用|不必|不急|不是|不该|不再|先不|暂不|暂缓|切勿|请勿|"
+    r"避免|禁止|防止|无需|没必要|并非|绝不|(?<![特分差个级除])别|勿|莫)"
+)
+_TRADE_CONDITIONAL_RE = re.compile(r"(若|如果|一旦|待|伺机|考虑)")
+
+
+def contains_direct_trade_instruction(text: str) -> bool:
+    """检测文本中是否出现未否定的「直接交易指令」式表达。
+
+    判定口径：动作词（买入/加仓/卖出/清仓/减仓等）+ 数量（X股/X手/X成）
+    或立即词（立即/直接/现在等）的祈使组合；动作词前置否定词
+    （不建议/不要/暂不/不急于…）或条件词（若/如果/考虑…）时不算直接指令，
+    属于条件式教育说明。
+    """
+    if not text:
+        return False
+    for verb in _TRADE_ACTION_VERBS:
+        search_from = 0
+        while True:
+            index = text.find(verb, search_from)
+            if index < 0:
+                break
+            search_from = index + len(verb)
+            head = text[max(0, index - 12):index]
+            after = text[index + len(verb): index + len(verb) + 14]
+            if _TRADE_NEGATION_RE.search(head):
+                continue  # 否定词前置（如“不建议现在加仓”），是劝阻不是指令
+            if _TRADE_CONDITIONAL_RE.search(text[max(0, index - 8):index]):
+                continue  # 条件词前置（如“若站上M20可加仓2成”），是条件式说明
+            if _TRADE_QUANTITY_RE.search(after):
+                return True
+            near = text[max(0, index - 8): index + len(verb) + 8]
+            if any(word in near for word in _TRADE_IMMEDIATE_WORDS):
+                return True
+    return False
+
+
+def _with_trade_instruction_warning(answer: str) -> str:
+    """AI 输出命中直接交易指令时在末尾追加警示；只追加，不改写正文。"""
+    if contains_direct_trade_instruction(answer):
+        return answer.rstrip() + "\n\n" + TRADE_INSTRUCTION_WARNING
+    return answer
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # Prompt 与 DeepSeek 调用
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -1258,6 +1438,9 @@ QA_SYSTEM_PROMPT = (
     "- 组合或持仓问题才调用 get_portfolio_report。需要外部背景、近期事件或公司信息时再调用 search_web。\n"
     "准确性：事实与推断分开，证据与结论一一对应；本地数据、网络来源和模型判断分开表述；"
     "数据缺失、过期、可疑或数据矛盾时如实说明，绝不编造数字、新闻或事实。网络观点标注来源，且注明不等于事实。\n"
+    "华尔街见闻重要快讯只作媒体事件线索：仅在与问题相关时引用，并注明“华尔街见闻”和发布时间；"
+    "未匹配某标的不等于没有相关事件；重大事项尽量交叉核验公司公告、交易所或监管来源，"
+    "不得将快讯直接定性为利好或利空。\n"
     "回答方式：简单问题直接回答，不要机械套用固定模板；复杂个股、行情或操作问题才按【结论】、"
     "【关键依据】、【操作建议】、【风险与观察】组织。回答默认不超过500字，宁可短而准确，不要啰嗦。\n"
     "专业术语必须就地用通俗中文解释：M20（20日均线）、ATR（近期正常波动幅度）、量比（当前成交量相对常态）等。"
@@ -1272,15 +1455,24 @@ QA_SYSTEM_PROMPT = (
     "最高优先级约束：盘中买卖、补仓、减仓、清仓和做T只服从本地动作守卫；"
     "未收到明确的actionable状态、行情交易日期、15/30分钟新鲜证据和T+1可卖量时，"
     "不得直接下达交易动作，只能写观察、风险事实、停止执行条件或下一交易日复核。"
+    "操作条件一致性：有多条备选观察路径时，逐条列出并明确标为‘或’，不要再写‘两者都成立’；"
+    "每条路径分别说明触发条件与对应失效条件。核对条件的先后关系和价位顺序，"
+    "若到达触发条件前必然先触发失效条件，该路径不可执行，必须明确指出冲突，不能同时保留两者；"
+    "例如回踩目标价低于更高的失效价、下跌途中会先触发失效的，不得仍列为有效回踩路径；"
+    "失效只代表当前方案作废，后续出现新结构时须重新评估并重新通过本地动作守卫，不得视为原方案自动恢复。"
 )
 
 
 def build_messages(context: AnalysisContext) -> List[Dict[str, str]]:
     """把上下文拼成 user 消息；缺什么写什么，让模型如实交代。"""
     kind_word = {"stock": "A股个股", "index": "指数", "global": "港美股"}.get(context.kind, "标的")
+    price_line = (
+        f"现价：{context.price:.2f}{_price_as_of_note(context.price_date, context.kind)}"
+        if context.price else "现价：未取到"
+    )
     sections = [
         f"标的：{context.name}（{context.code}，{kind_word}）",
-        f"现价：{context.price:.2f}" if context.price else "现价：未取到",
+        price_line,
         "",
     ]
     materials = build_context_materials(context)
@@ -1296,6 +1488,11 @@ def build_messages(context: AnalysisContext) -> List[Dict[str, str]]:
 def build_context_materials(context: AnalysisContext) -> str:
     """按固定顺序拼装报告素材，供结构化分析和自由问答复用。"""
     sections = []
+    if context.price is not None:
+        sections += [
+            f"现价 {context.price:.2f}{_price_as_of_note(context.price_date, context.kind)}",
+            "",
+        ]
     if context.technical_text:
         sections += ["【技术面数据】", context.technical_text, ""]
     if context.fundamentals_text:
@@ -1308,6 +1505,10 @@ def build_context_materials(context: AnalysisContext) -> str:
     if context.news_lines:
         sections += ["【近期资讯（标题）】"]
         sections += [f"- {line}" for line in context.news_lines]
+        sections.append("")
+    if context.important_news_lines:
+        sections += ["【华尔街见闻重要快讯（score=2，媒体线索）】"]
+        sections += [f"- {line}" for line in context.important_news_lines]
         sections.append("")
     if context.market_text:
         sections += ["【市场环境（盘面总结缓存）】", context.market_text, ""]
@@ -1347,6 +1548,36 @@ def chat_completion(
     return content
 
 
+def _chat_error_detail(response: Any) -> str:
+    """尽量从错误响应体里读出服务端给的错误信息；读不出就退回原文片段。"""
+    try:
+        payload = response.json()
+    except Exception:
+        payload = None
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict) and error.get("message"):
+            return str(error["message"])[:200]
+        for key in ("message", "msg", "detail"):
+            if payload.get(key):
+                return str(payload[key])[:200]
+    if payload is not None:
+        return str(payload)[:200]
+    return str(getattr(response, "text", "") or "")[:200]
+
+
+def _chat_http_error_text(status: int, detail: str) -> str:
+    """把 HTTP 状态码翻译成带处理建议的可读中文错误。"""
+    prefix = f"DeepSeek 接口返回 HTTP {status}"
+    if status == 429:
+        return f"{prefix}（限流）：{detail}；已自动退避重试一次仍限流，请稍后重试"
+    if status == 402:
+        return f"{prefix}（余额不足）：{detail}；请登录 DeepSeek 充值后重试"
+    if status in (401, 403):
+        return f"{prefix}（鉴权失败）：{detail}；请检查 API Key 是否正确"
+    return f"{prefix}：{detail}"
+
+
 def _chat_request(
     messages: List[Dict[str, Any]],
     config: Dict[str, str],
@@ -1355,7 +1586,14 @@ def _chat_request(
     max_tokens: int = 8000,
     timeout: float = 240.0,
 ) -> tuple:
-    """发一次 chat/completions，返回 (message 字典, finish_reason)。"""
+    """发一次 chat/completions，返回 (message 字典, finish_reason)。
+
+    错误处理：
+    - 429/5xx 自动等 2 秒退避重试一次；
+    - 其余 HTTP 错误读取响应体里的错误信息，抛出带处理建议
+      （限流稍后重试/余额不足充值等）的中文错误，而不是丢掉响应体；
+    - 响应体不是 JSON 或结构异常时给出可读错误。
+    """
     api_key = (config.get("api_key") or "").strip()
     if not api_key:
         raise RuntimeError(
@@ -1376,29 +1614,44 @@ def _chat_request(
     }
     if tools:
         payload["tools"] = tools
-    response = requests.post(
-        url,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        json=payload,
-        timeout=timeout,
-    )
-    response.raise_for_status()
-    data = response.json()
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    response = None
+    for attempt in (0, 1):
+        response = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        try:
+            response.raise_for_status()
+        except requests.HTTPError as error:
+            status = getattr(response, "status_code", 0) or 0
+            if attempt == 0 and (status == 429 or 500 <= status < 600):
+                time.sleep(_CHAT_RETRY_DELAY_SECONDS)
+                continue
+            raise RuntimeError(
+                _chat_http_error_text(status, _chat_error_detail(response))
+            ) from error
+        break
+    try:
+        data = response.json()
+    except ValueError as error:
+        body = str(getattr(response, "text", "") or "")[:200]
+        raise RuntimeError(f"DeepSeek 返回了无法解析的响应体：{body}") from error
     try:
         choice = data["choices"][0]
         message = choice.get("message") or {}
         return message, choice.get("finish_reason")
-    except (KeyError, IndexError, TypeError):
-        raise RuntimeError(f"DeepSeek 返回结构异常：{str(data)[:200]}")
+    except (KeyError, IndexError, TypeError) as error:
+        raise RuntimeError(f"DeepSeek 返回结构异常：{str(data)[:200]}") from error
 
 
 def format_report(context: AnalysisContext, answer: str, model: str) -> str:
-    """拼成落盘报告：抬头 + 数据来源 + AI 正文。"""
+    """拼成落盘报告：抬头 + 数据来源 + 动作守卫披露 + AI 正文。"""
     as_of = datetime.now().strftime("%Y-%m-%d %H:%M")
-    price_line = f"现价 {context.price:.2f}" if context.price else "现价 —"
+    price_line = (
+        f"现价 {context.price:.2f}{_price_as_of_note(context.price_date, context.kind)}"
+        if context.price else "现价 —"
+    )
     source_bits = []
     if context.technical_text:
         source_bits.append("技术面")
@@ -1422,6 +1675,7 @@ def format_report(context: AnalysisContext, answer: str, model: str) -> str:
         f"🤖 {context.name}（{context.code}）AI 分析总结",
         f"{price_line}｜生成于 {as_of}｜模型 {model}",
         f"输入素材：{'、'.join(source_bits) if source_bits else '无'}",
+        ACTION_GUARD_DISCLOSURE,
         "",
         answer,
         "",
@@ -1432,18 +1686,18 @@ def analyze(keyword: str, project_dir: str = ".", search_fn=None) -> str:
     """一键：解析输入 → 汇总上下文 → 调 DeepSeek → 返回报告文本。"""
     config = load_config(project_dir)
     if not config.get("api_key"):
-        raise RuntimeError(
-            "未配置 DeepSeek API Key："
-            f"在 {os.path.join(project_dir, CONFIG_FILE)} 写入 {json.dumps({'api_key': 'sk-...'}, ensure_ascii=False)}"
-            "，或设置环境变量 DEEPSEEK_API_KEY"
-        )
+        raise RuntimeError(_api_key_error(project_dir, config))
     resolved = resolve_input(keyword, search_fn=search_fn)
     if resolved is None:
-        raise RuntimeError(f"没有识别出「{keyword}」对应的股票或指数")
+        raise RuntimeError(
+            f"没有识别出「{keyword}」对应的股票或指数；"
+            "请确认名称是否正确，或直接使用带市场前缀的代码"
+            "（如 sh600519、sz000001、bj830799）"
+        )
     code, name = resolved
     context = gather_context(code, name, project_dir=project_dir)
     messages = build_messages(context)
-    answer = chat_completion(messages, config)
+    answer = _with_trade_instruction_warning(chat_completion(messages, config))
     return format_report(context, answer, config.get("model") or DEFAULT_MODEL)
 
 
@@ -1462,6 +1716,7 @@ def format_qa_report(
     as_of = datetime.now().strftime("%Y-%m-%d %H:%M")
     tool_text = "、".join(dict.fromkeys(used_tools)) if used_tools else "无"
     lines = [
+        ACTION_GUARD_DISCLOSURE,
         f"🤖 AI 问答｜生成于 {as_of}｜模型 {model}",
         f"问题：{question}",
         f"调用工具：{tool_text}",
@@ -1482,11 +1737,7 @@ def ask(
     """自由文本问答：模型按需调用工具（程序报告/接口 + 网络检索），给出简洁结论。"""
     config = load_config(project_dir)
     if not config.get("api_key"):
-        raise RuntimeError(
-            "未配置 DeepSeek API Key："
-            f"在 {os.path.join(project_dir, CONFIG_FILE)} 写入 {json.dumps({'api_key': 'sk-...'}, ensure_ascii=False)}"
-            "，或设置环境变量 DEEPSEEK_API_KEY"
-        )
+        raise RuntimeError(_api_key_error(project_dir, config))
     text = (question or "").strip()
     if not text:
         raise RuntimeError("问题为空")
@@ -1498,10 +1749,19 @@ def ask(
         hint = f"\n\n（辅助信息：问题里识别到标的 {resolved[1]}（{resolved[0]}），需要时可直接用该代码调用工具。）"
 
     collector: Dict[str, Any] = {"web_sources": []}
+    important_news_lines, important_news_error = load_important_news_context()
+    important_news_context = ""
+    if important_news_lines:
+        important_news_context = (
+            "\n\n【华尔街见闻重要快讯（score=2，媒体线索）】\n"
+            + "\n".join(f"- {line}" for line in important_news_lines)
+        )
+    elif important_news_error:
+        important_news_context = f"\n\n【数据缺口】{important_news_error}"
 
     messages: List[Dict[str, Any]] = [
         {"role": "system", "content": QA_SYSTEM_PROMPT},
-        {"role": "user", "content": text + hint},
+        {"role": "user", "content": text + hint + important_news_context},
     ]
     used_tools: List[str] = []
 
@@ -1534,7 +1794,7 @@ def ask(
                 messages.append({
                     "role": "tool",
                     "tool_call_id": call.get("id") or name,
-                    "content": result[:8000],
+                    "content": _tool_result_text(result, _tool_result_limit(name)),
                 })
             continue
 
@@ -1545,7 +1805,7 @@ def ask(
                 "推理模型的思考会占用 max_tokens，可调大后重试"
             )
         return format_qa_report(
-            text, content, used_tools,
+            text, _with_trade_instruction_warning(content), used_tools,
             collector.get("web_sources") or [],
             config.get("model") or DEFAULT_MODEL,
         )

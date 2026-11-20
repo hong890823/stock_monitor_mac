@@ -37,6 +37,10 @@ NEAR_DEEP_RATIO = 0.7
 _VP_NOTES = {
     VolumePriceSignal.EXPAND_UP: "放量上涨，承接转强",
     VolumePriceSignal.EXPAND_UP_HIGH: "高位放量上涨，警惕借量出货",
+    VolumePriceSignal.STEADY_UP: "量能平稳的上涨，量价暂无异常",
+    VolumePriceSignal.STEADY_UP_LOW: "低位量稳上涨，尚未放量确认",
+    VolumePriceSignal.STEADY_UP_REBOUND: "量稳反弹，量能配合一般",
+    VolumePriceSignal.STEADY_UP_HIGH: "高位量稳上涨，关注后续是否缩量",
     VolumePriceSignal.EXPAND_FLAT: "放量滞涨，买盘接不动抛压",
     VolumePriceSignal.EXPAND_FLAT_LOW: "低位放量滞涨，多是底部换手，不算出货",
     VolumePriceSignal.EXPAND_FLAT_REBOUND: "反弹遇阻滞涨，上方抛压仍在",

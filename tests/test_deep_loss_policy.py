@@ -39,12 +39,28 @@ class TestDeepLossPolicy(unittest.TestCase):
             price=30.0,
             holding_quantity=0.0,
             total_capital=400_000.0,
-            available_capital=0.0,
+            available_capital=None,
             initial_entry_pct=5.0,
             max_position_pct=20.0,
         )
         # 5% 的一半 = 10000 元 → 333 股 → 按手取整 300
         self.assertEqual(qty, 300.0)
+
+    def test_add_quantity_zero_available_means_no_cash_not_unknown(self):
+        """可用资金双义修复（2026-10）：0=真实无现金，不给数量；None=未填不封顶。"""
+        self.assertEqual(
+            suggested_add_quantity(
+                30.0, 0.0, 400_000.0, 0.0, 5.0, 20.0,
+            ),
+            0.0,
+        )
+        # 无效值（解析不了）视同未填，保持“未知不封顶”
+        self.assertEqual(
+            suggested_add_quantity(
+                30.0, 0.0, 400_000.0, "n/a", 5.0, 20.0,
+            ),
+            300.0,
+        )
 
     def test_add_quantity_respects_headroom_and_cash(self):
         self.assertEqual(

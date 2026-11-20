@@ -376,6 +376,32 @@ def _sec_flow_groups(facts: Dict[str, Any]) -> Dict[Tuple[str, str], Dict[str, f
     return {period: {k: v[0] for k, v in bucket.items()} for period, bucket in groups.items()}
 
 
+def _sec_period_days(period: Tuple[str, str]) -> int:
+    try:
+        return (
+            datetime.fromisoformat(period[1]) - datetime.fromisoformat(period[0])
+        ).days
+    except ValueError:
+        return 0
+
+
+def _sec_pick_annual_period(
+    groups: Dict[Tuple[str, str], Dict[str, float]]
+) -> Optional[Tuple[str, str]]:
+    """选最近一个全年期（约 365 天），供 PE/ROE 使用。
+
+    SEC 最新期常是 3/6/9 个月单季或累计；直接拿单季净利算 PE 会把
+    估值放大 1.33~4 倍，报告却标成 TTM。
+    """
+    annual = [
+        period for period in groups
+        if 300 <= _sec_period_days(period) <= 400
+    ]
+    if not annual:
+        return None
+    return max(annual, key=lambda period: (period[1], len(groups[period])))
+
+
 def _sec_pick_flow_period(
     groups: Dict[Tuple[str, str], Dict[str, float]]
 ) -> Optional[Tuple[str, str]]:
@@ -493,6 +519,9 @@ def parse_sec_facts(
     period = _sec_pick_flow_period(groups)
     flows = groups.get(period, {}) if period else {}
     target_end = period[1] if period else None
+    annual_period = _sec_pick_annual_period(groups)
+    annual_flows = groups.get(annual_period, {}) if annual_period else {}
+    annual_end = annual_period[1] if annual_period else target_end
 
     revenue = flows.get("revenue")
     net_income = flows.get("net_income")
@@ -502,6 +531,8 @@ def parse_sec_facts(
     cash = _sec_point_value(facts, _SEC_CONCEPTS["cash"], target_end)
     debt = _sec_point_value(facts, _SEC_CONCEPTS["debt"], target_end)
     equity = _sec_point_value(facts, _SEC_CONCEPTS["equity"], target_end)
+    annual_equity = _sec_point_value(facts, _SEC_CONCEPTS["equity"], annual_end)
+    annual_net_income = annual_flows.get("net_income")
     shares = _sec_point_value(facts, _SEC_CONCEPTS["shares"], target_end)
     market_cap = price * shares if price > 0 and shares is not None else None
 
@@ -525,15 +556,26 @@ def parse_sec_facts(
         gross_margin=gross_margin,
         operating_margin=_margin(flows.get("operating_income")),
         profit_margin=_margin(net_income),
-        roe=(net_income / equity) if net_income is not None and equity else None,
+        roe=(
+            annual_net_income / annual_equity
+            if annual_net_income is not None and annual_equity
+            and annual_net_income > 0 and annual_equity > 0 else None
+        ),
         operating_cash_flow=operating_cf,
         free_cash_flow=(
             operating_cf - capex if operating_cf is not None and capex is not None else None
         ),
         cash=cash,
         debt=debt,
-        pe=(market_cap / net_income) if market_cap is not None and net_income else None,
-        pb=(market_cap / equity) if market_cap is not None and equity else None,
+        pe=(
+            market_cap / annual_net_income
+            if market_cap is not None and annual_net_income
+            and annual_net_income > 0 else None
+        ),
+        pb=(
+            market_cap / equity
+            if market_cap is not None and equity is not None and equity > 0 else None
+        ),
         sector=None,
         industry=None,
         summary=None,
@@ -1087,6 +1129,10 @@ def quality_conclusion(data: GlobalFundamentals) -> str:
 def valuation_conclusion(data: GlobalFundamentals) -> str:
     if data.pe is None and data.pb is None:
         return "PE/PB暂缺，不能给出可靠估值判断"
+    if data.pe is None or data.pe <= 0:
+        if data.pb is not None and data.pb > 0:
+            return "PE 不适用（亏损或缺失），只能参考 PB；不能按 PE 判断估值高低"
+        return "PE 不适用（亏损或缺失），不能给出可靠估值判断"
     if data.pe is not None and data.pe <= 20.0:
         return "当前PE不高，但仍需结合增长速度、周期位置和现金流验证"
     if data.pe is not None and data.pe <= 35.0:

@@ -32,6 +32,18 @@ class PortfolioAdditionStoreTests(unittest.TestCase):
             self.assertIsNone(store.load("sh600001"))
             self.assertIn("缺少字段", store.last_error)
 
+    def test_recent_fetch_is_fresh_even_if_report_period_is_old(self):
+        """30 天新鲜度看抓取时间，不看财报报告期。"""
+        snapshot = FundamentalSnapshot(
+            analyzed_at="2026-06-30", score=80, health_level="SOUND",
+            revenue_yoy=10, profit_yoy=12, deduct_ratio=.9, gross_margin=30,
+            net_margin=15, ocf_to_profit=1, roe=12, current_pe=15, current_pb=2,
+            pe_percentile=25, pb_percentile=25, fair_low=8, fair_high=12,
+            fetched_at="2026-11-19T10:00:00",
+        )
+        store = PortfolioAdditionStore(Path("unused.json"))
+        self.assertTrue(store.is_fresh(snapshot, datetime(2026, 11, 19, 15)))
+
     def test_future_snapshot_is_not_fresh(self):
         snapshot = FundamentalSnapshot(
             "2026-10-16", 80, "SOUND", 10, 12, .9, 30, 15, 1, 12,

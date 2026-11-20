@@ -5,6 +5,7 @@ import unittest
 import pandas as pd
 
 from portfolio_addition import (
+    LOSS_QUARTER_SENTINEL,
     AdditionRecommendation,
     Bar,
     FundamentalSnapshot,
@@ -18,6 +19,7 @@ from portfolio_addition import (
     score_technical,
     score_fundamental,
     select_addition_candidate,
+    snapshot_from_result,
     suggest_add_quantity,
 )
 
@@ -136,6 +138,15 @@ class SizingAndRankingTests(unittest.TestCase):
         )
         self.assertEqual(shares, 1000)
 
+    def test_available_capital_zero_blocks_quantity_none_keeps_uncapped(self):
+        """可用资金双义修复（2026-10）：None=未填（未知不封顶）；0=真实无现金。"""
+        common = dict(
+            price=10.0, stop_price=9.5, total_capital=100000,
+            current_value=10000, max_position_pct=20,
+        )
+        self.assertEqual(suggest_add_quantity(available_capital=None, **common), 1000)
+        self.assertEqual(suggest_add_quantity(available_capital=0, **common), 0)
+
     def test_all_candidates_below_threshold_returns_none(self):
         candidates = (
             AdditionRecommendation(
@@ -220,6 +231,76 @@ class CandidateSelectionTests(unittest.TestCase):
         self.assertEqual(result.shares, 100)
         self.assertEqual(result.amount, 1000.0)
         self.assertLessEqual(result.amount, 100000 * 0.05 * 0.25)
+        # 筑底轻仓试错（2026-10 死路径修复）：probe 字段单独透出，
+        # selected 保持 False，不进正常加仓排名。
+        self.assertTrue(result.probe)
+        self.assertEqual(result.probe_cap_amount, 1250.0)
+        self.assertIsNone(rank_addition_candidates([result]))
+
+    def test_bottoming_probe_with_zero_available_capital_is_not_scheduled(self):
+        item = HoldingAssessmentInput(
+            code="sh600001", name="甲", quantity=0, cost=0, price=10,
+            total_capital=100000, available_capital=0, max_position_pct=20,
+            daily_history=self._history(),
+            technical={
+                "score": 6,
+                "entry_can_buy": True,
+                "trend_weak": False,
+                "entry_stop_price": 9.5,
+                "technical_assessment": {
+                    "technical_score": 80,
+                    "level": "较强待确认",
+                    "allows_add_position": True,
+                },
+                "trend_assessment": {"major_trend": "筑底阶段"},
+                "high_position": {"state": "非高位"},
+                "trade_permissions": {
+                    "allow_probe": True,
+                    "probe_cap_amount": 1250.0,
+                },
+            },
+            fundamental=self._fundamental(),
+            initial_entry_pct=5.0,
+        )
+
+        result = assess_holding(item, datetime(2026, 10, 15, 15))
+
+        # 可用资金显式为 0 = 真实无现金：轻仓试错也不安排。
+        self.assertFalse(result.selected)
+        self.assertFalse(result.probe)
+        self.assertEqual(result.shares, 0)
+
+    def test_bottoming_probe_with_missing_available_capital_is_uncapped_by_cash(self):
+        item = HoldingAssessmentInput(
+            code="sh600001", name="甲", quantity=0, cost=0, price=10,
+            total_capital=100000, available_capital=None, max_position_pct=20,
+            daily_history=self._history(),
+            technical={
+                "score": 6,
+                "entry_can_buy": True,
+                "trend_weak": False,
+                "entry_stop_price": 9.5,
+                "technical_assessment": {
+                    "technical_score": 80,
+                    "level": "较强待确认",
+                    "allows_add_position": True,
+                },
+                "trend_assessment": {"major_trend": "筑底阶段"},
+                "high_position": {"state": "非高位"},
+                "trade_permissions": {
+                    "allow_probe": True,
+                    "probe_cap_amount": 1250.0,
+                },
+            },
+            fundamental=self._fundamental(),
+            initial_entry_pct=5.0,
+        )
+
+        result = assess_holding(item, datetime(2026, 10, 15, 15))
+
+        # 可用资金未填（None）= 未知：试错数量只受 25% 上限约束，不被现金卡死。
+        self.assertTrue(result.probe)
+        self.assertEqual(result.shares, 100)
 
     def test_high_risk_or_second_wave_candidate_gets_no_new_capital(self):
         for high_state in ("高位派发风险", "二波候选"):
@@ -325,3 +406,147 @@ class CandidateSelectionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LossQuarterVetoTests(unittest.TestCase):
+    """任务1（2026-10-27）：亏损季进 quarter_trends（哨兵值），加仓否决不再漏。"""
+
+    def test_latest_loss_quarter_blocks_addition(self):
+        # 上季盈利（+10/+12）、本季亏损：旧逻辑 profit_yoy=None 使亏损季
+        # 不进 quarter_trends，[-2:] 回退到更早季度，否决不触发。
+        snapshot = FundamentalSnapshot(
+            analyzed_at="2026-10-27", score=75, health_level="NEUTRAL",
+            revenue_yoy=-25.0, profit_yoy=None, deduct_ratio=0.8,
+            gross_margin=25, net_margin=8, ocf_to_profit=0.8, roe=8,
+            current_pe=15, current_pb=2, pe_percentile=40, pb_percentile=40,
+            fair_low=8, fair_high=12,
+            quarter_trends=((10.0, 12.0), (-25.0, LOSS_QUARTER_SENTINEL)),
+        )
+        blockers = fundamental_blockers(snapshot, 10.0)
+        self.assertTrue(any("由盈转亏" in blocker for blocker in blockers))
+
+    def test_loss_quarter_participates_in_double_decline_veto(self):
+        # 最近两季：前一季双降 + 本季亏损（哨兵）→「最近两季双降」否决触发，
+        # 窗口不再错位回退。
+        snapshot = FundamentalSnapshot(
+            analyzed_at="2026-10-27", score=75, health_level="NEUTRAL",
+            revenue_yoy=-22.0, profit_yoy=None, deduct_ratio=0.8,
+            gross_margin=25, net_margin=8, ocf_to_profit=0.8, roe=8,
+            current_pe=15, current_pb=2, pe_percentile=40, pb_percentile=40,
+            fair_low=8, fair_high=12,
+            quarter_trends=((-25.0, -30.0), (-22.0, LOSS_QUARTER_SENTINEL)),
+        )
+        blockers = fundamental_blockers(snapshot, 10.0)
+        self.assertTrue(any("最近两季" in blocker for blocker in blockers))
+        self.assertTrue(any("由盈转亏" in blocker for blocker in blockers))
+
+    def test_snapshot_from_result_records_sentinel_for_loss_quarter(self):
+        from types import SimpleNamespace
+
+        result = SimpleNamespace(
+            score=70, verdict="一般",
+            quarters=[
+                SimpleNamespace(revenue_yoy=10.0, profit_yoy=12.0, net_profit=1.2e8),
+                # 当季亏损：profit_yoy=None，net_profit ≤ 0
+                SimpleNamespace(revenue_yoy=-25.0, profit_yoy=None, net_profit=-2.0e8),
+            ],
+            risks=[], notes=[],
+        )
+        snapshot = snapshot_from_result(result, "2026-10-27", "ALERT")
+        # 亏损季以哨兵值进趋势：窗口是真实最近两季
+        self.assertEqual(
+            ((10.0, 12.0), (-25.0, LOSS_QUARTER_SENTINEL)),
+            snapshot.quarter_trends,
+        )
+
+    def test_snapshot_from_result_keeps_positive_quarters_unchanged(self):
+        from types import SimpleNamespace
+
+        result = SimpleNamespace(
+            score=70, verdict="一般",
+            quarters=[SimpleNamespace(revenue_yoy=10.0, profit_yoy=12.0, net_profit=1.0)],
+            risks=[], notes=[],
+        )
+        snapshot = snapshot_from_result(result, "2026-10-27", "SOUND")
+        self.assertEqual(((10.0, 12.0),), snapshot.quarter_trends)
+
+    def test_analyze_result_with_loss_quarter_blocks_addition(self):
+        """端到端：上季盈利、本季亏损 → 加仓否决触发（哨兵 + ALERT 双路径）。"""
+        from fundamentals import FinancialPeriod, FundamentalPayload, Fundamentals
+
+        def period(date, cum_net, cum_revenue):
+            return FinancialPeriod(
+                date=date, revenue=cum_revenue, operate_cost=cum_revenue * 0.8,
+                net_profit=cum_net, deduct_net_profit=cum_net * 0.9,
+                operating_cash_flow=cum_net, sales_cash=cum_revenue, capex=1.0,
+            )
+
+        payload = FundamentalPayload(
+            code="sh600000", name="测试股", price=20.0, total_shares=100.0,
+            periods=[
+                period("2025-03-31", 3.0, 40.0),
+                period("2025-06-30", 6.0, 80.0),
+                period("2025-09-30", 9.0, 120.0),
+                period("2025-12-31", 12.0, 160.0),
+                period("2026-03-31", 3.0, 40.0),
+                period("2026-06-30", 6.0, 80.0),
+                period("2026-09-30", 4.0, 120.0),  # 26Q3 单季净利 -2 亿
+            ],
+            balance=None, valuations=[], peers=None,
+            main_business=[], announcements=[],
+        )
+        result = Fundamentals.analyze(payload)
+        snapshot = snapshot_from_result(result, "2026-10-27", "ALERT")
+
+        # 亏损季以哨兵值占据「最近一季」位置（窗口不错位）
+        self.assertAlmostEqual(LOSS_QUARTER_SENTINEL, snapshot.quarter_trends[-1][1])
+        blockers = fundamental_blockers(snapshot, 10.0)
+        self.assertTrue(any("由盈转亏" in blocker for blocker in blockers))
+        self.assertIn("基本面等级为 ALERT", blockers)
+
+
+class FundamentalsCaliberRegressionTests(unittest.TestCase):
+    def test_snapshot_filters_good_level_risk_items(self):
+        """GOOD 级是正面确认项（净现金为正等），不能进 risks——
+        否则治理分反向扣分：基本面越好扣得越狠。"""
+        from types import SimpleNamespace
+
+        from fundamentals import RiskLevel
+        from portfolio_addition import snapshot_from_result
+
+        result = SimpleNamespace(
+            score=80,
+            risks=[
+                SimpleNamespace(level=RiskLevel.GOOD, text="净现金为正，有息负债低于账面货币资金"),
+                SimpleNamespace(level=RiskLevel.GOOD, text="扣非占归母 98%，利润几乎全部来自主营"),
+                SimpleNamespace(level=RiskLevel.WATCH, text="经营现金流只有净利润的 0.6 倍，回款偏慢"),
+            ],
+        )
+        snapshot = snapshot_from_result(result, "2026-10-27", "NEUTRAL")
+        self.assertEqual(
+            snapshot.risks,
+            ("经营现金流只有净利润的 0.6 倍，回款偏慢",),
+        )
+
+    def test_roe_is_scored_as_percent(self):
+        """量纲契约：snapshot.roe 为百分数（12 = 12%）。
+        若传小数（0.12），质量分会低 5.94 分——足以翻转 70 分入选线。"""
+        from dataclasses import replace
+
+        from portfolio_addition import score_fundamental
+
+        values = dict(
+            analyzed_at="2026-10-27", score=80, health_level="NEUTRAL",
+            revenue_yoy=5.0, profit_yoy=5.0, deduct_ratio=0.95,
+            gross_margin=30.0, net_margin=15.0, ocf_to_profit=1.0,
+            current_pe=15.0, current_pb=2.0,
+            pe_percentile=40.0, pb_percentile=40.0,
+            fair_low=8.0, fair_high=12.0,
+        )
+        percent = FundamentalSnapshot(roe=12.0, **values)
+        decimal = replace(percent, roe=0.12)
+        score_percent = score_fundamental(percent, 10.0)
+        score_decimal = score_fundamental(decimal, 10.0)
+        # roe 分量差异：(72 - 0.72)/3 × 0.25 = 5.94 分
+        self.assertAlmostEqual(score_percent - score_decimal, 5.94, places=1)
+        self.assertGreater(score_percent, score_decimal)

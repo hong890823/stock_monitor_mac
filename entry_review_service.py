@@ -160,8 +160,12 @@ class EntryReviewService:
 
     @staticmethod
     def _off_market(now):
+        # 「盘外时间」= 非交易时段。周末全天都是盘外（自动复盘应照常运行），
+        # 此前 weekday()<5 把周六日排除在盘外之外，周末自动复盘永不触发
+        if now.weekday() >= 5:
+            return True
         minute = now.hour * 60 + now.minute
-        return now.weekday() < 5 and (minute < 540 or minute >= 920)
+        return minute < 540 or minute >= 920
 
     def _history(self, code):
         data = self.fetch_history(code, data_length=240)

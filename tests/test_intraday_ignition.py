@@ -5,9 +5,17 @@
 import sys
 import types
 import unittest
+from datetime import datetime
 from unittest.mock import Mock, patch
 
-from intraday_ignition import IgnitionAlert, IgnitionSample, IgnitionTracker
+from intraday_ignition import (
+    IgnitionAlert,
+    IgnitionSample,
+    IgnitionTracker,
+    FundFlowContext,
+    is_ignition_detection_time,
+    session_elapsed_seconds,
+)
 from stock_menubar import StockMenuBar
 
 T0 = 1_000_000.0
@@ -19,14 +27,34 @@ SURGE_STEP_VOL = 12000  # 点火速率：4 倍于基线
 def sample(ts, price, cum_volume, code="sz002185", name="华天科技"):
     return IgnitionSample(
         code=code, name=name, price=price,
-        cumulative_volume=cum_volume, timestamp=ts,
+        cumulative_volume=cum_volume,
+        cumulative_turnover=cum_volume * price,
+        session_high=price,
+        timestamp=ts,
+    )
+
+
+def supportive_flow():
+    return FundFlowContext(
+        day_main_net_yi=0.20,
+        day_main_net_ratio_pct=6.0,
+        recent5_main_net_yi=0.08,
+        recent5_main_net_ratio_pct=8.0,
+        recent15_main_net_yi=0.12,
+        recent15_main_net_ratio_pct=5.0,
     )
 
 
 class IgnitionTrackerTests(unittest.TestCase):
     def _tracker(self):
         # 短窗 5 分钟、基线 20 分钟，量比 3 倍——与默认同比例，测试跑得快
-        return IgnitionTracker(short_window=300, baseline_window=1200, volume_ratio=3.0)
+        return IgnitionTracker(
+            short_window=300,
+            baseline_window=1200,
+            volume_ratio=3.0,
+            min_short_turnover=0.0,
+            strong_min_short_turnover=0.0,
+        )
 
     def _feed_quiet_baseline(self, tracker, day, platform_top=None):
         """喂满基线窗的安静盘面；platform_top 在窗内中段垫一个平台上沿。"""
@@ -39,11 +67,18 @@ class IgnitionTrackerTests(unittest.TestCase):
             ts += STEP
         return ts, cum
 
-    def _ignite(self, tracker, day, ts, cum, price, steps=20, code="sz002185"):
+    def _ignite(
+        self, tracker, day, ts, cum, price, steps=20, code="sz002185",
+        step_vol=SURGE_STEP_VOL, fund_flow="supportive",
+    ):
         """持续点火速率喂若干笔，返回首个 alert（可能 None）。"""
+        if fund_flow == "supportive":
+            fund_flow = supportive_flow()
         for _ in range(steps):
-            cum += SURGE_STEP_VOL
-            alert = tracker.update(sample(ts, price, cum, code=code), day)
+            cum += step_vol
+            alert = tracker.update(
+                sample(ts, price, cum, code=code), day, fund_flow=fund_flow
+            )
             ts += STEP
             if alert is not None:
                 return alert, ts, cum
@@ -53,11 +88,105 @@ class IgnitionTrackerTests(unittest.TestCase):
         tracker = self._tracker()
         day = "2026-10-22"
         ts, cum = self._feed_quiet_baseline(tracker, day, platform_top=14.15)
-        alert, _, _ = self._ignite(tracker, day, ts, cum, price=14.40)
+        alert, _, _ = self._ignite(tracker, day, ts, cum, price=14.40, step_vol=50000)
         self.assertIsNotNone(alert)
         self.assertGreaterEqual(alert.volume_ratio, 3.0)
         self.assertAlmostEqual(alert.platform_top, 14.15)
         self.assertEqual(alert.name, "华天科技")
+        self.assertEqual(alert.level, "ignition")
+
+    def test_one_tick_platform_break_stays_silent(self):
+        tracker = self._tracker()
+        day = "2026-10-22"
+        ts, cum = self._feed_quiet_baseline(tracker, day, platform_top=14.15)
+        alert, _, _ = self._ignite(tracker, day, ts, cum, price=14.16)
+        self.assertIsNone(alert)
+
+    def test_normal_volume_price_anomaly_is_not_strong_ignition(self):
+        tracker = IgnitionTracker(
+            short_window=300,
+            baseline_window=1200,
+            volume_ratio=3.0,
+            strong_volume_ratio=4.0,
+            strong_breakout_pct=0.005,
+            min_short_turnover=0.0,
+            strong_min_short_turnover=0.0,
+        )
+        day = "2026-10-22"
+        ts, cum = self._feed_quiet_baseline(tracker, day, platform_top=14.15)
+        alert, _, _ = self._ignite(
+            tracker,
+            day,
+            ts,
+            cum,
+            price=14.20,
+            steps=10,
+            step_vol=12000,
+        )
+        self.assertIsNotNone(alert)
+        self.assertEqual(alert.level, "anomaly")
+        self.assertLess(alert.breakout_pct, 0.005)
+
+    def test_strong_ignition_fires_on_first_qualifying_window(self):
+        tracker = IgnitionTracker(
+            short_window=300,
+            baseline_window=1200,
+            volume_ratio=3.0,
+            strong_volume_ratio=4.0,
+            strong_breakout_pct=0.005,
+            min_short_turnover=0.0,
+            strong_min_short_turnover=0.0,
+        )
+        day = "2026-10-22"
+        ts, cum = self._feed_quiet_baseline(tracker, day, platform_top=14.15)
+        first_alert = None
+        for _ in range(10):
+            cum += 50000
+            first_alert = tracker.update(
+                sample(ts, 14.40, cum), day, fund_flow=supportive_flow()
+            )
+            ts += STEP
+            if first_alert is not None:
+                break
+        self.assertIsNotNone(first_alert)
+        self.assertEqual(first_alert.level, "ignition")
+
+    def test_strong_volume_price_candidate_without_fund_confirmation_stays_anomaly(self):
+        tracker = self._tracker()
+        day = "2026-10-22"
+        ts, cum = self._feed_quiet_baseline(tracker, day, platform_top=14.15)
+        alert, _, _ = self._ignite(
+            tracker,
+            day,
+            ts,
+            cum,
+            price=14.40,
+            step_vol=50000,
+            fund_flow=None,
+        )
+
+        self.assertIsNotNone(alert)
+        self.assertEqual(alert.level, "anomaly")
+        self.assertEqual(alert.fund_flow_tone, "unavailable")
+
+    def test_stale_or_out_of_order_samples_do_not_disturb_windows(self):
+        tracker = self._tracker()
+        tracker.update(sample(1_000.0, 14.10, 100_000.0), "2026-10-22")
+        self.assertIsNone(tracker.update(sample(990.0, 14.40, 200_000.0), "2026-10-22"))
+        self.assertIsNone(tracker.update(sample(1_010.0, 14.40, 90_000.0), "2026-10-22"))
+
+    def test_restore_drops_legacy_epoch_sample_clocks(self):
+        tracker = self._tracker()
+        tracker.restore_state({
+            "day": "2026-10-26",
+            "states": {
+                "sz000625": {
+                    "fired": False,
+                    "samples": [[1_000_000_000.0, 100.0, 7.0, 100.0, 7.0]],
+                },
+            },
+        })
+        self.assertEqual(tracker.export_state()["states"]["sz000625"]["samples"], [])
 
     def test_fires_only_once_per_code_per_day(self):
         tracker = self._tracker()
@@ -119,8 +248,21 @@ class IgnitionTrackerTests(unittest.TestCase):
         self.assertIsNone(alert2)
 
 
+class IgnitionClockTests(unittest.TestCase):
+    def test_ignition_detection_excludes_closing_auction_and_after_hours(self):
+        self.assertTrue(is_ignition_detection_time(datetime(2026, 10, 26, 14, 49, 59)))
+        self.assertTrue(is_ignition_detection_time(datetime(2026, 10, 26, 14, 56, 59)))
+        self.assertFalse(is_ignition_detection_time(datetime(2026, 10, 26, 14, 57, 0)))
+        self.assertFalse(is_ignition_detection_time(datetime(2026, 10, 26, 15, 34, 59)))
+
+    def test_session_elapsed_clock_does_not_count_lunch_gap(self):
+        morning_end = session_elapsed_seconds(datetime(2026, 10, 26, 11, 30))
+        afternoon_start = session_elapsed_seconds(datetime(2026, 10, 26, 13, 0))
+        self.assertEqual(afternoon_start - morning_end, 0)
+
+
 class IgnitionNotificationTests(unittest.TestCase):
-    def test_ignition_popup_labels_market_event_not_risk(self):
+    def _app_and_dialogs(self):
         app = object.__new__(StockMenuBar)
         app.log = Mock()
         app._notify = Mock(return_value=True)
@@ -159,12 +301,19 @@ class IgnitionNotificationTests(unittest.TestCase):
             NSAlertStyleWarning=1,
             NSAlertStyleInformational=0,
         )
+        return app, dialogs, fake_appkit
+
+    def test_strong_ignition_popup_labels_market_event_not_risk(self):
+        app, dialogs, fake_appkit = self._app_and_dialogs()
         alert = IgnitionAlert(
             code="sz002185",
             name="华天科技",
             price=14.40,
             volume_ratio=4.2,
             platform_top=14.15,
+            breakout_pct=0.0176,
+            short_turnover=12_000_000.0,
+            level="ignition",
         )
 
         with patch.dict(sys.modules, {"AppKit": fake_appkit}):
@@ -177,6 +326,30 @@ class IgnitionNotificationTests(unittest.TestCase):
         )
         self.assertNotIn("风险", dialogs[0].informative_text)
         self.assertIn("非买入指令", dialogs[0].informative_text)
+
+    def test_normal_anomaly_uses_notification_without_modal(self):
+        app, dialogs, fake_appkit = self._app_and_dialogs()
+        alert = IgnitionAlert(
+            code="sh600999",
+            name="招商证券",
+            price=16.31,
+            volume_ratio=3.3,
+            platform_top=16.30,
+            breakout_pct=0.0006,
+            short_turnover=6_000_000.0,
+            level="anomaly",
+            tail=True,
+        )
+
+        with patch.dict(sys.modules, {"AppKit": fake_appkit}):
+            app._notify_ignition(alert)
+
+        self.assertEqual(len(dialogs), 0)
+        app._notify.assert_called_once()
+        title = app._notify.call_args.args[0]
+        body = app._notify.call_args.args[2]
+        self.assertIn("尾盘量价异动", title)
+        self.assertIn("不代表趋势启动", body)
 
 
 if __name__ == "__main__":

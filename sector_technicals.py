@@ -47,8 +47,8 @@ def _drop_stale_frames(frames):
         return frames
     ends = []
     for frame in frames:
-        dates = frame["date"].astype(str)
-        ends.append(max(dates) if len(dates) else "")
+        dates = pd.to_datetime(frame["date"], errors="coerce").dropna()
+        ends.append(dates.max().strftime("%Y-%m-%d") if len(dates) else "")
     newest = max(ends)
     if not newest:
         return frames
@@ -92,7 +92,9 @@ def build_proxy_bars(frames: List["pd.DataFrame"], min_rows: int = MIN_PROXY_ROW
         if date_col is None or close_col is None:
             continue
         data = data.copy()
-        data["date"] = data[date_col].astype(str)
+        # 空/坏日期不能变成字符串 "nan"；否则 max(dates) 取到 "nan"，
+        # 整板块的陈旧股过滤会把所有成分股丢掉。
+        data["date"] = pd.to_datetime(data[date_col], errors="coerce").dt.strftime("%Y-%m-%d")
         data["close"] = _to_numeric(data[close_col])
         data = data.dropna(subset=["date", "close"]).sort_values("date")
         if len(data) < min_rows:
@@ -100,10 +102,22 @@ def build_proxy_bars(frames: List["pd.DataFrame"], min_rows: int = MIN_PROXY_ROW
         usable.append(data)
 
     usable = _drop_stale_frames(usable)
+    if not usable:
+        return None
+    # 统一窗口起点：各成分股在自己的首行归一，等于按锚定价格倒数加权，
+    # 次新/停牌/数据缺口会让等权指数失真。先对齐到共同起点再归一。
+    start_date = max(str(frame["date"].iloc[0]) for frame in usable)
+    aligned = []
+    for frame in usable:
+        trimmed = frame[frame["date"] >= start_date]
+        if len(trimmed) >= min_rows:
+            aligned.append(trimmed)
+    usable = aligned or usable
 
     normalized = []
     for data in usable:
-        # 归一到首日 = 100，再参与等权平均（否则高价股主导指数）
+        # 归一到共同窗口首日 = 100，再参与等权平均（否则高价股主导指数）
+        data = data.reset_index(drop=True)
         base = float(data["close"].iloc[0])
         if not base or base != base or base <= 0:
             continue
@@ -183,7 +197,7 @@ def summarize(result: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "score": result.get("score"),
         "relative_strength": result.get("relative_strength"),
         "atr_pct": vol.get("atr_pct"),
-        "volume_ratio": result.get("volume_ratio") or result.get("unified_volume_ratio"),
+        "volume_ratio": result.get("unified_volume_ratio") or result.get("volume_ratio"),
     }
 
 

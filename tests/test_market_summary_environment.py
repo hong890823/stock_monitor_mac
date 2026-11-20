@@ -60,3 +60,42 @@ class MarketSummaryEnvironmentTests(unittest.TestCase):
         self.assertIn('量能活跃度=比较强', report)
         self.assertIn('上涨参考', report)
         self.assertIn('天数仅作风险窗口参考', report)
+
+
+class MidnightTurnoverComparisonTests(unittest.TestCase):
+    def test_after_midnight_uses_full_day_comparison(self):
+        """零点后生成的复盘：today 已是上一交易日全天数，
+        应做全天对比而不是误报「昨日同期数据暂缺」。"""
+        app = StockMenuBar.__new__(StockMenuBar)
+        app.market_turnover = {"today": 16088e8, "previous": 19550e8}
+        app._turnover_snapshot = None
+        app._trading_minutes_elapsed = lambda: 0  # 开盘前/零点后
+        app._predict_daily_turnover = lambda current: (None, None)
+
+        lines = app._market_turnover_lines()
+
+        joined = "\n".join(lines)
+        self.assertIn("市场总成交  16,088亿", joined)
+        self.assertIn("较上一交易日全天", joined)
+        self.assertNotIn("昨日同期数据暂缺", joined)
+
+    def test_title_uses_quote_date_not_generation_date(self):
+        """零点后生成：标题应为数据交易日（10.26），不是生成日（10.27）。"""
+        app = StockMenuBar.__new__(StockMenuBar)
+        quote = dict(price=3698, high=3710, low=3680, open=3690,
+                     prev_close=3691, change_pct=0.19, date='2026-10-26')
+        app.stock_data = {code: dict(quote) for code in ('sh000001', 'sz399001', 'sz399006')}
+        app.sector_data = {'_all': [], 'top': [], 'bottom': []}
+        app._limit_stocks = {}
+        app._turnover_snapshot = None
+        app.turnover_tracker = mock.Mock()
+        app.turnover_tracker.recent_full_day_turnovers.return_value = []
+        app.get_concept_summary_data = mock.Mock(return_value={'sectors': [], 'rising': 0, 'falling': 0})
+        app.get_kline_data = mock.Mock(return_value=[])
+        app._market_turnover_lines = mock.Mock(return_value=["市场总成交  16,088亿"])
+
+        report = app.generate_market_summary()
+
+        self.assertIn("📊 10.26 复盘", report)
+        self.assertIn("数据日期 2026-10-26", report)
+        self.assertNotIn("📊 10.27 复盘", report)

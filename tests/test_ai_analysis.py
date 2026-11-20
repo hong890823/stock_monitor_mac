@@ -8,15 +8,19 @@ import unittest
 from unittest import mock
 
 import pandas as pd
+import requests
 
 import ai_analysis
 from ai_analysis import (
+    ACTION_GUARD_DISCLOSURE,
+    TRADE_INSTRUCTION_WARNING,
     AnalysisContext,
     TOOLS_SCHEMA,
     ask,
     build_messages,
     build_context_materials,
     chat_completion,
+    contains_direct_trade_instruction,
     dispatch,
     format_report,
     kind_of,
@@ -343,6 +347,17 @@ class PromptTests(unittest.TestCase):
         self.assertIn("【时点与资金证据】", user)
         self.assertIn("北向净流向：-55.0亿", user)
 
+    def test_messages_include_important_news_with_provenance(self):
+        context = self._context()
+        context.important_news_lines = [
+            "华尔街见闻｜2026-10-23 10:03｜重要快讯｜https://wallstreetcn.com/livenews/1"
+        ]
+
+        user = build_messages(context)[1]["content"]
+
+        self.assertIn("【华尔街见闻重要快讯（score=2，媒体线索）】", user)
+        self.assertIn("华尔街见闻｜2026-10-23 10:03", user)
+
     def test_system_prompt_forbids_fabrication_and_advice(self):
         system = build_messages(self._context())[0]["content"]
 
@@ -638,6 +653,14 @@ class DispatchTests(unittest.TestCase):
 
 
 class AskAgentTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(
+            ai_analysis, "load_important_news_context",
+            return_value=([], "华尔街见闻重要快讯暂缺"),
+        )
+        self.important_news_context = patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _config(self):
         return {"api_key": "sk-test", "model": "deepseek-flash", "base_url": "https://api.deepseek.com"}
 
@@ -646,6 +669,20 @@ class AskAgentTests(unittest.TestCase):
         resp.raise_for_status.return_value = None
         resp.json.return_value = {"choices": [{"message": message, "finish_reason": finish_reason}]}
         return resp
+
+    def test_ask_preloads_important_news_once_with_provenance(self):
+        final_msg = {"role": "assistant", "content": "结论：继续观察。"}
+        self.important_news_context.return_value = ([
+            "华尔街见闻｜2026-10-23 10:03｜重要快讯｜https://wallstreetcn.com/livenews/1"
+        ], None)
+        with mock.patch.object(ai_analysis, "load_config", return_value=self._config()), \
+                mock.patch("ai_analysis.requests.post", return_value=self._response(final_msg)) as post:
+            ask("大盘有什么新消息？", project_dir=".")
+
+        self.important_news_context.assert_called_once_with()
+        user_content = post.call_args[1]["json"]["messages"][1]["content"]
+        self.assertIn("【华尔街见闻重要快讯（score=2，媒体线索）】", user_content)
+        self.assertIn("华尔街见闻｜2026-10-23 10:03", user_content)
 
     def test_qa_prompt_requires_concise_actionable_market_answers(self):
         final_msg = {"role": "assistant", "content": "结论：先观察。"}
@@ -799,6 +836,451 @@ class AskAgentTests(unittest.TestCase):
                 ask("一直调工具", project_dir=".", max_rounds=2)
 
         self.assertIn("最大工具调用轮数", str(ctx.exception))
+
+
+class ToolResultTruncationTests(unittest.TestCase):
+    """工具结果超限必须显式标记截断，报告类工具放宽到 12000。"""
+
+    def test_short_result_is_returned_unchanged(self):
+        self.assertEqual("abc", ai_analysis._tool_result_text("abc"))
+
+    def test_long_result_is_marked_and_bounded(self):
+        text = "x" * 9000
+
+        truncated = ai_analysis._tool_result_text(text, limit=8000)
+
+        self.assertEqual(8000, len(truncated))
+        self.assertIn("（已截断，原文 9000 字符，末尾内容未提供）", truncated)
+        self.assertTrue(truncated.endswith("（已截断，原文 9000 字符，末尾内容未提供）"))
+
+    def test_boundary_length_is_not_marked(self):
+        text = "x" * 8000
+
+        self.assertEqual(text, ai_analysis._tool_result_text(text))
+
+    def test_report_tools_get_larger_limit(self):
+        self.assertEqual(12000, ai_analysis._tool_result_limit("get_portfolio_report"))
+        self.assertEqual(12000, ai_analysis._tool_result_limit("get_analysis_bundle"))
+        self.assertEqual(12000, ai_analysis._tool_result_limit("get_market_summary"))
+        self.assertEqual(8000, ai_analysis._tool_result_limit("get_quote"))
+        self.assertEqual(8000, ai_analysis._tool_result_limit("search_web"))
+
+
+class TradeInstructionGuardTests(unittest.TestCase):
+    def test_conditional_advice_does_not_trigger(self):
+        text = "可以关注，但不急于加仓；若站上M20再考虑买入，跌破前低则说明失效。"
+        self.assertFalse(contains_direct_trade_instruction(text))
+
+    def test_direct_instruction_with_quantity_triggers(self):
+        self.assertTrue(contains_direct_trade_instruction("现价买入2000股"))
+
+    def test_negated_immediate_instruction_does_not_trigger(self):
+        self.assertFalse(contains_direct_trade_instruction("不建议现在加仓"))
+
+    def test_negated_timing_statement_does_not_trigger(self):
+        self.assertFalse(contains_direct_trade_instruction("现在不是买入时机"))
+        self.assertFalse(contains_direct_trade_instruction("当前并非加仓窗口"))
+
+    def test_immediate_word_alone_triggers(self):
+        self.assertTrue(contains_direct_trade_instruction("逻辑已破坏，立即清仓"))
+        self.assertTrue(contains_direct_trade_instruction("直接卖出离场"))
+
+    def test_negation_of_other_word_does_not_suppress(self):
+        # “当前不贵”否定的是“贵”而不是“买入”，不能误判为劝阻
+        self.assertTrue(contains_direct_trade_instruction("当前不贵，现价买入2000股"))
+
+    def test_wait_for_pullback_advice_does_not_trigger(self):
+        self.assertFalse(contains_direct_trade_instruction("可等回调企稳后再买入"))
+
+    def test_empty_text_does_not_trigger(self):
+        self.assertFalse(contains_direct_trade_instruction(""))
+        self.assertFalse(contains_direct_trade_instruction(None))
+
+
+class ActionGuardDisclosureTests(unittest.TestCase):
+    def _config(self):
+        return {"api_key": "sk-test", "model": "deepseek-flash", "base_url": "https://api.deepseek.com"}
+
+    def _response(self, message, finish_reason="stop"):
+        resp = mock.MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {"choices": [{"message": message, "finish_reason": finish_reason}]}
+        return resp
+
+    def test_ask_output_prepends_guard_disclosure(self):
+        final_msg = {"role": "assistant", "content": "结论：先观察。"}
+        with mock.patch.object(ai_analysis, "load_config", return_value=self._config()), \
+                mock.patch("ai_analysis.requests.post", return_value=self._response(final_msg)):
+            report = ask("贵州茅台现在怎么操作？", project_dir=".")
+
+        self.assertTrue(report.splitlines()[0].startswith("【本地动作守卫】"))
+        self.assertIn(ACTION_GUARD_DISCLOSURE, report)
+
+    def test_ask_appends_warning_for_direct_instruction_without_rewriting(self):
+        content = "结论：偏多。现价买入2000股。"
+        final_msg = {"role": "assistant", "content": content}
+        with mock.patch.object(ai_analysis, "load_config", return_value=self._config()), \
+                mock.patch("ai_analysis.requests.post", return_value=self._response(final_msg)):
+            report = ask("贵州茅台怎么操作？", project_dir=".")
+
+        self.assertIn(TRADE_INSTRUCTION_WARNING, report)
+        self.assertIn(content, report)  # 只追加警示，不改写正文
+
+    def test_ask_has_no_warning_for_conditional_advice(self):
+        final_msg = {"role": "assistant", "content": "结论：先观察，不建议现在加仓，可等回调。"}
+        with mock.patch.object(ai_analysis, "load_config", return_value=self._config()), \
+                mock.patch("ai_analysis.requests.post", return_value=self._response(final_msg)):
+            report = ask("贵州茅台怎么操作？", project_dir=".")
+
+        self.assertNotIn("⚠️", report)
+
+    def test_analyze_report_contains_disclosure_and_warning(self):
+        context = AnalysisContext(
+            code="sh600519", name="贵州茅台", kind="stock", price=1400.0,
+        )
+        with mock.patch.object(ai_analysis, "load_config", return_value=self._config()), \
+                mock.patch.object(ai_analysis, "resolve_input", return_value=("sh600519", "贵州茅台")), \
+                mock.patch.object(ai_analysis, "gather_context", return_value=context), \
+                mock.patch.object(ai_analysis, "chat_completion", return_value="现价买入2000股"):
+            report = ai_analysis.analyze("贵州茅台", project_dir=".")
+
+        self.assertIn(ACTION_GUARD_DISCLOSURE, report)
+        self.assertIn(TRADE_INSTRUCTION_WARNING, report)
+
+    def test_format_report_contains_disclosure(self):
+        context = AnalysisContext(
+            code="sh000001", name="上证指数", kind="index", price=3800.0,
+        )
+        report = format_report(context, "【结论】中性", "deepseek-flash")
+
+        self.assertIn(ACTION_GUARD_DISCLOSURE, report)
+
+
+class ActionConditionConsistencyPromptTests(unittest.TestCase):
+    def test_analysis_prompts_require_reachable_alternative_paths(self):
+        for prompt in (ai_analysis.SYSTEM_PROMPT, ai_analysis.QA_SYSTEM_PROMPT):
+            self.assertIn("有多条备选观察路径时，逐条列出并明确标为‘或’", prompt)
+            self.assertIn("核对条件的先后关系和价位顺序", prompt)
+            self.assertIn("回踩目标价低于更高的失效价", prompt)
+            self.assertIn("必须明确指出冲突", prompt)
+
+
+class ToolResultTruncationInAskTests(unittest.TestCase):
+    def _config(self):
+        return {"api_key": "sk-test", "model": "deepseek-flash", "base_url": "https://api.deepseek.com"}
+
+    def _response(self, message, finish_reason="stop"):
+        resp = mock.MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {"choices": [{"message": message, "finish_reason": finish_reason}]}
+        return resp
+
+    def _tool_call(self, name):
+        return {
+            "role": "assistant", "content": "",
+            "tool_calls": [{
+                "id": f"call_{name}", "type": "function",
+                "function": {"name": name, "arguments": "{}"},
+            }],
+        }
+
+    def _tool_message(self, post):
+        payload = post.call_args_list[1][1]["json"]
+        return next(m for m in payload["messages"] if m.get("role") == "tool")
+
+    def test_report_tool_result_between_8000_and_12000_not_cut(self):
+        report_text = "持仓报告\n" + "x" * 9000  # 9005 字符：超过 8000、低于 12000
+        responses = [
+            self._response(self._tool_call("get_portfolio_report"), "tool_calls"),
+            self._response({"role": "assistant", "content": "结论。"}),
+        ]
+        with mock.patch.object(ai_analysis, "load_config", return_value=self._config()), \
+                mock.patch("ai_analysis.requests.post", side_effect=responses) as post, \
+                mock.patch("ai_analysis.dispatch", return_value=report_text):
+            ask("持仓情况如何？", project_dir=".")
+
+        self.assertEqual(report_text, self._tool_message(post)["content"])
+
+    def test_generic_tool_result_over_8000_is_marked(self):
+        long_text = "y" * 9000
+        responses = [
+            self._response(self._tool_call("get_quote"), "tool_calls"),
+            self._response({"role": "assistant", "content": "结论。"}),
+        ]
+        with mock.patch.object(ai_analysis, "load_config", return_value=self._config()), \
+                mock.patch("ai_analysis.requests.post", side_effect=responses) as post, \
+                mock.patch("ai_analysis.dispatch", return_value=long_text):
+            ask("行情如何？", project_dir=".")
+
+        content = self._tool_message(post)["content"]
+        self.assertEqual(8000, len(content))
+        self.assertTrue(content.endswith("（已截断，原文 9000 字符，末尾内容未提供）"))
+
+    def test_report_tool_result_over_12000_is_marked(self):
+        long_text = "z" * 13000
+        responses = [
+            self._response(self._tool_call("get_portfolio_report"), "tool_calls"),
+            self._response({"role": "assistant", "content": "结论。"}),
+        ]
+        with mock.patch.object(ai_analysis, "load_config", return_value=self._config()), \
+                mock.patch("ai_analysis.requests.post", side_effect=responses) as post, \
+                mock.patch("ai_analysis.dispatch", return_value=long_text):
+            ask("持仓情况如何？", project_dir=".")
+
+        content = self._tool_message(post)["content"]
+        self.assertEqual(12000, len(content))
+        self.assertIn("（已截断，原文 13000 字符，末尾内容未提供）", content)
+
+
+class PriceDateAnnotationTests(unittest.TestCase):
+    def _history(self, dates, closes):
+        return pd.DataFrame({
+            "date": dates,
+            "close": closes,
+            "high": [c + 0.1 for c in closes],
+            "low": [c - 0.1 for c in closes],
+            "volume": [1000.0] * len(closes),
+        })
+
+    def test_last_date_text_reads_date_column(self):
+        history = self._history(["2026-10-23", "2026-10-24"], [10.0, 10.5])
+        self.assertEqual("2026-10-24", ai_analysis._last_date_text(history))
+
+    def test_last_date_text_handles_datetime_values(self):
+        history = self._history(
+            pd.to_datetime(["2026-10-23", "2026-10-24"]), [10.0, 10.5],
+        )
+        self.assertEqual("2026-10-24", ai_analysis._last_date_text(history))
+
+    def test_last_date_text_returns_none_without_date_column(self):
+        history = pd.DataFrame({"close": [10.0, 10.5]})
+        self.assertIsNone(ai_analysis._last_date_text(history))
+
+    def test_get_quote_annotates_stock_price_with_date(self):
+        history = self._history(["2026-10-23", "2026-10-24"], [10.0, 10.5])
+        with mock.patch.object(ai_analysis, "fetch_history", return_value=history):
+            text = dispatch("get_quote", {"code": "sh600519"})
+
+        self.assertIn("现价 10.50（2026-10-24 收盘，前复权）", text)
+
+    def test_get_quote_annotates_index_price_without_adjust_note(self):
+        history = self._history(["2026-10-23", "2026-10-24"], [3200.0, 3250.0])
+        with mock.patch.object(ai_analysis, "fetch_history", return_value=history):
+            text = dispatch("get_quote", {"code": "sh000001"})
+
+        self.assertIn("现价 3250.00（2026-10-24 收盘）", text)
+        self.assertNotIn("前复权", text)
+
+    def test_build_messages_annotates_price_line_with_date(self):
+        context = AnalysisContext(
+            code="sh600519", name="贵州茅台", kind="stock",
+            price=1400.0, price_date="2026-10-24",
+        )
+
+        user = build_messages(context)[1]["content"]
+
+        self.assertIn("现价：1400.00（2026-10-24 收盘，前复权）", user)
+
+    def test_build_messages_without_date_keeps_plain_price(self):
+        context = AnalysisContext(
+            code="sh600519", name="贵州茅台", kind="stock", price=1400.0,
+        )
+
+        user = build_messages(context)[1]["content"]
+
+        self.assertIn("现价：1400.00", user)
+        self.assertNotIn("收盘，前复权", user)
+
+    def test_build_context_materials_includes_price_with_date(self):
+        context = AnalysisContext(
+            code="sh600519", name="贵州茅台", kind="stock",
+            price=1400.0, price_date="2026-10-24",
+            technical_text="技术摘要",
+        )
+
+        materials = build_context_materials(context)
+
+        self.assertIn("现价 1400.00（2026-10-24 收盘，前复权）", materials)
+
+    def test_build_context_materials_omits_price_line_when_missing(self):
+        context = AnalysisContext(
+            code="sh600519", name="贵州茅台", kind="stock",
+            technical_text="技术摘要",
+        )
+
+        materials = build_context_materials(context)
+
+        self.assertNotIn("现价", materials)
+
+    def test_gather_context_records_price_date(self):
+        import sys
+        history = self._history(["2026-10-23", "2026-10-24"], [10.0, 10.5])
+        fake_modules = {
+            "stock_analysis": mock.MagicMock(),
+            "technical_summary": mock.MagicMock(),
+            "fundamentals": mock.MagicMock(),
+        }
+        with mock.patch.dict(sys.modules, fake_modules), \
+                mock.patch.object(ai_analysis, "fetch_history", return_value=history), \
+                mock.patch.object(ai_analysis, "load_market_context", return_value=""), \
+                mock.patch.object(ai_analysis, "load_portfolio_context", return_value=""), \
+                mock.patch.object(ai_analysis, "load_recent_market_context", return_value=""), \
+                mock.patch.object(ai_analysis, "load_market_timing_context", return_value=""), \
+                mock.patch.object(ai_analysis, "load_capital_flow_context", return_value=""), \
+                mock.patch.object(ai_analysis, "load_important_news_context", return_value=([], "华尔街见闻重要快讯暂缺")), \
+                mock.patch.object(ai_analysis, "fetch_news", return_value=[]):
+            context = ai_analysis.gather_context("sh600519", "测试股", project_dir=".")
+
+        self.assertEqual(10.5, context.price)
+        self.assertEqual("2026-10-24", context.price_date)
+
+
+class NormalizeCodeTests(unittest.TestCase):
+    def test_sh_and_sz_prefixes_unchanged(self):
+        self.assertEqual(("sh600519", "sh600519"), ai_analysis._normalize_code("600519"))
+        self.assertEqual(("sz000001", "sz000001"), ai_analysis._normalize_code("000001"))
+        self.assertEqual(("sz300750", "sz300750"), ai_analysis._normalize_code("300750"))
+
+    def test_bse_codes_route_to_bj_prefix(self):
+        for code in ("830799", "872170", "883169", "920099"):
+            resolved = ai_analysis._normalize_code(code)
+            self.assertEqual((f"bj{code}", f"bj{code}"), resolved)
+            self.assertEqual("stock", kind_of(f"bj{code}"))
+
+    def test_prefixed_bj_code_passes_through(self):
+        self.assertEqual(
+            ("bj830799", "bj830799"), ai_analysis._normalize_code("bj830799"),
+        )
+
+
+class ChatRequestErrorTests(unittest.TestCase):
+    def _config(self):
+        return {"api_key": "sk-test", "model": "deepseek-flash", "base_url": "https://api.deepseek.com"}
+
+    def _response(self, message, finish_reason="stop"):
+        resp = mock.MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {"choices": [{"message": message, "finish_reason": finish_reason}]}
+        return resp
+
+    def _http_error_response(self, status, payload):
+        resp = mock.MagicMock()
+        resp.status_code = status
+        resp.raise_for_status.side_effect = requests.HTTPError(f"{status} error")
+        resp.json.return_value = payload
+        return resp
+
+    def test_http_error_includes_body_detail_and_hint(self):
+        resp = self._http_error_response(402, {"error": {"message": "Insufficient Balance"}})
+        with mock.patch("ai_analysis.requests.post", return_value=resp):
+            with self.assertRaises(RuntimeError) as ctx:
+                chat_completion([], self._config())
+
+        message = str(ctx.exception)
+        self.assertIn("HTTP 402", message)
+        self.assertIn("余额不足", message)
+        self.assertIn("Insufficient Balance", message)
+        self.assertIn("充值", message)
+
+    def test_429_retries_once_then_succeeds(self):
+        resp429 = self._http_error_response(429, {"error": {"message": "rate limited"}})
+        ok = self._response({"content": "ok"})
+        with mock.patch("ai_analysis.requests.post", side_effect=[resp429, ok]) as post, \
+                mock.patch("ai_analysis.time.sleep") as sleep:
+            content = chat_completion([], self._config())
+
+        self.assertEqual("ok", content)
+        self.assertEqual(2, post.call_count)
+        sleep.assert_called_once_with(2.0)
+
+    def test_5xx_retries_once_then_raises_friendly_error(self):
+        resp = self._http_error_response(503, {"error": {"message": "server busy"}})
+        with mock.patch("ai_analysis.requests.post", side_effect=[resp, resp]) as post, \
+                mock.patch("ai_analysis.time.sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                chat_completion([], self._config())
+
+        self.assertEqual(2, post.call_count)
+        message = str(ctx.exception)
+        self.assertIn("HTTP 503", message)
+        self.assertIn("server busy", message)
+
+    def test_429_persists_after_retry_with_rate_limit_hint(self):
+        resp = self._http_error_response(429, {"error": {"message": "rate limited"}})
+        with mock.patch("ai_analysis.requests.post", side_effect=[resp, resp]), \
+                mock.patch("ai_analysis.time.sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                chat_completion([], self._config())
+
+        message = str(ctx.exception)
+        self.assertIn("限流", message)
+        self.assertIn("稍后重试", message)
+
+    def test_non_retryable_error_is_not_retried(self):
+        resp = self._http_error_response(400, {"error": {"message": "bad request"}})
+        with mock.patch("ai_analysis.requests.post", return_value=resp) as post:
+            with self.assertRaises(RuntimeError):
+                chat_completion([], self._config())
+
+        self.assertEqual(1, post.call_count)
+
+    def test_malformed_json_body_raises_readable_error(self):
+        resp = mock.MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.json.side_effect = ValueError("invalid json")
+        resp.text = "<html>gateway error</html>"
+        with mock.patch("ai_analysis.requests.post", return_value=resp):
+            with self.assertRaises(RuntimeError) as ctx:
+                chat_completion([], self._config())
+
+        message = str(ctx.exception)
+        self.assertIn("无法解析", message)
+        self.assertIn("gateway error", message)
+
+
+class ConfigErrorReportingTests(unittest.TestCase):
+    def test_corrupt_config_file_is_reported_not_silent(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "ai_config.json"), "w", encoding="utf-8") as handle:
+                handle.write("{not valid json")
+            config = load_config(project_dir=tmp)
+
+        self.assertEqual("", config["api_key"])
+        self.assertIn("读取或解析失败", config["config_error"])
+
+    def test_non_object_config_file_is_reported(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "ai_config.json"), "w", encoding="utf-8") as handle:
+                handle.write('["not", "an", "object"]')
+            config = load_config(project_dir=tmp)
+
+        self.assertIn("读取或解析失败", config["config_error"])
+
+    def test_missing_key_error_mentions_corrupt_file(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "ai_config.json"), "w", encoding="utf-8") as handle:
+                handle.write("{bad")
+            with self.assertRaises(RuntimeError) as ctx:
+                ai_analysis.analyze("贵州茅台", project_dir=tmp)
+
+        message = str(ctx.exception)
+        self.assertIn("DEEPSEEK_API_KEY", message)
+        self.assertIn("读取或解析失败", message)
+
+    def test_analyze_unresolved_keyword_error_lists_code_formats(self):
+        with mock.patch.object(ai_analysis, "load_config", return_value={
+            "api_key": "sk-test", "model": "deepseek-flash", "base_url": "https://api.deepseek.com",
+        }):
+            with self.assertRaises(RuntimeError) as ctx:
+                ai_analysis.analyze("不存在的东西xyz")
+
+        message = str(ctx.exception)
+        self.assertIn("没有识别出", message)
+        self.assertIn("sh600519", message)
+        self.assertIn("bj830799", message)
 
 
 if __name__ == "__main__":

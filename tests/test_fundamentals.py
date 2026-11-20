@@ -15,6 +15,7 @@ import fundamentals
 from fundamentals import (
     Announcement,
     AnnouncementSummary,
+    BalanceSheetSnapshot,
     FinancialPeriod,
     FundamentalPayload,
     Fundamentals,
@@ -29,7 +30,225 @@ from fundamentals import (
     parse_shareholder_disclosures,
     parse_shareholder_page,
     scan_announcements,
+    _parse_balance_history,
 )
+
+
+class FinancialQualitySignalTests(unittest.TestCase):
+    """新增财务质量规则：现金、杠杆、营运资本和合同负债证据。"""
+
+    @staticmethod
+    def _period(date, revenue=100.0, net=10.0, ocf=10.0, deduct=9.0):
+        return FinancialPeriod(
+            date=date,
+            revenue=revenue,
+            operate_cost=revenue * 0.8,
+            net_profit=net,
+            deduct_net_profit=deduct,
+            operating_cash_flow=ocf,
+            sales_cash=revenue,
+            capex=1.0,
+        )
+
+    @staticmethod
+    def _balance(
+        date,
+        receivable,
+        inventory,
+        liabilities=40.0,
+        assets=100.0,
+        contract_liabilities=0.0,
+        advance_receipts=0.0,
+    ):
+        return BalanceSheetSnapshot(
+            date=date,
+            monetary_funds=20.0,
+            accounts_receivable=receivable,
+            other_receivable=0.0,
+            inventory=inventory,
+            goodwill=0.0,
+            short_loan=10.0,
+            long_loan=0.0,
+            bond_payable=0.0,
+            lease_liability=0.0,
+            total_assets=assets,
+            total_liabilities=liabilities,
+            parent_equity=60.0,
+            minority_equity=0.0,
+            contract_liabilities=contract_liabilities,
+            advance_receipts=advance_receipts,
+        )
+
+    @classmethod
+    def _payload(cls, periods, balances, announcements=None):
+        return FundamentalPayload(
+            code="sh600000",
+            name="测试股",
+            price=20.0,
+            total_shares=100.0,
+            periods=periods,
+            balance=balances[-1] if balances else None,
+            valuations=[],
+            peers=None,
+            main_business=[],
+            announcements=announcements or [],
+            balance_history=balances,
+        )
+
+    def test_negative_profit_does_not_produce_good_profit_quality(self):
+        """亏损公司不能让负值相除变成“利润落袋/主营质量高”。"""
+        dates = ["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31"]
+        periods = [
+            self._period(date, net=-10.0, ocf=-20.0, deduct=-12.0)
+            for date in dates
+        ]
+        result = Fundamentals.analyze(self._payload(
+            periods,
+            [self._balance("2025-12-31", receivable=10.0, inventory=10.0)],
+        ))
+        self.assertIsNone(result.deduct_ratio)
+        self.assertIsNone(result.ocf_to_profit)
+        self.assertLess(result.score, 70)
+        self.assertTrue(any(
+            "TTM 归母净利润为负" in item.text for item in result.risks
+        ))
+        self.assertFalse(any(
+            "利润落袋" in item.text for item in result.risks
+        ))
+
+    def test_roe_percent_units_in_risk_scan(self):
+        """roe 存量纲是百分数：3% 应提示偏弱，-2% 不能显示成 -200%。"""
+        from fundamentals import RiskLevel, _risk_scan
+        periods = [self._period("2025-12-31")]
+        balance = self._balance("2025-12-31", receivable=10.0, inventory=10.0)
+        weak = _risk_scan(
+            periods, balance, None, None, None, None, 3.0, [],
+        )
+        self.assertTrue(any("股东回报偏弱" in item.text for item in weak))
+        negative = _risk_scan(
+            periods, balance, None, None, None, None, -2.0, [],
+        )
+        text = " ".join(item.text for item in negative)
+        self.assertIn("-2.0%", text)
+        self.assertNotIn("-200", text)
+
+    def test_recent_yoy_keeps_latest_loss_quarter_in_window(self):
+        from fundamentals import QuarterPoint, _recent_yoy
+        quarters = [
+            QuarterPoint(label="25Q4", revenue=100, net_profit=10,
+                         profit_yoy=30.0),
+            QuarterPoint(label="26Q1", revenue=100, net_profit=-5,
+                         profit_yoy=None),
+        ]
+        self.assertEqual(_recent_yoy(quarters, "profit_yoy", 4), [30.0, -100.0])
+
+    def test_two_year_cash_profit_ratio_below_half_is_alert(self):
+        result = Fundamentals.analyze(self._payload(
+            [
+                self._period("2024-12-31", ocf=4.0),
+                self._period("2025-12-31", ocf=4.0),
+            ],
+            [
+                self._balance("2024-12-31", 10.0, 10.0),
+                self._balance("2025-12-31", 10.0, 10.0),
+            ],
+        ))
+
+        self.assertEqual([0.4, 0.4], result.annual_cash_profit_ratios)
+        self.assertTrue(any(r.level == RiskLevel.ALERT and "连续两年" in r.text for r in result.risks))
+        report = FundamentalsReport.format("测试股", "sh600000", 20.0, "2026-11-17", result)
+        self.assertIn("连续两年净现比", report)
+        self.assertIn("连续两年低于 0.5", report)
+
+    def test_non_consecutive_low_cash_profit_years_are_not_treated_as_consecutive(self):
+        result = Fundamentals.analyze(self._payload(
+            [
+                self._period("2023-12-31", ocf=4.0),
+                self._period("2025-12-31", ocf=4.0),
+            ],
+            [
+                self._balance("2023-12-31", 10.0, 10.0),
+                self._balance("2025-12-31", 10.0, 10.0),
+            ],
+        ))
+
+        self.assertFalse(any("连续两年" in r.text for r in result.risks))
+
+    def test_balance_history_parses_contract_liability_and_advance_receipt_fallback(self):
+        history = _parse_balance_history({"result": {"data": [
+            {
+                "REPORT_DATE": "2025-12-31 00:00:00",
+                "TOTAL_ASSETS": 100,
+                "TOTAL_LIABILITIES": 40,
+                "TOTAL_PARENT_EQUITY": 60,
+                "CONTRACT_LIAB": 25,
+                "ADVANCE_RECEIVABLES": 5,
+            },
+            {
+                "REPORT_DATE": "2024-12-31 00:00:00",
+                "TOTAL_ASSETS": 100,
+                "TOTAL_LIABILITIES": 40,
+                "TOTAL_PARENT_EQUITY": 60,
+                "CONTRACT_LIAB": 0,
+                "ADVANCE_RECEIVABLES": 8,
+            },
+        ]}})
+
+        self.assertEqual(["2025-12-31", "2024-12-31"], [item.date for item in history])
+        self.assertEqual(25.0, history[0].contract_receipts)
+        self.assertEqual(8.0, history[1].contract_receipts)
+
+    def test_high_debt_and_negative_operating_cash_flow_is_alert(self):
+        result = Fundamentals.analyze(self._payload(
+            [self._period("2025-12-31", ocf=-3.0)],
+            [self._balance("2025-12-31", 10.0, 10.0, liabilities=70.0)],
+        ))
+
+        self.assertAlmostEqual(0.7, result.debt_ratio)
+        self.assertTrue(any("高杠杆" in r.text for r in result.risks))
+
+    def test_inventory_and_receivable_mismatch_are_reported(self):
+        result = Fundamentals.analyze(self._payload(
+            [
+                self._period("2024-12-31", revenue=100.0),
+                self._period("2025-12-31", revenue=150.0),
+            ],
+            [
+                self._balance("2024-12-31", receivable=20.0, inventory=10.0),
+                self._balance("2025-12-31", receivable=35.0, inventory=35.0),
+            ],
+        ))
+
+        self.assertAlmostEqual(250.0, result.inventory_growth)
+        self.assertAlmostEqual(50.0, result.revenue_growth)
+        self.assertGreater(result.receivables_turnover_days, result.previous_receivables_turnover_days)
+        self.assertTrue(any("存货增速" in r.text for r in result.risks))
+        self.assertTrue(any("应收账款增速" in r.text for r in result.risks))
+
+    def test_contract_liabilities_and_landed_contract_evidence_are_good(self):
+        result = Fundamentals.analyze(self._payload(
+            [self._period("2025-12-31", revenue=100.0)],
+            [self._balance("2025-12-31", 10.0, 10.0, contract_liabilities=25.0)],
+            [Announcement("2026-01-10", "关于签订重大销售合同并交付的公告")],
+        ))
+
+        self.assertAlmostEqual(0.25, result.contract_receipts_ratio)
+        self.assertTrue(result.contract_visibility_good)
+        self.assertTrue(any("收入可见性较强" in line for line in result.positive_signals))
+        report = FundamentalsReport.format("测试股", "sh600000", 20.0, "2026-11-17", result)
+        self.assertIn("收入可见性：合同负债/预收款较高", report)
+        self.assertIn("合同负债/预收款占营收", report)
+
+    def test_missing_balance_history_does_not_fabricate_new_signals(self):
+        result = Fundamentals.analyze(self._payload(
+            [self._period("2025-12-31")],
+            [],
+        ))
+
+        self.assertIsNone(result.debt_ratio)
+        self.assertIsNone(result.inventory_growth)
+        self.assertEqual([1.0], result.annual_cash_profit_ratios)
+        self.assertFalse(result.contract_visibility_good)
 
 
 class FetchAndAnalyzeContractTests(unittest.TestCase):
@@ -678,6 +897,242 @@ class ShareholderReportTests(unittest.TestCase):
         self.assertTrue(any(
             r.level == RiskLevel.WATCH and "股东结构风险" in r.text for r in result.risks
         ))
+
+
+class QuarterSeriesTests(unittest.TestCase):
+    """单季序列与 TTM 口径（2026-10-27 修复）。
+
+    背景两个严重缺陷：
+    1. 当季亏损时 profit_yoy=None，「由盈转亏」逃过所有否决；
+    2. 现金流量表缺期导致报告期序列断裂时，累计值被静默当单季混入
+       （缺一期时 TTM 可虚高约 50%）。
+    """
+
+    @staticmethod
+    def _period(date, cum_net, cum_revenue=None, cum_cost=None, cum_deduct=None, cum_ocf=None, cum_sales=None):
+        return FinancialPeriod(
+            date=date,
+            revenue=cum_revenue if cum_revenue is not None else cum_net * 40.0 / 3.0,
+            operate_cost=cum_cost if cum_cost is not None else cum_net * 32.0 / 3.0,
+            net_profit=cum_net,
+            deduct_net_profit=cum_deduct if cum_deduct is not None else cum_net * 0.9,
+            operating_cash_flow=cum_ocf if cum_ocf is not None else cum_net,
+            sales_cash=cum_sales if cum_sales is not None else cum_net * 40.0 / 3.0,
+            capex=1.0,
+        )
+
+    @classmethod
+    def _steady_periods(cls, final_cum_net):
+        """2025 全年 + 2026 前三季，净利每季 3 亿；final_cum_net 控制最后一季。"""
+        return [
+            cls._period("2025-03-31", 3.0),
+            cls._period("2025-06-30", 6.0),
+            cls._period("2025-09-30", 9.0),
+            cls._period("2025-12-31", 12.0),
+            cls._period("2026-03-31", 3.0),
+            cls._period("2026-06-30", 6.0),
+            cls._period("2026-09-30", final_cum_net),
+        ]
+
+    @classmethod
+    def _payload(cls, periods):
+        return FundamentalPayload(
+            code="sh600000", name="测试股", price=20.0, total_shares=100.0,
+            periods=periods, balance=None, valuations=[], peers=None,
+            main_business=[], announcements=[],
+        )
+
+    # ── 任务 1：单季由盈转亏 ────────────────────────────────────────────
+
+    def test_loss_quarter_after_profitable_quarter_sets_turned_to_loss(self):
+        # 上季单季净利 3 亿（盈利）、本季单季 6→4 累计差 = -2 亿（亏损）
+        result = Fundamentals.analyze(self._payload(self._steady_periods(4.0)))
+
+        last = result.quarters[-1]
+        self.assertEqual("26Q3", last.label)
+        self.assertIsNone(last.profit_yoy)  # 同比无定义，保持 None
+        self.assertAlmostEqual(-2.0, last.net_profit)
+        self.assertTrue(last.turned_to_loss)
+        self.assertTrue(any(
+            r.level == RiskLevel.ALERT and "由盈转亏" in r.text for r in result.risks
+        ))
+
+    def test_steady_quarter_has_no_turned_to_loss_flag(self):
+        result = Fundamentals.analyze(self._payload(self._steady_periods(9.0)))
+
+        self.assertFalse(result.quarters[-1].turned_to_loss)
+        self.assertFalse(any("由盈转亏" in r.text for r in result.risks))
+
+    def test_early_quarters_are_not_flagged(self):
+        result = Fundamentals.analyze(self._payload(self._steady_periods(4.0)))
+
+        self.assertFalse(any(q.turned_to_loss for q in result.quarters[:-1]))
+
+    # ── 任务 2：单季序列断裂 / TTM 口径 ────────────────────────────────
+
+    def test_complete_chain_ttm_matches_trailing_four_quarters(self):
+        # 完整链：每季净利 3 亿 → TTM（截至 26Q3）= 12 亿
+        result = Fundamentals.analyze(self._payload(self._steady_periods(9.0)))
+        self.assertAlmostEqual(12.0, result.ttm_net_profit)
+
+    def test_missing_cashflow_period_does_not_inflate_ttm(self):
+        # 缺 2026-06-30 一期（现金流量表缺期 → 该报告期整体不进序列）。
+        # 旧逻辑把 26Q3 的 9 亿累计值当"单季"混入：TTM = 3+3+3+9 = 18 亿（虚高 50%）；
+        # 新差值口径：最新累计 9 + 上年年报 12 − 上年同期 9 = 12 亿。
+        periods = [
+            self._period("2025-03-31", 3.0),
+            self._period("2025-06-30", 6.0),
+            self._period("2025-09-30", 9.0),
+            self._period("2025-12-31", 12.0),
+            self._period("2026-03-31", 3.0),
+            self._period("2026-09-30", 9.0),
+        ]
+        ttm_info = fundamentals._ttm_of(periods)
+        self.assertIsNotNone(ttm_info)
+        ttm, skipped = ttm_info
+        self.assertAlmostEqual(12.0, ttm.net_profit)
+        self.assertEqual(0, skipped)  # 差值口径对中间缺期不敏感
+
+        result = Fundamentals.analyze(self._payload(periods))
+        self.assertAlmostEqual(12.0, result.ttm_net_profit)
+
+    def test_gap_quarter_is_skipped_and_flagged(self):
+        periods = [
+            self._period("2025-03-31", 3.0),
+            self._period("2025-06-30", 6.0),
+            self._period("2025-09-30", 9.0),
+            self._period("2025-12-31", 12.0),
+            self._period("2026-03-31", 3.0),
+            self._period("2026-09-30", 9.0),
+        ]
+        result = Fundamentals.analyze(self._payload(periods))
+
+        # 断裂期（26Q3 的累计值推不出单季）不产出 QuarterPoint，
+        # 也绝不把 9 亿累计当单季值混进序列。
+        labels = [q.label for q in result.quarters]
+        self.assertNotIn("26Q3", labels)
+        self.assertFalse(any(q.net_profit == 9.0 for q in result.quarters))
+        # 缺口显式标注，不静默降级
+        self.assertEqual(1, fundamentals._quarter_chain_gap_count(periods))
+        self.assertTrue(any("单季序列断裂" in note for note in result.notes))
+
+    def test_ttm_fallback_when_year_ago_missing_skips_and_counts(self):
+        # 上年同期（2025-09-30）也缺：差值口径用不了，退回单季差值累加，
+        # 断裂期跳过并计数，绝不把累计值当单季。
+        periods = [
+            self._period("2025-03-31", 3.0),
+            self._period("2025-06-30", 6.0),
+            self._period("2025-12-31", 12.0),
+            self._period("2026-03-31", 3.0),
+            self._period("2026-09-30", 9.0),
+        ]
+        ttm_info = fundamentals._ttm_of(periods)
+        ttm, skipped = ttm_info
+        # 可推导单季：25Q1=3、25Q2=3、26Q1=3；25Q4 与 26Q3 断裂被跳过
+        self.assertEqual(2, skipped)
+        self.assertAlmostEqual(9.0, ttm.net_profit)
+
+    def test_single_non_q1_period_falls_back_to_cumulative_with_flag(self):
+        # 序列只有一份半年报：没有任何可推导单季，退回累计值当 TTM 并计数，
+        # 供调用方标注「TTM 含累计口径」。
+        periods = [self._period("2026-06-30", 6.0)]
+        ttm, skipped = fundamentals._ttm_of(periods)
+        self.assertAlmostEqual(6.0, ttm.net_profit)
+        self.assertGreaterEqual(skipped, 1)
+
+
+class CashflowMissingDegradeTests(unittest.TestCase):
+    """任务3：券商股现金流量表 F10 整体缺失时降级产出，不再「全有或全无」失败。"""
+
+    @staticmethod
+    def _income_rows():
+        return [
+            {
+                "REPORT_DATE": "2026-03-31 00:00:00",
+                "TOTAL_OPERATE_INCOME": 40.0, "OPERATE_COST": 32.0,
+                "PARENT_NETPROFIT": 3.0, "DEDUCT_PARENT_NETPROFIT": 2.7,
+            },
+            {
+                "REPORT_DATE": "2025-12-31 00:00:00",
+                "TOTAL_OPERATE_INCOME": 160.0, "OPERATE_COST": 128.0,
+                "PARENT_NETPROFIT": 12.0, "DEDUCT_PARENT_NETPROFIT": 10.8,
+            },
+            {
+                "REPORT_DATE": "2025-09-30 00:00:00",
+                "TOTAL_OPERATE_INCOME": 120.0, "OPERATE_COST": 96.0,
+                "PARENT_NETPROFIT": 9.0, "DEDUCT_PARENT_NETPROFIT": 8.1,
+            },
+        ]
+
+    def _fetch_f10(self, report, columns, secucode, page_size):
+        if report == fundamentals.REPORT_INCOME:
+            return {"result": {"data": self._income_rows()}}
+        return {"result": {"data": []}}  # 现金流量表/资产负债表/主营构成全空
+
+    def _fetch_client(self, income_report=None):
+        client = fundamentals.FundamentalsClient()
+
+        def fetch_f10(report, columns, secucode, page_size):
+            if income_report is not None and report == fundamentals.REPORT_INCOME:
+                return income_report
+            if report == fundamentals.REPORT_INCOME:
+                return {"result": {"data": self._income_rows()}}
+            return {"result": {"data": []}}
+
+        return client, fetch_f10
+
+    def test_fetch_degrades_to_income_only_without_raising(self):
+        client, fetch_f10 = self._fetch_client()
+        with mock.patch.object(client, "_fetch_f10", side_effect=fetch_f10), \
+                mock.patch.object(client, "_fetch_valuations", return_value=([], None)), \
+                mock.patch.object(client, "_fetch_announcements", return_value=[]), \
+                mock.patch.object(client, "_fetch_snapshot", return_value=None), \
+                mock.patch.object(fundamentals, "_fetch_sina_price", return_value=10.0), \
+                mock.patch.object(client, "_fetch_shareholder_analysis", return_value=None):
+            payload = client.fetch("sh600030", "中信证券")
+
+        self.assertTrue(payload.cashflow_missing)
+        self.assertEqual(3, len(payload.periods))
+        self.assertEqual(0.0, payload.periods[0].operating_cash_flow)
+
+        result = Fundamentals.analyze(payload)
+        self.assertIsNone(result.ocf_to_profit)      # 现金流指标置 None
+        self.assertIsNone(result.cash_to_revenue)
+        self.assertTrue(any("现金流量表缺失" in note for note in result.notes))
+        self.assertIsNotNone(result.ttm_net_profit)  # 结果仍可用
+
+    def test_cashflow_http_failure_also_degrades(self):
+        # 现金流量表接口整体拉不到（网络/接口失败）走同一条降级路径
+        client = fundamentals.FundamentalsClient()
+
+        def fetch_f10(report, columns, secucode, page_size):
+            if report == fundamentals.REPORT_CASHFLOW:
+                raise RuntimeError("cashflow endpoint down")
+            if report == fundamentals.REPORT_INCOME:
+                return {"result": {"data": self._income_rows()}}
+            return {"result": {"data": []}}
+
+        with mock.patch.object(client, "_fetch_f10", side_effect=fetch_f10), \
+                mock.patch.object(client, "_fetch_valuations", return_value=([], None)), \
+                mock.patch.object(client, "_fetch_announcements", return_value=[]), \
+                mock.patch.object(client, "_fetch_snapshot", return_value=None), \
+                mock.patch.object(fundamentals, "_fetch_sina_price", return_value=10.0), \
+                mock.patch.object(client, "_fetch_shareholder_analysis", return_value=None):
+            payload = client.fetch("sh600030", "中信证券")
+
+        self.assertTrue(payload.cashflow_missing)
+        self.assertEqual(3, len(payload.periods))
+
+    def test_raises_only_when_income_is_missing_too(self):
+        client, fetch_f10 = self._fetch_client(income_report={"result": {"data": []}})
+        with mock.patch.object(client, "_fetch_f10", side_effect=fetch_f10), \
+                mock.patch.object(client, "_fetch_valuations", return_value=([], None)), \
+                mock.patch.object(client, "_fetch_announcements", return_value=[]), \
+                mock.patch.object(client, "_fetch_snapshot", return_value=None), \
+                mock.patch.object(fundamentals, "_fetch_sina_price", return_value=10.0):
+            with self.assertRaises(RuntimeError) as ctx:
+                client.fetch("sh600030", "中信证券")
+        self.assertIn("中信证券", str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """OBV 量价背离判定测试。
 
-锁住九条关键行为：
+锁住十条关键行为：
 1. 量价同步（价创新高且 OBV 抬升）不加分；
 2. 顶背离（价创新高但 OBV 高点下移）-1，且对照数字可核对；
 3. 底背离（价创新低但 OBV 低点抬升）+1；
@@ -11,7 +11,8 @@
 6. 未创阶段新高/新低 → NEUTRAL，不加分；
 7. 顶底背离同时出现 → CONFLICT，净 0；
 8. 数据不足 → INSUFFICIENT；
-9. 平盘日 OBV 不变（经典定义）。
+9. 平盘日 OBV 不变（经典定义）；
+10. volume 全 0 → OBV 恒定，量能无信息 → NEUTRAL，不判背离。
 """
 
 import unittest
@@ -176,6 +177,49 @@ class TestDivergence(unittest.TestCase):
         closes = [10.0] * 10
         result = evaluate(closes, closes, closes, [1.0] * 10)
         self.assertEqual(result.state, DivergenceState.INSUFFICIENT)
+        self.assertEqual(result.score_delta, 0)
+
+    def test_zero_volume_with_new_high_is_not_top_divergence(self):
+        # volume 全 0（如历史缺 volume 列被填 0）→ OBV 恒 0。
+        # 「股价创新高 + OBV 没跟上」此时只是没有量能信息，不能误报顶背离。
+        n = 32
+        closes = [10 + 0.15 * i for i in range(n)]
+        highs = [c + 0.05 for c in closes]
+        lows = [c - 0.05 for c in closes]
+        volumes = [0.0] * n
+        result = evaluate(closes, highs, lows, volumes)
+        self.assertEqual(result.state, DivergenceState.NEUTRAL)
+        self.assertEqual(result.score_delta, 0)
+        self.assertIn("量能无变化", result.reason)
+        self.assertIn("不判背离", result.reason)
+        self.assertIsNone(result.obv_confirmed_new_high)
+
+    def test_constant_obv_with_new_high_on_real_price_series_is_neutral(self):
+        # 价格有涨有跌但 volume 全 0 → OBV 仍恒 0 → 同样不判背离
+        closes = _pad([
+            10, 10.5, 11, 11.5, 12, 12.5, 13, 13.2, 13.0, 12.5,
+            12.0, 11.5, 11.2, 11.0, 11.1, 11.3, 11.5,
+            11.8, 12.2, 12.6, 13.1, 13.6, 14.1, 14.5, 14.8,
+            15.0, 15.05, 15.1, 15.08, 15.12, 15.11, 15.13,
+        ])
+        highs = [c + 0.05 for c in closes]
+        lows = [c - 0.05 for c in closes]
+        volumes = [0.0] * len(closes)
+        result = evaluate(closes, highs, lows, volumes)
+        self.assertEqual(result.state, DivergenceState.NEUTRAL)
+        self.assertEqual(result.score_delta, 0)
+        self.assertIn("量能无变化", result.reason)
+
+    def test_uniform_volume_with_varying_obv_still_judged_normally(self):
+        # 区分口径：量能恒定但价格单向变化 → OBV 单调变化（有真实信息），
+        # 不触发「量能无变化」短路，仍按正常逻辑判出量价同步
+        n = 32
+        closes = [10 + 0.15 * i for i in range(n)]
+        highs = [c + 0.05 for c in closes]
+        lows = [c - 0.05 for c in closes]
+        volumes = [100.0] * n
+        result = evaluate(closes, highs, lows, volumes)
+        self.assertEqual(result.state, DivergenceState.SYNC)
         self.assertEqual(result.score_delta, 0)
 
 

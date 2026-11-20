@@ -3,7 +3,19 @@ from datetime import datetime
 from types import SimpleNamespace
 import unittest
 
-from observation_ui import build_observation_view, decorate_stock, prioritize_stocks, indicator_color
+from candidate_risk_evidence import (
+    MA20_BREAK,
+    MARKET_BELOW_MA20,
+    MONTHLY_WEAK,
+    fact,
+)
+from observation_ui import (
+    build_observation_view,
+    candidate_section,
+    decorate_stock,
+    prioritize_stocks,
+    indicator_color,
+)
 
 
 NOW = datetime(2026, 10, 14, 11)
@@ -32,7 +44,7 @@ class ObservationUiTests(unittest.TestCase):
         self.assertEqual(result["focus_lines"][0], "📋 今日提醒记录 · 1只（非当前买点）")
         text = "\n".join(result["focus_lines"])
         self.assertIn("10:02触发10.15", text)
-        self.assertIn("待盘中确认", text)
+        self.assertIn("其他待确认", text)
         self.assertIn("并非当前仍可买入", text)
         self.assertTrue(result["badges"]["sh600001"].startswith("📋"))
         self.assertTrue(result["badges"]["sh600002"].startswith("🟡"))
@@ -57,7 +69,7 @@ class ObservationUiTests(unittest.TestCase):
             result = view(item)
             self.assertEqual(result["buy_count"], 0)
             self.assertEqual(result["ready_count"], 0)
-            self.assertTrue(result["badges"][item["code"]].startswith("⚠️"))
+            self.assertTrue(result["badges"][item["code"]].startswith(("⚠️", "⏸")))
             self.assertIn("今日曾触发", "\n".join(result["focus_lines"]))
 
     def test_future_time_wrong_round_or_invalid_price_cannot_create_badge(self):
@@ -101,7 +113,76 @@ class ObservationUiTests(unittest.TestCase):
             },
         }
         title = decorate_stock("测试", stock, view(record()))
-        self.assertIn("候选 68/100（技25/35 主28/35 角10/20 信5/10）", title)
+        self.assertIn(
+            "候选 68/100（技25/35 主28/35 角10/20 信5/10；不决定档位）",
+            title,
+        )
+
+    def test_decorate_stock_shows_mainline_and_promotion_blockers(self):
+        stock = {
+            "code": "sh600001",
+            "technical_assessment": {"technical_score": 72},
+            "candidate_composite_score": 51,
+            "candidate_score_breakdown": {
+                "technical_points": 25,
+                "sector_points": 18,
+                "role_points": 0,
+                "confidence_points": 8,
+            },
+            "mainline_evidence": {"label": "主线板块"},
+            "promotion_blockers": ["有效跌破M20", "大盘低于M20"],
+        }
+        title = decorate_stock("测试", stock, view(record()))
+        self.assertIn("候选 51/100", title)
+        self.assertIn("主线板块", title)
+        self.assertIn("阻断：有效跌破M20、大盘低于M20", title)
+
+    def test_risk_section_uses_structured_facts_not_generic_text(self):
+        monthly = record()
+        monthly.update(
+            risk_facts=[fact(MONTHLY_WEAK, "月线偏弱", severity="info")],
+            risk_level="info",
+            reason="风险优先：统一技术评估或趋势门控阻断候选晋级",
+        )
+        self.assertEqual(candidate_section(monthly), "observing")
+
+        broken = record()
+        broken.update(
+            risk_facts=[fact(MA20_BREAK, "有效跌破M20", "收盘9.80 < M20 10.20",
+                             severity="high", blocks_promotion=True)],
+            risk_level="high",
+        )
+        self.assertEqual(candidate_section(broken), "risk")
+
+        market = record()
+        market.update(
+            risk_facts=[fact(MARKET_BELOW_MA20, "大盘低于M20",
+                             severity="watch", blocks_promotion=True)],
+            risk_level="watch",
+        )
+        self.assertEqual(candidate_section(market), "observing")
+
+    def test_risk_summary_does_not_repeat_market_gate_for_every_stock(self):
+        item = record()
+        item.update(
+            risk_facts=[
+                fact(MA20_BREAK, "有效跌破M20", "收盘9.80 < M20 10.20",
+                     severity="high", blocks_promotion=True),
+                fact(MARKET_BELOW_MA20, "大盘低于M20", "上证低于M20",
+                     severity="watch", blocks_promotion=True),
+            ],
+            risk_level="high",
+        )
+        summary = build_observation_view(
+            SimpleNamespace(records={item["code"]: item}, load_error=None), NOW
+        )["sections"]["risk"][0]["risk_summary"]
+        self.assertEqual(summary, "有效跌破M20（收盘9.80 < M20 10.20）")
+
+    def test_legacy_record_without_structured_facts_keeps_old_risk_bucket(self):
+        legacy = record()
+        legacy["technical_assessment"] = {"trend_weak": True}
+        self.assertNotIn("risk_facts", legacy)
+        self.assertEqual(candidate_section(legacy), "risk")
 
     def test_missing_or_corrupt_pool_is_explicit_and_never_highlights(self):
         self.assertEqual(build_observation_view(None, NOW)["focus_lines"], [])

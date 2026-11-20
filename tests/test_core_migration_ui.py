@@ -33,7 +33,7 @@ def record(code, strategy, state, **overrides):
 
 
 class CoreMigrationUiTests(unittest.TestCase):
-    def test_groups_by_strategy_and_excludes_non_entry_states(self):
+    def test_groups_by_current_section_and_excludes_eliminated_states(self):
         pool = SimpleNamespace(
             load_error=None,
             records={
@@ -44,11 +44,12 @@ class CoreMigrationUiTests(unittest.TestCase):
         )
         view = build_observation_view(pool, NOW)
         text = "\n".join(view["focus_lines"])
-        self.assertIn("启动前潜力", text)
-        self.assertIn("涨停持续观察", text)
-        self.assertNotIn("强势龙头", text)
-        self.assertEqual(view["groups"]["PRE_BREAKOUT / 启动前潜力"][0]["code"], "a")
-        self.assertNotIn("LEADER / 强势龙头", view["groups"])
+        self.assertIn("其他待确认", text)
+        self.assertIn("观察中", text)
+        self.assertNotIn("已淘汰", text)
+        self.assertEqual(view["groups"]["near"][0]["code"], "a")
+        self.assertEqual(view["groups"]["observing"][0]["code"], "b")
+        self.assertFalse(view["groups"]["risk"])
 
     def test_page_limit_is_eight(self):
         rows = {

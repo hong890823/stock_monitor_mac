@@ -97,7 +97,12 @@ class TechnicalSummary:
             action = result.get("action", "")
 
         # 量比：优先使用参数，其次使用 result 中的值
-        vr = volume_ratio if volume_ratio is not None else result.get("volume_ratio")
+        if volume_ratio is not None:
+            vr = volume_ratio
+        elif result.get("unified_volume_ratio") is not None:
+            vr = result.get("unified_volume_ratio")
+        else:
+            vr = result.get("volume_ratio")
         change_pct = result.get("price_change", 0)
         if change_pct is None:
             change_pct = 0

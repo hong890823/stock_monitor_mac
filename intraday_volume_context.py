@@ -12,6 +12,7 @@ from typing import Iterable, Mapping, Optional
 class IntradayVolumeContext:
     market_turnover_ratio: Optional[float] = None
     market_expanding: Optional[bool] = None
+    market_bottom_confirmed: bool = False
     stock_volume_ratio: Optional[float] = None
     stock_volume_confirming: Optional[bool] = None
     bar_volume_ratio: Optional[float] = None
@@ -40,6 +41,9 @@ def build_intraday_volume_context(
     *,
     market_turnover=None,
     recent_market_turnovers: Iterable[float] = (),
+    market_change_pct=None,
+    market_price=None,
+    market_low_price=None,
     stock_volume_ratio=None,
     price_change_pct=None,
     bars15: Iterable[Mapping] = (),
@@ -50,6 +54,29 @@ def build_intraday_volume_context(
     market_baseline = median(values) if values else None
     market_ratio = _ratio(market_turnover, market_baseline)
     market_expanding = market_ratio is not None and market_ratio >= 1.2
+    change = None
+    try:
+        change = float(market_change_pct)
+        if change != change:
+            change = None
+    except (TypeError, ValueError):
+        pass
+    current_market_price = _float(market_price)
+    market_low = _float(market_low_price)
+    rebound_pct = (
+        (current_market_price / market_low - 1) * 100
+        if current_market_price is not None and market_low is not None
+        else None
+    )
+    market_bottom_confirmed = bool(
+        len(values) >= 5
+        and change is not None
+        and change <= -0.8
+        and rebound_pct is not None
+        and rebound_pct >= 0.5
+        and market_ratio is not None
+        and market_ratio >= 1.2
+    )
     stock_ratio = _float(stock_volume_ratio)
     stock_confirming = stock_ratio is not None and stock_ratio >= 1.3
 
@@ -112,6 +139,7 @@ def build_intraday_volume_context(
     return IntradayVolumeContext(
         market_turnover_ratio=market_ratio,
         market_expanding=market_expanding if market_ratio is not None else None,
+        market_bottom_confirmed=market_bottom_confirmed,
         stock_volume_ratio=stock_ratio,
         stock_volume_confirming=stock_confirming if stock_ratio is not None else None,
         bar_volume_ratio=bar_ratio,

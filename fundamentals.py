@@ -56,6 +56,9 @@ class FinancialPeriod:
     operating_cash_flow: float
     sales_cash: float
     capex: float
+    # 该期利润表存在但现金流量表缺失：现金流字段填 0 仅用于保持期序，
+    # 不能参与 OCF/收现比结论。
+    cashflow_missing: bool = False
 
 
 @dataclass
@@ -75,6 +78,8 @@ class BalanceSheetSnapshot:
     total_liabilities: float
     parent_equity: float
     minority_equity: float
+    contract_liabilities: float = 0.0
+    advance_receipts: float = 0.0
 
     @property
     def interest_bearing_debt(self) -> float:
@@ -83,6 +88,11 @@ class BalanceSheetSnapshot:
     @property
     def net_cash(self) -> float:
         return self.monetary_funds - self.interest_bearing_debt
+
+    @property
+    def contract_receipts(self) -> float:
+        """合同负债优先；旧口径的预收款作为兼容兜底，避免重复相加。"""
+        return self.contract_liabilities if self.contract_liabilities > 0 else self.advance_receipts
 
 
 @dataclass
@@ -98,6 +108,10 @@ class QuarterPoint:
     gross_margin: Optional[float] = None
     net_margin: Optional[float] = None
     roe: Optional[float] = None
+    # 单季由盈转亏（上一个可用单季盈利、本季亏损）：此时 profit_yoy 无法定义
+    # （保持 None），用该标志显式表达，消费链（健康分级/加仓否决）据此触发
+    # 「业绩变脸」判定，不再让亏损季静默逃过所有否决。
+    turned_to_loss: bool = False
 
 
 @dataclass
@@ -349,6 +363,16 @@ class FundamentalResult:
     pb_percentile: Optional[float]
     notes: List[str]
     shareholder: Optional[ShareholderAnalysis] = None
+    annual_cash_profit_ratios: List[float] = field(default_factory=list)
+    debt_ratio: Optional[float] = None
+    inventory_growth: Optional[float] = None
+    revenue_growth: Optional[float] = None
+    receivables_growth: Optional[float] = None
+    receivables_turnover_days: Optional[float] = None
+    previous_receivables_turnover_days: Optional[float] = None
+    contract_receipts_ratio: Optional[float] = None
+    contract_visibility_good: bool = False
+    positive_signals: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -365,6 +389,10 @@ class FundamentalPayload:
     main_business: List[MainBusinessItem]
     announcements: List[Announcement]
     shareholder: Optional[ShareholderAnalysis] = None
+    # 现金流量表整体缺失（券商股 F10 常见）时的降级标记：periods 由利润表期
+    # 构建、现金流字段填 0，分析侧把 OCF 相关指标置 None 并在 notes 里说明。
+    cashflow_missing: bool = False
+    balance_history: List[BalanceSheetSnapshot] = field(default_factory=list)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -594,13 +622,16 @@ def scan_announcements(
 ) -> List[GovernanceItem]:
     """Scan announcement titles for governance keywords."""
     ref = _parse_date_safe(reference_date)
+    if ref is None:
+        # 没有可信参考日时不能扫描全量公告：多年前的立案/减持会被当成当前 ALERT。
+        return []
     by_reason: Dict[str, List[GovernanceItem]] = {}
 
     for item in items:
         dt = _parse_date_safe(item.date)
         if dt is None:
             continue
-        if ref is not None and (ref - dt).days > window_days:
+        if (ref - dt).days > window_days:
             continue
 
         alert = _match_keyword(item.title, _ALERT_KEYWORDS)
@@ -669,7 +700,8 @@ CASHFLOW_COLUMNS = "SECUCODE,REPORT_DATE,NETCASH_OPERATE,SALES_SERVICES,CONSTRUC
 BALANCE_COLUMNS = (
     "SECUCODE,REPORT_DATE,MONETARYFUNDS,NOTE_ACCOUNTS_RECE,ACCOUNTS_RECE,"
     "TOTAL_OTHER_RECE,OTHER_RECE,INVENTORY,GOODWILL,SHORT_LOAN,LONG_LOAN,"
-    "BOND_PAYABLE,LEASE_LIAB,TOTAL_ASSETS,TOTAL_LIABILITIES,TOTAL_PARENT_EQUITY,MINORITY_EQUITY"
+    "BOND_PAYABLE,LEASE_LIAB,TOTAL_ASSETS,TOTAL_LIABILITIES,TOTAL_PARENT_EQUITY,"
+    "MINORITY_EQUITY,CONTRACT_LIAB,ADVANCE_RECEIVABLES"
 )
 MAINOP_COLUMNS = "SECUCODE,REPORT_DATE,MAINOP_TYPE,ITEM_NAME,MAIN_BUSINESS_INCOME,MBI_RATIO,GROSS_RPOFIT_RATIO"
 
@@ -810,16 +842,33 @@ class FundamentalsClient:
 
         # Income + cashflow → periods
         income_json = self._fetch_f10(REPORT_INCOME, INCOME_COLUMNS, secucode, PERIOD_PAGE_SIZE)
-        cash_json = self._fetch_f10(REPORT_CASHFLOW, CASHFLOW_COLUMNS, secucode, PERIOD_PAGE_SIZE)
+        # 现金流量表拉取失败（网络/接口）不等同于没有数据：先降级为 None，
+        # 与「数据为空」走同一条「利润表可用即产出」的路径。
+        try:
+            cash_json = self._fetch_f10(REPORT_CASHFLOW, CASHFLOW_COLUMNS, secucode, PERIOD_PAGE_SIZE)
+        except Exception:
+            cash_json = None
         periods = _parse_periods(income_json, cash_json)
+        cashflow_missing = bool(periods) and all(
+            period.cashflow_missing for period in periods
+        )
+        if not periods:
+            income_rows = _data_array(income_json)
+            if income_rows:
+                # 券商股等现金流量表 F10 常整体缺失：不再「全有或全无」地失败，
+                # 降级用利润表期产出结果，现金流指标在分析侧置 None。
+                periods = _parse_periods(income_json, None, income_only=True)
+                cashflow_missing = True
         if not periods:
             raise RuntimeError(f"没有取到 {name} 的财报数据")
 
         # Balance sheet
         balance = None
+        balance_history: List[BalanceSheetSnapshot] = []
         try:
-            balance_json = self._fetch_f10(REPORT_BALANCE, BALANCE_COLUMNS, secucode, 1)
-            balance = _parse_balance(balance_json)
+            balance_json = self._fetch_f10(REPORT_BALANCE, BALANCE_COLUMNS, secucode, PERIOD_PAGE_SIZE)
+            balance_history = _parse_balance_history(balance_json)
+            balance = balance_history[0] if balance_history else None
         except Exception:
             pass
 
@@ -893,6 +942,8 @@ class FundamentalsClient:
             main_business=main_business,
             announcements=announcements,
             shareholder=shareholder,
+            cashflow_missing=cashflow_missing,
+            balance_history=balance_history,
         )
 
     def _fetch_shareholder_analysis(
@@ -1205,13 +1256,24 @@ def _announcement_window_covered(items: List[Announcement]) -> bool:
 # Parsing helpers (static, shared)
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _parse_periods(income_json: Any, cash_json: Any) -> List[FinancialPeriod]:
+def _parse_periods(
+    income_json: Any,
+    cash_json: Any,
+    income_only: bool = False,
+) -> List[FinancialPeriod]:
+    """利润表 × 现金流量表 → 报告期列表。
+
+    默认只保留两张表都有的报告期（缺现金流量表的期不进序列，由单季/TTM 的
+    断裂处理兜底）。income_only=True 是现金流量表整体缺失时的降级路径：
+    按利润表期构建，现金流相关字段填 0，由调用方置 payload.cashflow_missing
+    标记，分析侧据此把 OCF 指标置 None。
+    """
     income_rows = _data_array(income_json)
     if not income_rows:
         return []
 
     cash_by_date: Dict[str, dict] = {}
-    cash_rows = _data_array(cash_json)
+    cash_rows = _data_array(cash_json) if cash_json is not None else None
     if cash_rows:
         for row in cash_rows:
             d = _short_date(row.get("REPORT_DATE", ""))
@@ -1224,27 +1286,27 @@ def _parse_periods(income_json: Any, cash_json: Any) -> List[FinancialPeriod]:
         if len(date) != 10:
             continue
         cash_row = cash_by_date.get(date)
-        if cash_row is None:
-            continue
+        # 部分缺现金流量表时仍保留利润表期，避免“最新报告期”静默回退到
+        # 一年前；现金流字段填 0 并由 cashflow_missing 阻止参与结论。
         periods.append(FinancialPeriod(
             date=date,
             revenue=_safe_float(row.get("TOTAL_OPERATE_INCOME")),
             operate_cost=_safe_float(row.get("OPERATE_COST")),
             net_profit=_safe_float(row.get("PARENT_NETPROFIT")),
             deduct_net_profit=_safe_float(row.get("DEDUCT_PARENT_NETPROFIT")),
-            operating_cash_flow=_safe_float(cash_row.get("NETCASH_OPERATE")),
-            sales_cash=_safe_float(cash_row.get("SALES_SERVICES")),
-            capex=_safe_float(cash_row.get("CONSTRUCT_LONG_ASSET")),
+            operating_cash_flow=_safe_float(cash_row.get("NETCASH_OPERATE")) if cash_row else 0.0,
+            sales_cash=_safe_float(cash_row.get("SALES_SERVICES")) if cash_row else 0.0,
+            capex=_safe_float(cash_row.get("CONSTRUCT_LONG_ASSET")) if cash_row else 0.0,
+            cashflow_missing=cash_row is None,
         ))
     periods.sort(key=lambda p: p.date)
     return periods
 
 
-def _parse_balance(json_data: Any) -> Optional[BalanceSheetSnapshot]:
-    rows = _data_array(json_data)
-    if not rows:
+def _parse_balance_row(row: Dict[str, Any]) -> Optional[BalanceSheetSnapshot]:
+    date = _short_date(row.get("REPORT_DATE", ""))
+    if len(date) != 10:
         return None
-    row = rows[0]
     receivable = _safe_float(row.get("NOTE_ACCOUNTS_RECE"), float("nan"))
     if math.isnan(receivable):
         receivable = _safe_float(row.get("ACCOUNTS_RECE"))
@@ -1252,7 +1314,7 @@ def _parse_balance(json_data: Any) -> Optional[BalanceSheetSnapshot]:
     if math.isnan(other_receivable):
         other_receivable = _safe_float(row.get("OTHER_RECE"))
     return BalanceSheetSnapshot(
-        date=_short_date(row.get("REPORT_DATE", "")),
+        date=date,
         monetary_funds=_safe_float(row.get("MONETARYFUNDS")),
         accounts_receivable=receivable,
         other_receivable=other_receivable,
@@ -1266,7 +1328,21 @@ def _parse_balance(json_data: Any) -> Optional[BalanceSheetSnapshot]:
         total_liabilities=_safe_float(row.get("TOTAL_LIABILITIES")),
         parent_equity=_safe_float(row.get("TOTAL_PARENT_EQUITY")),
         minority_equity=_safe_float(row.get("MINORITY_EQUITY")),
+        contract_liabilities=_safe_float(row.get("CONTRACT_LIAB")),
+        advance_receipts=_safe_float(row.get("ADVANCE_RECEIVABLES")),
     )
+
+
+def _parse_balance_history(json_data: Any) -> List[BalanceSheetSnapshot]:
+    rows = _data_array(json_data) or []
+    snapshots = [snapshot for row in rows if isinstance(row, dict)
+                 for snapshot in [_parse_balance_row(row)] if snapshot is not None]
+    return sorted(snapshots, key=lambda snapshot: snapshot.date, reverse=True)
+
+
+def _parse_balance(json_data: Any) -> Optional[BalanceSheetSnapshot]:
+    history = _parse_balance_history(json_data)
+    return history[0] if history else None
 
 
 def _parse_main_business(json_data: Any) -> List[MainBusinessItem]:
@@ -1569,8 +1645,33 @@ def _quarter_of(month: str) -> int:
     return {"03": 1, "06": 2, "09": 3}.get(month, 4)
 
 
+def _quarter_chain_gap_count(periods: List[FinancialPeriod]) -> int:
+    """单季序列断裂数。
+
+    报告期是累计值：只有「上一可用报告期恰好是紧邻上一季」或「本期是 Q1
+    （年初累计重置，累计值即单季）」才能推导出单季。其余情况（缺某期财报，
+    常见是现金流量表缺期导致该报告期整体不进序列）无法推导——首期不是 Q1
+    （如最早一份年报）时同样推不出来。这里统计这些断裂期，供分析侧标注
+    「单季序列断裂」的口径提示。
+    """
+    sorted_p = sorted(periods, key=lambda p: p.date)
+    gaps = 0
+    for i, p in enumerate(sorted_p):
+        if p.date[5:7] == "03":
+            continue  # Q1：累计即单季
+        prev = sorted_p[i - 1] if i > 0 else None
+        if prev is None or not _consecutive_quarter(prev, p):
+            gaps += 1
+    return gaps
+
+
 def _single_quarter_periods(periods: List[FinancialPeriod], limit: int = _QUARTERS) -> List[QuarterPoint]:
-    """Convert cumulative periods to single-quarter data."""
+    """Convert cumulative periods to single-quarter data.
+
+    断裂期（上一可用报告期不是紧邻上一季、且本期不是 Q1）直接跳过：
+    绝不把累计值静默当单季值混入（旧逻辑会把半年/三季累计当成单季，
+    让同比与 TTM 虚高）。窗口错位由调用方按断裂计数标注。
+    """
     sorted_p = sorted(periods, key=lambda p: p.date)
     if not sorted_p:
         return []
@@ -1578,16 +1679,30 @@ def _single_quarter_periods(periods: List[FinancialPeriod], limit: int = _QUARTE
     singles: List[Dict[str, Any]] = []
     for i, p in enumerate(sorted_p):
         prev = sorted_p[i - 1] if i > 0 else None
-        chained = _consecutive_quarter(prev, p)
-        singles.append({
-            "date": p.date,
-            "revenue": p.revenue - prev.revenue if chained and prev else p.revenue,
-            "net_profit": p.net_profit - prev.net_profit if chained and prev else p.net_profit,
-            "deduct_net_profit": p.deduct_net_profit - prev.deduct_net_profit if chained and prev else p.deduct_net_profit,
-            "cost": p.operate_cost - prev.operate_cost if chained and prev else p.operate_cost,
-            "ocf": p.operating_cash_flow - prev.operating_cash_flow if chained and prev else p.operating_cash_flow,
-            "sales_cash": p.sales_cash - prev.sales_cash if chained and prev else p.sales_cash,
-        })
+        if p.date[5:7] == "03":
+            # Q1：年初累计重置，累计值即单季（无论上一份是年报还是更早的期）。
+            singles.append({
+                "date": p.date,
+                "revenue": p.revenue,
+                "net_profit": p.net_profit,
+                "deduct_net_profit": p.deduct_net_profit,
+                "cost": p.operate_cost,
+                "ocf": p.operating_cash_flow,
+                "sales_cash": p.sales_cash,
+            })
+        elif prev is not None and _consecutive_quarter(prev, p):
+            singles.append({
+                "date": p.date,
+                "revenue": p.revenue - prev.revenue,
+                "net_profit": p.net_profit - prev.net_profit,
+                "deduct_net_profit": p.deduct_net_profit - prev.deduct_net_profit,
+                "cost": p.operate_cost - prev.operate_cost,
+                "ocf": p.operating_cash_flow - prev.operating_cash_flow,
+                "sales_cash": p.sales_cash - prev.sales_cash,
+            })
+        else:
+            # 缺期断裂：累计值推不出单季，跳过该期（不产出错误的 QuarterPoint）。
+            continue
 
     # Build lookup by year+month for YoY
     by_slot: Dict[str, Dict[str, Any]] = {}
@@ -1596,7 +1711,8 @@ def _single_quarter_periods(periods: List[FinancialPeriod], limit: int = _QUARTE
         by_slot[key] = s
 
     result: List[QuarterPoint] = []
-    for s in singles[-limit:]:
+    window = singles[-limit:]
+    for pos, s in enumerate(window):
         month = s["date"][5:7]
         label = s["date"][2:4] + "Q" + str(_quarter_of(month))
         last_year_key = str(int(s["date"][:4]) - 1) + month
@@ -1614,10 +1730,23 @@ def _single_quarter_periods(periods: List[FinancialPeriod], limit: int = _QUARTE
         profit_yoy = None
         if last_year and last_year["net_profit"] > 0 and np_ > 0:
             profit_yoy = (np_ / last_year["net_profit"] - 1) * 100
+        # 当季亏损时 profit_yoy 保持 None（同比无定义）；由盈转亏改用
+        # turned_to_loss 标志显式表达，消费链据此触发否决。
 
         deduct_yoy = None
         if last_year and last_year["deduct_net_profit"] > 0 and deduct > 0:
             deduct_yoy = (deduct / last_year["deduct_net_profit"] - 1) * 100
+
+        # 单季由盈转亏：上一个可用单季盈利、本季亏损。
+        # 用绝对下标取前一个可用单季（窗口起点的前一季也能取到）。
+        absolute = len(singles) - len(window) + pos
+        prev_single = singles[absolute - 1] if absolute > 0 else None
+
+        turned_to_loss = bool(
+            prev_single is not None
+            and prev_single["net_profit"] > 0
+            and np_ <= 0
+        )
 
         gm = _ratio(rev - cost, rev)
         nm = _ratio(np_, rev)
@@ -1632,38 +1761,88 @@ def _single_quarter_periods(periods: List[FinancialPeriod], limit: int = _QUARTE
             deduct_yoy=deduct_yoy,
             gross_margin=gm * 100 if gm is not None else None,
             net_margin=nm * 100 if nm is not None else None,
+            turned_to_loss=turned_to_loss,
         ))
 
     return result
 
 
-def _ttm_of(periods: List[FinancialPeriod]) -> Optional[FinancialPeriod]:
-    """TTM (trailing twelve months) from cumulative periods."""
+def _ttm_of(periods: List[FinancialPeriod]) -> Optional[Tuple[FinancialPeriod, int]]:
+    """TTM (trailing twelve months) from cumulative periods.
+
+    报告期是年初至今的累计值。优先用差值口径：
+
+        TTM = 最新累计 + 上年年报累计 − 上年同期累计
+
+    它与「完整单季链最近四季累加」在数学上等价（完整链下结果与旧实现一致），
+    且对中间缺期不敏感——缺的那期不进序列也不会污染差值。旧实现在 prev
+    不连续时把累计值当单季混入（缺一期时 TTM 可虚高约 50%），此处修掉。
+
+    上年同期或上年年报也不在序列里时，退回「可推导单季差值累加」：跳过
+    断裂期并计数（绝不再把累计值当单季），返回 (ttm, 断裂期数) 由调用方
+    标注口径不完整；periods 为空返回 None。
+    """
     if not periods:
         return None
     sorted_p = sorted(periods, key=lambda p: p.date)
-    count = min(4, len(sorted_p))
+    latest = sorted_p[-1]
+    try:
+        prev_year = int(latest.date[:4]) - 1
+    except (ValueError, IndexError):
+        return None
+    by_date = {p.date: p for p in sorted_p}
+    prev_fy = by_date.get(f"{prev_year}-12-31")
+    same_last_year = by_date.get(f"{prev_year}{latest.date[4:]}")
 
-    def ttm(pick):
-        singles = []
-        for i, p in enumerate(sorted_p):
-            prev = sorted_p[i - 1] if i > 0 else None
-            if _consecutive_quarter(prev, p) and prev:
-                singles.append(pick(p) - pick(prev))
-            else:
-                singles.append(pick(p))
-        return sum(singles[-count:])
+    if prev_fy is not None and same_last_year is not None:
+        def _ttm_value(pick) -> float:
+            return pick(latest) + pick(prev_fy) - pick(same_last_year)
 
-    return FinancialPeriod(
-        date=sorted_p[-1].date,
-        revenue=ttm(lambda p: p.revenue),
-        operate_cost=ttm(lambda p: p.operate_cost),
-        net_profit=ttm(lambda p: p.net_profit),
-        deduct_net_profit=ttm(lambda p: p.deduct_net_profit),
-        operating_cash_flow=ttm(lambda p: p.operating_cash_flow),
-        sales_cash=ttm(lambda p: p.sales_cash),
-        capex=ttm(lambda p: p.capex),
+        return FinancialPeriod(
+            date=latest.date,
+            revenue=_ttm_value(lambda p: p.revenue),
+            operate_cost=_ttm_value(lambda p: p.operate_cost),
+            net_profit=_ttm_value(lambda p: p.net_profit),
+            deduct_net_profit=_ttm_value(lambda p: p.deduct_net_profit),
+            operating_cash_flow=_ttm_value(lambda p: p.operating_cash_flow),
+            sales_cash=_ttm_value(lambda p: p.sales_cash),
+            capex=_ttm_value(lambda p: p.capex),
+        ), 0
+
+    # 退回路径：可推导单季差值累加（Q1 累计即单季；断裂期跳过并计数）。
+    _FIELDS = (
+        "revenue", "operate_cost", "net_profit", "deduct_net_profit",
+        "operating_cash_flow", "sales_cash", "capex",
     )
+    entries: List[Tuple[float, ...]] = []
+    skipped = 0
+    for i, p in enumerate(sorted_p):
+        prev = sorted_p[i - 1] if i > 0 else None
+        if p.date[5:7] == "03":
+            entries.append(tuple(float(getattr(p, f)) for f in _FIELDS))
+        elif prev is not None and _consecutive_quarter(prev, p):
+            entries.append(tuple(getattr(p, f) - getattr(prev, f) for f in _FIELDS))
+        else:
+            skipped += 1
+    if not entries:
+        # 一个可推导单季都没有（如序列只有一份半年报/年报）：
+        # 退回用最新累计值当 TTM（覆盖期不足 12 个月），靠断裂计数标注口径。
+        return FinancialPeriod(
+            date=latest.date,
+            revenue=latest.revenue,
+            operate_cost=latest.operate_cost,
+            net_profit=latest.net_profit,
+            deduct_net_profit=latest.deduct_net_profit,
+            operating_cash_flow=latest.operating_cash_flow,
+            sales_cash=latest.sales_cash,
+            capex=latest.capex,
+        ), max(skipped, 1)
+    count = min(4, len(sorted_p))
+    window = entries[-count:] if count > 0 else []
+    values = {f: sum(entry[k] for entry in window) for k, f in enumerate(_FIELDS)}
+    if count < 4:
+        skipped += 1  # 不足 4 个可推导单季：TTM 不是完整 12 个月
+    return FinancialPeriod(date=latest.date, **values), skipped
 
 
 def _main_business_of(items: List[MainBusinessItem]) -> List[MainBusinessItem]:
@@ -1703,7 +1882,208 @@ def _growth_of(periods: List[FinancialPeriod], pick) -> Optional[float]:
     return (pick(last) / base - 1) * 100
 
 
+CONTRACT_RECEIPTS_RATIO_THRESHOLD = 0.20
+_DAYS_PER_YEAR = 365.0
+
+
+def _year_end_periods(periods: List[FinancialPeriod]) -> List[FinancialPeriod]:
+    """Return annual cumulative periods, keeping the newest row per year."""
+    by_year: Dict[str, FinancialPeriod] = {}
+    for period in periods:
+        if period.date[5:] != "12-31":
+            continue
+        by_year[period.date[:4]] = period
+    return [by_year[year] for year in sorted(by_year)]
+
+
+def _annual_cash_profit_history(
+    periods: List[FinancialPeriod], cashflow_missing: bool
+) -> List[Tuple[str, float]]:
+    if cashflow_missing:
+        return []
+    history: List[Tuple[str, float]] = []
+    for period in _year_end_periods(periods):
+        if period.net_profit <= 0:
+            continue
+        history.append((period.date[:4], period.operating_cash_flow / period.net_profit))
+    return history
+
+
+def _growth_pct(current: float, previous: float) -> Optional[float]:
+    if previous <= 0:
+        return None
+    return (current / previous - 1) * 100
+
+
+def _contract_evidence(announcements: List[Announcement]) -> List[str]:
+    keywords = ("合同", "订单", "中标", "交付")
+    negative = ("终止", "取消", "撤销", "违约")
+    evidence: List[str] = []
+    for announcement in announcements:
+        text = f"{announcement.title} {announcement.content or ''}"
+        if any(keyword in text for keyword in keywords) and not any(
+            marker in text for marker in negative
+        ):
+            evidence.append(announcement.title)
+    return evidence
+
+
+def _financial_quality_metrics(
+    periods: List[FinancialPeriod],
+    balance_history: List[BalanceSheetSnapshot],
+    announcements: List[Announcement],
+    cashflow_missing: bool,
+) -> Dict[str, Any]:
+    cash_profit_history = _annual_cash_profit_history(periods, cashflow_missing)
+    annual_periods = {period.date: period for period in _year_end_periods(periods)}
+    annual_balances = {
+        snapshot.date: snapshot
+        for snapshot in balance_history
+        if snapshot.date[5:] == "12-31"
+    }
+    common_dates = sorted(set(annual_periods) & set(annual_balances))
+    revenue_growth = None
+    inventory_growth = None
+    receivables_growth = None
+    previous_turnover_days = None
+    turnover_days = None
+    if len(common_dates) >= 2:
+        previous_date, latest_date = common_dates[-2:]
+        previous_period = annual_periods[previous_date]
+        latest_period = annual_periods[latest_date]
+        previous_balance = annual_balances[previous_date]
+        latest_balance = annual_balances[latest_date]
+        revenue_growth = _growth_pct(latest_period.revenue, previous_period.revenue)
+        inventory_growth = _growth_pct(latest_balance.inventory, previous_balance.inventory)
+        receivables_growth = _growth_pct(
+            latest_balance.accounts_receivable,
+            previous_balance.accounts_receivable,
+        )
+        if previous_period.revenue > 0:
+            previous_turnover_days = (
+                previous_balance.accounts_receivable / previous_period.revenue * _DAYS_PER_YEAR
+            )
+        if latest_period.revenue > 0:
+            turnover_days = latest_balance.accounts_receivable / latest_period.revenue * _DAYS_PER_YEAR
+
+    latest_balance = max(balance_history, key=lambda item: item.date) if balance_history else None
+    latest_period = max(periods, key=lambda item: item.date) if periods else None
+    contract_receipts_ratio = None
+    if latest_period is not None and latest_period.revenue > 0:
+        # 合同负债/预收款必须与利润表用同一报告期，不能拿 2026-06-30 的
+        # 合同负债去除 2025 年报营收。
+        matching_balance = next(
+            (item for item in balance_history if item.date == latest_period.date),
+            None,
+        )
+        if matching_balance is not None:
+            contract_receipts_ratio = (
+                matching_balance.contract_receipts / latest_period.revenue
+            )
+    evidence = _contract_evidence(announcements)
+    contract_visibility_good = (
+        contract_receipts_ratio is not None
+        and contract_receipts_ratio >= CONTRACT_RECEIPTS_RATIO_THRESHOLD
+        and bool(evidence)
+    )
+    positive_signals: List[str] = []
+    if contract_visibility_good:
+        positive_signals.append(
+            f"合同负债/预收款占最近报告期营收 {_pct(contract_receipts_ratio)}，"
+            f"且有订单/合同/中标/交付公告证据，收入可见性较强（证据：{evidence[0]}）"
+        )
+    debt_ratio = None
+    if latest_balance is not None and latest_balance.total_assets > 0:
+        debt_ratio = latest_balance.total_liabilities / latest_balance.total_assets
+    return {
+        "annual_cash_profit_history": cash_profit_history,
+        "annual_cash_profit_ratios": [ratio for _, ratio in cash_profit_history],
+        "debt_ratio": debt_ratio,
+        "inventory_growth": inventory_growth,
+        "revenue_growth": revenue_growth,
+        "receivables_growth": receivables_growth,
+        "receivables_turnover_days": turnover_days,
+        "previous_receivables_turnover_days": previous_turnover_days,
+        "contract_receipts_ratio": contract_receipts_ratio,
+        "contract_visibility_good": contract_visibility_good,
+        "positive_signals": positive_signals,
+    }
+
+
+def _append_financial_quality_risks(
+    risks: List[RiskItem],
+    metrics: Dict[str, Any],
+    ttm: Optional[FinancialPeriod],
+) -> None:
+    cash_history = metrics["annual_cash_profit_history"]
+    if len(cash_history) >= 2:
+        previous_year, previous_ratio = cash_history[-2]
+        latest_year, latest_ratio = cash_history[-1]
+        if latest_year == str(int(previous_year) + 1) and previous_ratio < 0.5 and latest_ratio < 0.5:
+            risks.append(RiskItem(
+                RiskLevel.ALERT,
+                f"经营现金流/归母净利连续两年低于 0.5（{previous_year} 年 {_num(previous_ratio)}、"
+                f"{latest_year} 年 {_num(latest_ratio)}），净现比偏低",
+            ))
+
+    debt_ratio = metrics["debt_ratio"]
+    if debt_ratio is not None and debt_ratio > 0.65 and ttm is not None and ttm.operating_cash_flow < 0:
+        risks.append(RiskItem(
+            RiskLevel.ALERT,
+            f"资产负债率 {_pct(debt_ratio)} 且经营性净现金流为负，属于高杠杆经营，偿债压力大",
+        ))
+
+    revenue_growth = metrics["revenue_growth"]
+    inventory_growth = metrics["inventory_growth"]
+    if (
+        inventory_growth is not None
+        and revenue_growth is not None
+        and inventory_growth > 0
+        and inventory_growth >= max(0.0, revenue_growth) * 2
+    ):
+        risks.append(RiskItem(
+            RiskLevel.WATCH,
+            f"存货增速 {_pct(inventory_growth)}，营业收入增速 {_pct(revenue_growth)}，"
+            "存货增速达到营收增速两倍以上，需警惕备货赌未来、销售未兑现",
+        ))
+
+    receivables_growth = metrics["receivables_growth"]
+    turnover_days = metrics["receivables_turnover_days"]
+    previous_turnover_days = metrics["previous_receivables_turnover_days"]
+    if (
+        receivables_growth is not None
+        and revenue_growth is not None
+        and turnover_days is not None
+        and previous_turnover_days is not None
+        and receivables_growth > revenue_growth
+        and turnover_days > previous_turnover_days
+    ):
+        risks.append(RiskItem(
+            RiskLevel.WATCH,
+            f"应收账款增速 {_pct(receivables_growth)} 高于营收增速 {_pct(revenue_growth)}，"
+            f"应收周转天数从 {_num(previous_turnover_days)} 天升至 {_num(turnover_days)} 天，"
+            "可能放宽信用、回款变慢",
+        ))
+
+
 # ── Scoring ──────────────────────────────────────────────────────────────────
+
+def _recent_yoy(quarters: List[QuarterPoint], field: str, n: int) -> List[float]:
+    """取最近 n 个单季的同比，先取窗口再读值。
+
+    旧实现先过滤 None 再切片：最新季亏损（profit_yoy=None）会被排除，
+    “近4季”实际回退到亏损前的旧窗口。亏损季用负向哨兵参与方向判断。
+    """
+    window = quarters[-n:]
+    values: List[float] = []
+    for quarter in window:
+        value = getattr(quarter, field, None)
+        if value is not None:
+            values.append(float(value))
+        elif field == "profit_yoy" and (quarter.net_profit or 0) <= 0:
+            values.append(-100.0)
+    return values
+
 
 def _score(
     quarters: List[QuarterPoint],
@@ -1748,8 +2128,8 @@ def _score(
     )
 
     # 4. Growth
-    rev_yoy = [q.revenue_yoy for q in quarters if q.revenue_yoy is not None][-_MIN_YOY_POINTS:]
-    profit_yoy = [q.profit_yoy for q in quarters if q.profit_yoy is not None][-_MIN_YOY_POINTS:]
+    rev_yoy = _recent_yoy(quarters, "revenue_yoy", _MIN_YOY_POINTS)
+    profit_yoy = _recent_yoy(quarters, "profit_yoy", _MIN_YOY_POINTS)
     if not rev_yoy or not profit_yoy:
         score += 10
     else:
@@ -1986,14 +2366,15 @@ def _risk_scan(
 
     # ROE
     if roe is not None:
-        if roe >= 0.15:
+        # roe 已按百分数存储（12.0 = 12%），阈值与展示都不能再乘 100。
+        if roe >= 15.0:
             pass  # good but not adding risk item for it
-        elif roe >= 0.08:
+        elif roe >= 8.0:
             pass
         elif roe >= 0.0:
-            items.append(RiskItem(RiskLevel.WATCH, f"ROE 只有 {_pct(roe)}，股东回报偏弱"))
+            items.append(RiskItem(RiskLevel.WATCH, f"ROE 只有 {roe:.1f}%，股东回报偏弱"))
         else:
-            items.append(RiskItem(RiskLevel.ALERT, f"ROE 为负（{_pct(roe)}），净资产在亏钱"))
+            items.append(RiskItem(RiskLevel.ALERT, f"ROE 为负（{roe:.1f}%），净资产在亏钱"))
 
     # Cost growth vs revenue growth
     if len(periods) >= 5:
@@ -2084,16 +2465,53 @@ class Fundamentals:
         notes: List[str] = []
         periods = payload.periods
         quarters = _single_quarter_periods(periods, _QUARTERS)
-        ttm = _ttm_of(periods)
+        ttm_info = _ttm_of(periods)
+        ttm = ttm_info[0] if ttm_info else None
+        ttm_skipped = ttm_info[1] if ttm_info else 0
         balance = payload.balance
         shares = payload.total_shares if payload.total_shares > 0 else None
         price = payload.price
 
-        deduct_ratio = _ratio(ttm.deduct_net_profit, ttm.net_profit) if ttm else None
+        partial_cash_missing = any(
+            period.cashflow_missing for period in periods[-4:]
+        )
+        if payload.cashflow_missing or partial_cash_missing:
+            # 现金流量表整体或最近 4 期部分缺失：现金流相关指标一律置 None
+            # （评分按中间分计），不再用 0 值冒充「现金流极差」。
+            notes.append(
+                "现金流量表缺失或最近报告期不完整，现金流指标暂缺"
+                "（评分中该项按中间分计）"
+            )
+            ocf_to_profit = None
+            cash_to_revenue = None
+        else:
+            # 负净利不能做分母：亏损公司两项同时为负时比率会变正，被评分/
+# 风险清单误读成“利润落袋、主营质量高”。亏损统一走 else 分支。
+            if ttm and ttm.net_profit > 0:
+                ocf_to_profit = _ratio(ttm.operating_cash_flow, ttm.net_profit)
+            else:
+                ocf_to_profit = None
+            cash_to_revenue = _ratio(ttm.sales_cash, ttm.revenue) if ttm else None
+
+        # 单季序列断裂（缺某期报告期）：显式标注，不静默混入累计口径。
+        chain_gaps = _quarter_chain_gap_count(periods)
+        if chain_gaps:
+            notes.append(
+                f"单季序列断裂（{chain_gaps} 个报告期无法由累计值推导单季），"
+                "单季同比覆盖不完整；TTM 优先按「最新累计+上年年报−上年同期」差值口径计算"
+            )
+        if ttm_skipped:
+            notes.append(
+                f"TTM 数据不足，退回不完整口径（{ttm_skipped} 个断裂期被跳过或含累计口径），"
+                "数值仅供参考"
+            )
+
+        deduct_ratio = (
+            _ratio(ttm.deduct_net_profit, ttm.net_profit)
+            if ttm and ttm.net_profit > 0 else None
+        )
         gross_margin = (_ratio(ttm.revenue - ttm.operate_cost, ttm.revenue) * 100) if ttm else None
         net_margin = (_ratio(ttm.net_profit, ttm.revenue) * 100) if ttm else None
-        ocf_to_profit = _ratio(ttm.operating_cash_flow, ttm.net_profit) if ttm else None
-        cash_to_revenue = _ratio(ttm.sales_cash, ttm.revenue) if ttm else None
 
         net_cash_ratio = None
         if balance and balance.parent_equity > 0:
@@ -2101,10 +2519,24 @@ class Fundamentals:
 
         roe = None
         if balance and balance.parent_equity > 0 and ttm:
-            roe = ttm.net_profit / balance.parent_equity
+            # 统一按百分数存储（与 net_margin/gross_margin 同口径）：
+            # 消费方 portfolio_addition 按百分数打分（roe×6），此前存小数
+            # 导致 ROE 分量恒≈0（0.12×6=0.72，应为 12×6=72）
+            roe = ttm.net_profit / balance.parent_equity * 100
+
+        balance_history = payload.balance_history or ([balance] if balance is not None else [])
+        financial_quality = _financial_quality_metrics(
+            periods,
+            balance_history,
+            payload.announcements,
+            payload.cashflow_missing,
+        )
 
         # Governance scan
-        ref_date = payload.valuations[-1].date if payload.valuations else ""
+        ref_date = (
+            payload.valuations[-1].date if payload.valuations
+            else datetime.now().strftime("%Y-%m-%d")
+        )
         governance = scan_announcements(payload.announcements, ref_date)
 
         # Risk scan
@@ -2112,10 +2544,24 @@ class Fundamentals:
             periods, balance, deduct_ratio, ocf_to_profit, cash_to_revenue,
             net_cash_ratio, roe, payload.main_business,
         )
+        _append_financial_quality_risks(risks, financial_quality, ttm)
         # Governance ALERT items go into risk list
         for g in governance:
             if g.level == RiskLevel.ALERT:
                 risks.append(RiskItem(RiskLevel.ALERT, f"公告提示：{g.title}（{g.date}）"))
+
+        # 单季由盈转亏（上季盈利、本季亏损，profit_yoy 为 None 的变脸路径）：
+        # 追加 ALERT 风险条目，让健康分级与加仓否决两条消费链都能捕获。
+        if quarters and quarters[-1].turned_to_loss:
+            latest_q = quarters[-1]
+            prev_q = quarters[-2] if len(quarters) >= 2 else None
+            prev_part = (
+                f"上季盈利 {_yi(prev_q.net_profit)} 亿" if prev_q is not None else "上季盈利"
+            )
+            risks.append(RiskItem(
+                RiskLevel.ALERT,
+                f"单季由盈转亏（{prev_part}、{latest_q.label} 亏损 {_yi(abs(latest_q.net_profit))} 亿），业绩变脸",
+            ))
 
         # 股东结构风险：机构净流出或散户户数明显增加（≥+5%）时提示
         shareholder = payload.shareholder
@@ -2132,6 +2578,13 @@ class Fundamentals:
                 risks.append(RiskItem(RiskLevel.WATCH, f"股东结构风险：{shareholder.conclusion}"))
 
         score = _score(quarters, deduct_ratio, ocf_to_profit, cash_to_revenue, net_cash_ratio, balance)
+        if ttm is not None and ttm.net_profit <= 0:
+            # 亏损公司不能靠“缺省中间分”拿到良好评级。
+            score = max(0, score - 20)
+            risks.append(RiskItem(
+                RiskLevel.ALERT,
+                f"TTM 归母净利润为负（{_yi(ttm.net_profit)} 亿），当前处于亏损状态",
+            ))
         verdict = _verdict(score)
 
         if len(quarters) < _QUARTERS:
@@ -2142,15 +2595,21 @@ class Fundamentals:
 
         pe_history = [v.pe_ttm for v in payload.valuations if v.pe_ttm is not None]
         pb_history = [v.pb_mrq for v in payload.valuations if v.pb_mrq is not None]
-        current_pe = None
-        current_pb = None
-        for v in reversed(payload.valuations):
-            if current_pe is None and v.pe_ttm is not None:
-                current_pe = v.pe_ttm
-            if current_pb is None and v.pb_mrq is not None:
-                current_pb = v.pb_mrq
-            if current_pe is not None and current_pb is not None:
-                break
+        # 当前估值只取最新一行；最新为负/空（亏损或净资产为负）时明确“不适用”，
+# 不能往回找几个月前的正 PE/PB 冒充当前值与同业比较。
+        latest_valuation = payload.valuations[-1] if payload.valuations else None
+        current_pe = (
+            latest_valuation.pe_ttm
+            if latest_valuation is not None
+            and latest_valuation.pe_ttm is not None
+            and latest_valuation.pe_ttm > 0 else None
+        )
+        current_pb = (
+            latest_valuation.pb_mrq
+            if latest_valuation is not None
+            and latest_valuation.pb_mrq is not None
+            and latest_valuation.pb_mrq > 0 else None
+        )
 
         pe_pct = _current_percentile(pe_history, current_pe)
         pb_pct = _current_percentile(pb_history, current_pb)
@@ -2201,6 +2660,16 @@ class Fundamentals:
             pb_percentile=pb_pct,
             notes=notes,
             shareholder=shareholder,
+            annual_cash_profit_ratios=financial_quality["annual_cash_profit_ratios"],
+            debt_ratio=financial_quality["debt_ratio"],
+            inventory_growth=financial_quality["inventory_growth"],
+            revenue_growth=financial_quality["revenue_growth"],
+            receivables_growth=financial_quality["receivables_growth"],
+            receivables_turnover_days=financial_quality["receivables_turnover_days"],
+            previous_receivables_turnover_days=financial_quality["previous_receivables_turnover_days"],
+            contract_receipts_ratio=financial_quality["contract_receipts_ratio"],
+            contract_visibility_good=financial_quality["contract_visibility_good"],
+            positive_signals=financial_quality["positive_signals"],
         )
 
 
@@ -2210,7 +2679,7 @@ class Fundamentals:
 
 _INTERNAL_CONTROL_CAVEAT = (
     "内控与合规：审计意见、股权质押、监管处罚这些信息在公告里而不在报表里，"
-    "上面这一段是财报上可观测的财务质量代理指标（商誉、其他应收款、存贷双高、扣非比例、现金流含量），"
+    "上面这一段是财报上可观测的财务质量代理指标（商誉、其他应收款、存贷双高、扣非比例、现金流含量、营运资本和合同负债），"
     "下面一节才是公告扫描结果。"
 )
 
@@ -2380,14 +2849,14 @@ def _profitability_conclusion(result: FundamentalResult) -> str:
     roe = result.roe
     if roe is None:
         roe_word = "ROE 取不到，判断不了股东回报水平。"
-    elif roe >= 0.15:
-        roe_word = f"ROE {_pct1(roe * 100)}，股东回报优秀。"
-    elif roe >= 0.08:
-        roe_word = f"ROE {_pct1(roe * 100)}，股东回报中规中矩。"
-    elif roe >= 0.0:
-        roe_word = f"ROE 只有 {_pct1(roe * 100)}，股东回报偏弱。"
+    elif roe >= 15:
+        roe_word = f"ROE {_pct1(roe)}，股东回报优秀。"
+    elif roe >= 8:
+        roe_word = f"ROE {_pct1(roe)}，股东回报中规中矩。"
+    elif roe >= 0:
+        roe_word = f"ROE 只有 {_pct1(roe)}，股东回报偏弱。"
     else:
-        roe_word = f"ROE 为负（{_pct1(roe * 100)}），净资产在亏钱。"
+        roe_word = f"ROE 为负（{_pct1(roe)}），净资产在亏钱。"
 
     return margin + roe_word + _gross_margin_trend(result)
 
@@ -2548,8 +3017,8 @@ def _peer_conclusion(result: FundamentalResult) -> str:
 
 
 def _quarter_conclusion(result: FundamentalResult) -> str:
-    rev_yoy = [q.revenue_yoy for q in result.quarters if q.revenue_yoy is not None][-4:]
-    profit_yoy = [q.profit_yoy for q in result.quarters if q.profit_yoy is not None][-4:]
+    rev_yoy = _recent_yoy(result.quarters, "revenue_yoy", 4)
+    profit_yoy = _recent_yoy(result.quarters, "profit_yoy", 4)
     if len(rev_yoy) < 2 or len(profit_yoy) < 2:
         return "可比单季不足，趋势暂不下结论。"
 
@@ -2706,7 +3175,7 @@ def _peer_valuation_headline(result: FundamentalResult) -> str:
 
 def _next_quarter_outlook(result: FundamentalResult) -> str:
     """下季展望：近几季净利同比方向 + 现金流、扣非质量。"""
-    growth = [q.profit_yoy for q in result.quarters if q.profit_yoy is not None][-4:]
+    growth = _recent_yoy(result.quarters, "profit_yoy", 4)
     if not growth:
         return "盈利同比数据不足，下一财报期暂不外推。"
     average = sum(growth) / len(growth)
@@ -2763,7 +3232,7 @@ def _forward_valuation(result: FundamentalResult) -> Optional[ForwardValuation]:
     if low is None or high is None or low <= 0 or high <= 0:
         return None
 
-    growth = [q.profit_yoy for q in result.quarters if q.profit_yoy is not None][-4:]
+    growth = _recent_yoy(result.quarters, "profit_yoy", 4)
     average_growth = sum(growth) / len(growth) if growth else 0.0
     growth_factor = min(max(1 + average_growth / 100 * 0.5, 0.80), 1.20)
 
@@ -2920,7 +3389,7 @@ class FundamentalsReport:
         # Section 3: Profitability
         lines.append("三、盈利能力")
         lines.append(f"毛利率 TTM {_pct1(result.gross_margin)}｜净利率 TTM {_pct1(result.net_margin)}")
-        lines.append(f"ROE（TTM 归母净利 ÷ 期末归母净资产）：{_pct1(result.roe * 100 if result.roe is not None else None)}")
+        lines.append(f"ROE（TTM 归母净利 ÷ 期末归母净资产）：{_pct1(result.roe)}")
         lines.append(_gross_margin_trend(result))
         lines.append(f"结论：{_profitability_conclusion(result)}")
         lines.append("")
@@ -2938,6 +3407,14 @@ class FundamentalsReport:
             )
             dr = _debt_ratio(balance)
             lines.append(f"资产负债率：{_pct1(dr * 100 if dr is not None else None)}")
+        lines.append(
+            f"连续两年净现比：{'、'.join(_num(ratio) for ratio in result.annual_cash_profit_ratios[-2:]) or '数据不足'}"
+        )
+        if result.debt_ratio is not None and result.latest is not None:
+            lines.append(
+                f"杠杆组合：资产负债率 {_pct1(result.debt_ratio * 100)}｜"
+                f"最新报告期经营现金流（累计） {_yi(result.latest.operating_cash_flow)} 亿"
+            )
         lines.append(f"结论：{_solvency_conclusion(result)}")
         lines.append("")
 
@@ -2952,6 +3429,17 @@ class FundamentalsReport:
             lines.append(
                 f"应收+存货 {_yi(balance.accounts_receivable + balance.inventory)} 亿"
                 f"（占总资产 {_pct1(ar_inv * 100 if ar_inv is not None else None)}）"
+            )
+            lines.append(
+                f"营运资本：营收增速 {_pct1(result.revenue_growth)}｜"
+                f"存货增速 {_pct1(result.inventory_growth)}｜应收增速 {_pct1(result.receivables_growth)}"
+            )
+            lines.append(
+                f"应收周转天数：{_num_or_dash(result.previous_receivables_turnover_days)} → "
+                f"{_num_or_dash(result.receivables_turnover_days)} 天"
+            )
+            lines.append(
+                f"合同负债/预收款占营收：{_pct1(result.contract_receipts_ratio * 100 if result.contract_receipts_ratio is not None else None)}"
             )
         else:
             lines.append("资产负债表未取到，资产质量部分暂缺。")
@@ -3053,6 +3541,8 @@ class FundamentalsReport:
         else:
             for r in result.risks:
                 lines.append(f"{_mark(r.level)}{r.text}")
+        for signal in result.positive_signals:
+            lines.append(f"✅{signal}")
         lines.append(f"结论：{_risk_conclusion(result)}")
 
         # Section 12: Notes
@@ -3086,9 +3576,11 @@ class FundamentalsReport:
             )
         lines.append(
             f"· 现金与偿债：经营现金流/归母净利 {red(_num_or_dash(result.ocf_to_profit))} 倍"
-            f"｜ROE {red(_pct1(result.roe * 100 if result.roe is not None else None))}"
+            f"｜ROE {red(_pct1(result.roe))}"
             f"｜净现金/净资产 {red(_pct1(result.net_cash_ratio * 100 if result.net_cash_ratio is not None else None))}"
         )
+        if result.contract_visibility_good:
+            lines.append("· 收入可见性：合同负债/预收款较高，且存在订单/合同/中标/交付公告证据")
         low, high = result.fair_low, result.fair_high
         if low is not None and high is not None and low > 0 and high > 0:
             lines.append(

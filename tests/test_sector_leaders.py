@@ -78,6 +78,10 @@ class SealedTests(unittest.TestCase):
         # 异常/哨兵价不能当「卖一为空」
         self.assertFalse(self.guard._is_sealed(tick(ask1_price=-1, ask1_vol=0)))
 
+    def test_missing_ask_fields_are_unknown_not_sealed(self):
+        """盘口字段缺失不能当成卖一为空（否则误判封板）。"""
+        self.assertFalse(self.guard._is_sealed(tick(ask1_price=None, ask1_vol=None)))
+
     def test_price_far_above_limit_is_new_stock_not_sealed(self):
         # 无涨跌幅新股：价格远超按 10% 算出来的涨停价，不当作封板
         self.assertFalse(self.guard._is_sealed(tick(price=60.0)))

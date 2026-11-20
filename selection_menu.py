@@ -1,9 +1,21 @@
-#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+import math
 from typing import List, Mapping
+
+from candidate_risk_evidence import is_market_gate
+from observation_ui import _candidate_sort_key, _is_pending_review, candidate_section
+
+
+TOP_SECTIONS = ("buy", "priority_reentry")
+NEAR_BUY_SECTIONS = TOP_SECTIONS
+NEAR_BUY_LABELS = {
+    "buy": "可择机",
+    "priority_reentry": "优先复评",
+    "near": "临近买点",
+}
 
 
 @dataclass
@@ -16,6 +28,23 @@ class SelectionSections:
     near_entry_count: int
     observing_count: int
     today_alert_count: int
+    priority_reentry: List[str] = field(default_factory=list)
+    temporarily_deferred: List[str] = field(default_factory=list)
+    risk: List[str] = field(default_factory=list)
+    priority_reentry_count: int = 0
+    temporarily_deferred_count: int = 0
+    risk_count: int = 0
+
+
+@dataclass
+class SelectionPage:
+    rows: List[str]
+    actionable_rows: List[str]
+    pool_count: int
+    actionable_count: int
+    deferred_count: int
+    risk_count: int
+    market_gate_count: int
 
 
 def _candidate_state(record):
@@ -29,23 +58,137 @@ def _candidate_state(record):
 
 def _is_visible(record):
     return (
-        record.get("data_status") == "已复核"
+        (record.get("data_status") == "已复核" or _is_pending_review(record))
         and record.get("status") in {None, "observing", "ready"}
         and _candidate_state(record) != "ELIMINATED"
     )
 
 
+def _compact_reason(reason, limit=28):
+    text = str(reason or "").split("；", 1)[0].strip()
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
 def _line(record, icon):
     price = record.get("price")
     price_text = f"{price:.2f}" if isinstance(price, (int, float)) else "--"
-    days = record.get("observation_days", 0)
     rounds = record.get("confirmation_rounds", 0)
-    reason = record.get("reason") or ""
-    detail = f"（{reason}）" if reason else ""
+    detail = record.get("risk_summary") or _compact_reason(record.get("reason"))
+    suffix = f"｜{detail}" if detail else ""
     return (
         f"{icon} {record.get('name', record.get('code', '--'))}({record.get('code', '--')})"
-        f" | ¥{price_text} | 第{days}天 | 确认{rounds}轮{detail}"
+        f"｜¥{price_text}｜确认{rounds}轮{suffix}"
     )
+
+
+def _near_buy_line(record, section):
+    price = record.get("price")
+    try:
+        value = float(price)
+        price_text = f"¥{value:.2f}" if math.isfinite(value) else "¥--"
+    except (TypeError, ValueError):
+        price_text = "¥--"
+    label = NEAR_BUY_LABELS[section]
+    if _market_gate(record) or bool(record.get("_environment_blocked")):
+        label += "（市场暂停）"
+    return (
+        f"• {record.get('name', record.get('code', '--'))}"
+        f"({record.get('code', '--')})｜{price_text}"
+        f"｜{label}"
+    )
+
+
+def _market_gate(record):
+    return is_market_gate(record.get("risk_facts") or [])
+
+
+def build_selection_page(
+    records: Mapping[str, Mapping],
+) -> SelectionPage:
+    """只构建最高两档：可参与与优先复评；低档股票不进入选股页。"""
+    visible = [dict(record) for record in records.values() if _is_visible(record)]
+    deferred = sorted(
+        [record for record in visible if candidate_section(record) == "deferred"],
+        key=_candidate_sort_key,
+    )
+    risk = sorted(
+        [record for record in visible if candidate_section(record) == "risk"],
+        key=_candidate_sort_key,
+    )
+    market_gate_count = sum(1 for record in visible if _market_gate(record))
+    ordered = []
+    for record in visible:
+        section = candidate_section(record)
+        if section in TOP_SECTIONS:
+            ordered.append((TOP_SECTIONS.index(section), record))
+    ordered.sort(key=lambda item: (item[0], _candidate_sort_key(item[1])))
+    actionable_rows = [
+        _near_buy_line(record, TOP_SECTIONS[index])
+        for index, record in ordered
+    ]
+    if actionable_rows:
+        rows = actionable_rows
+    elif market_gate_count:
+        rows = ["暂无最高档候选（市场门控暂停）"]
+    else:
+        rows = ["暂无最高档候选"]
+    return SelectionPage(
+        rows=rows,
+        actionable_rows=actionable_rows,
+        pool_count=len(visible),
+        actionable_count=len(actionable_rows),
+        deferred_count=len(deferred),
+        risk_count=len(risk),
+        market_gate_count=market_gate_count,
+    )
+
+
+def build_near_buy_rows(records: Mapping[str, Mapping]) -> List[str]:
+    """只返回最高两档候选，不暴露档位说明。
+
+    观察、临近、暂缓、风险和历史提醒都继续留在后台状态与完整报告里。
+    选股二级页只展示「可参与」与「优先复评」，避免弱信号占据菜单。
+    """
+    visible = [dict(record) for record in records.values() if _is_visible(record)]
+    ordered = []
+    for record in visible:
+        section = candidate_section(record)
+        if section in NEAR_BUY_SECTIONS:
+            ordered.append((NEAR_BUY_SECTIONS.index(section), record))
+    ordered.sort(key=lambda item: (item[0], _candidate_sort_key(item[1])))
+    return [
+        _near_buy_line(record, NEAR_BUY_SECTIONS[index])
+        for index, record in ordered
+    ]
+
+
+def _ordered(records):
+    return sorted(records, key=lambda record: _candidate_sort_key(record))
+
+
+def _today_sent_alert(record, today, at=None):
+    alert = record.get("last_entry_alert")
+    if (
+        not isinstance(alert, dict)
+        or alert.get("delivery_status", "sent") != "sent"
+    ):
+        return None
+    try:
+        price = float(alert.get("price"))
+        stamp = datetime.fromisoformat(str(alert.get("at") or ""))
+    except (TypeError, ValueError):
+        return None
+    if (
+        alert.get("date") != today
+        or stamp.date().isoformat() != today
+        or (at is not None and stamp > at)
+        or alert.get("code") != record.get("code")
+        or alert.get("first_observed_date") != record.get("first_observed_date")
+        or not math.isfinite(price)
+        or price <= 0
+    ):
+        return None
+    return alert
 
 
 def build_selection_sections(
@@ -57,36 +200,39 @@ def build_selection_sections(
         raise ValueError("per_group 不能为负数")
 
     visible = [dict(record) for record in records.values() if _is_visible(record)]
-
-    def latest(record):
-        return record.get("last_reviewed_date") or record.get("first_observed_date") or ""
-
-    visible.sort(key=latest, reverse=True)
-
-    promoted = [
-        record for record in visible if _candidate_state(record) == "BUY_CANDIDATE"
-    ]
-    near_entry = [
-        record for record in visible if _candidate_state(record) == "NEAR_ENTRY"
-    ]
-    observing = [
-        record for record in visible if _candidate_state(record) == "OBSERVING"
-    ]
+    by_section = {
+        key: [] for key in (
+            "buy", "priority_reentry", "near", "observing", "deferred", "risk"
+        )
+    }
+    for record in visible:
+        by_section[candidate_section(record)].append(record)
+    for rows in by_section.values():
+        rows[:] = _ordered(rows)
 
     today = at.strftime("%Y-%m-%d")
     today_alerts = []
     for record in visible:
-        alert = record.get("last_entry_alert")
-        if isinstance(alert, dict) and alert.get("date") == today:
+        alert = _today_sent_alert(record, today, at=at)
+        if alert is not None:
             today_alerts.append(_line(record, "📋"))
 
+    def lines(key, icon):
+        return [_line(record, icon) for record in by_section[key][:per_group]]
+
     return SelectionSections(
-        promoted=[_line(record, "🎯") for record in promoted[:per_group]],
-        near_entry=[_line(record, "🟡") for record in near_entry[:per_group]],
-        observing=[_line(record, "⚪") for record in observing[:per_group]],
+        promoted=lines("buy", "🎯"),
+        near_entry=lines("near", "🟡"),
+        observing=lines("observing", "⚪"),
         today_alerts=today_alerts[:per_group],
-        promoted_count=len(promoted),
-        near_entry_count=len(near_entry),
-        observing_count=len(observing),
+        promoted_count=len(by_section["buy"]),
+        near_entry_count=len(by_section["near"]),
+        observing_count=len(by_section["observing"]),
         today_alert_count=len(today_alerts),
+        priority_reentry=lines("priority_reentry", "🟣"),
+        temporarily_deferred=lines("deferred", "⏸"),
+        risk=lines("risk", "⚠️"),
+        priority_reentry_count=len(by_section["priority_reentry"]),
+        temporarily_deferred_count=len(by_section["deferred"]),
+        risk_count=len(by_section["risk"]),
     )

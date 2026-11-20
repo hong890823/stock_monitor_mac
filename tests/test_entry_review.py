@@ -13,7 +13,7 @@ def bar(date, price=10, **values):
 def sample_event():
     return dict(code="sh600001", name="测试", date="2026-10-14", at="2026-10-14T10:02:00",
                 first_observed_date="2026-10-12", price=10, stop_price=9,
-                strategy_version="observation-pullback-v1", sources=["strict"],
+                strategy_version="observation-pullback-v3-normal-divergence", sources=["strict"],
                 evidence={"benchmark_price": 100, "observation_days": 2},
                 policy=deepcopy(DEFAULT_POLICY))
 
@@ -197,3 +197,26 @@ class EntryReviewTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OffMarketAndFillBoundaryTests(unittest.TestCase):
+    def test_weekend_is_off_market_for_auto_review(self):
+        """周末全天都是盘外时间：自动复盘在周末也应运行。"""
+        from datetime import datetime
+        from entry_review_service import EntryReviewService
+
+        self.assertTrue(EntryReviewService._off_market(datetime(2026, 10, 31, 10, 0)))  # 周六上午
+        self.assertTrue(EntryReviewService._off_market(datetime(2026, 10, 31, 22, 0)))  # 周六深夜
+        self.assertFalse(EntryReviewService._off_market(datetime(2026, 10, 27, 10, 30)))  # 周二盘中
+        self.assertTrue(EntryReviewService._off_market(datetime(2026, 10, 27, 21, 0)))   # 周二盘后
+
+
+class FillBoundaryTests(EntryReviewTests):
+    def test_open_at_daily_low_is_valid_fill_not_unfilled(self):
+        """开盘价贴当日最低（低开即全天最低）是合法日线，不应判 unfilled。"""
+        stock, benchmark = histories()
+        # 次日开盘 9.8 即当日最低：low == open（此前严格不等号会误杀）
+        stock[1].update(open=9.8, low=9.8, high=10.4, close=10.1)
+        result = self.evaluate(stock=stock, benchmark=benchmark)
+        self.assertNotEqual(result["status"], "unfilled")
+        self.assertNotIn("开盘区间", str(result.get("reason") or ""))

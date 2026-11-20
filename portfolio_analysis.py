@@ -4,6 +4,8 @@
 
 from datetime import datetime
 import math
+from capital_intent import infer as infer_capital_intent
+from portfolio_priority import decision_for_result, summary_for_results, sort_key, VERSION
 
 from deep_loss_policy import (
     deep_loss_threshold_pct,
@@ -29,6 +31,16 @@ from volume_price import VolumePrice, tag as vp_tag
 _tactics = IntradayTactics()
 
 
+def reset_intraday_daily_state():
+    """跨交易日清理本模块持仓分析用的盘中信号计数。"""
+    _tactics.reset_daily()
+
+
+def release_intraday_signal(code, signal_type):
+    """通知投递失败时退还本模块引擎消费的信号计数。"""
+    _tactics.release_signal(code, signal_type)
+
+
 def _name_sort_key(value):
     name = str(value or "")
     try:
@@ -43,52 +55,42 @@ def _name_sort_key(value):
 
 
 def highest_priority_action(results):
-    rows = []
-    for index, result in enumerate(results or []):
-        try:
-            quantity = float(result.get("quantity") or 0)
-        except (TypeError, ValueError):
-            continue
-        if not math.isfinite(quantity) or quantity <= 0:
-            continue
-        signal = str(result.get("signal") or "")
-        action = str(result.get("action") or "")
-        entry_setup = result.get("entry_setup") or {}
-        combined = " ".join((
-            signal,
-            action,
-            str(result.get("continuation_state") or ""),
-            str(result.get("entry_state") or ""),
-        ))
-        if "减仓风险" in signal:
-            priority = 0
-        elif any(word in combined for word in ("退出", "清仓", "减仓", "高位减仓")):
-            priority = 1
-        elif "趋势转弱" in combined:
-            priority = 2
-        elif "持有" in signal or "止盈" in signal:
-            priority = 3
-        elif (
-            "买入确认" in signal
-            or "买入观察" in signal
-            or bool(entry_setup.get("can_buy"))
-            or bool(result.get("entry_can_buy"))
-        ):
-            priority = 4
-        else:
-            priority = 5
-        display_name = str(result.get("name") or result.get("code") or "")
-        rows.append((
-            priority,
-            _name_sort_key(display_name),
-            display_name,
-            signal or action,
-            index,
-        ))
-    if not rows:
+    return summary_for_results(results)[0]
+
+def _parse_available_capital(portfolio):
+    """可用资金口径（2026-10 双义修复）：键缺失或值无效 → None（未填=未知）；
+    显式填 0 → 0.0（真实无现金）。数值为正时原样返回。"""
+    value = (portfolio or {}).get("available_capital")
+    if value is None:
         return None
-    _, _, name, decision, _ = min(rows, key=lambda row: (row[0], row[1], row[4]))
-    return f"最高优先级操作：{name}｜{decision}"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _finite_or_none(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _effective_volume_ratio(technical):
+    """持仓/盘中信号统一使用折算量比；旧缓存没有该字段时回退原始量比。
+
+    原始量比是“今日累计量 ÷ 20 日均量”，上午直接比会把正常节奏算成缩量，
+    `intraday_tactics` 的放量突破/做T判断因此系统性偏晚。
+    """
+    technical = technical or {}
+    for key in ("unified_volume_ratio", "volume_ratio"):
+        value = _finite_or_none(technical.get(key))
+        if value is not None and value > 0:
+            return value
+    return None
+
 
 def _add_note(price, quantity, total_capital, available_capital, initial_entry_pct, max_position_pct):
     add_qty = suggested_add_quantity(
@@ -103,7 +105,11 @@ def _add_note(price, quantity, total_capital, available_capital, initial_entry_p
         return f"约{add_qty:.0f}股"
     if total_capital <= 0:
         return "未填总资金，不给具体股数"
-    if 0 < available_capital < price * 100:
+    if available_capital is not None and available_capital <= 0:
+        return "可用资金为0，先补资金或减少其他持仓再考虑补仓"
+    if max_position_pct > 0 and total_capital * max_position_pct / 100.0 - quantity * price <= 0:
+        return "仓位已到上限，不能靠突破仓位上限补仓"
+    if available_capital is not None and available_capital < price * 100:
         return "可用资金不足一手，先补资金或减少数量"
     return "数量不足一手（补仓口径本就减半），按整体情况小仓操作"
 
@@ -164,7 +170,8 @@ def evaluate_position(position, technical, live_data, portfolio, fundamental_hea
     cost = float(position.get("cost", 0) or 0)
     price = float(live_data.get("price", technical["price"]))
     total_capital = float(portfolio.get("total_capital", 0) or 0)
-    available_capital = float(portfolio.get("available_capital", 0) or 0)
+    # 缺失（键不存在/无效）→ None=未知（不封顶）；显式 0 → 真实无现金。
+    available_capital = _parse_available_capital(portfolio)
     max_position_pct = float(portfolio.get("max_position_pct", 20) or 20)
     initial_entry_pct = float(portfolio.get("initial_entry_pct", 5) or 5)
     market_value = quantity * price
@@ -172,11 +179,14 @@ def evaluate_position(position, technical, live_data, portfolio, fundamental_hea
     support = technical["support"]
     resistance = technical["resistance"]
     score = technical["score"]
-    volume_ratio = technical.get("volume_ratio") or 0
+    volume_ratio = _effective_volume_ratio(technical) or 0
     change_pct = technical.get("price_change", 0)
     limit_pct = limit_pct_for_board(code)
-    atr_value = technical.get("atr")
-    atr_pct = (float(atr_value) / price * 100) if atr_value and price > 0 else None
+    atr_value = _finite_or_none(technical.get("atr"))
+    if atr_value is None:
+        # 兼容旧缓存/旧调用方：ATR 也可能只存在于 volatility 块。
+        atr_value = _finite_or_none((technical.get("volatility") or {}).get("atr"))
+    atr_pct = (atr_value / price * 100) if atr_value and price > 0 else None
     deep = is_deep_loss(cost, price, atr_pct)
     recent_trend = (technical.get("entry_structure") or {}).get("recent_trend")
     trend_weak = bool((technical.get("entry_structure") or {}).get("trend_weak"))
@@ -199,13 +209,19 @@ def evaluate_position(position, technical, live_data, portfolio, fundamental_hea
     )
 
     # ── 盘中买卖点信号检测 ──
+    # intraday_tactics 不可改（其 _add_note 对可用资金做数值比较，None 会抛
+    # TypeError），未填（None）时传 math.inf 占位：deep_loss_policy 把非有限值
+    # 视作未知（不封顶），与旧口径“未填=未知”行为一致；真实 0 原样传下去。
+    tactics_available_capital = (
+        available_capital if available_capital is not None else math.inf
+    )
     intraday_signal = _tactics.check_signal(
         code=code, name=name, price=price, change_pct=change_pct,
         volume_ratio=volume_ratio if volume_ratio > 0 else None,
         limit_pct=limit_pct, support=support, resistance=resistance,
         score=score, quantity=quantity,
         cost=cost, atr_pct=atr_pct,
-        total_capital=total_capital, available_capital=available_capital,
+        total_capital=total_capital, available_capital=tactics_available_capital,
         initial_entry_pct=initial_entry_pct, max_position_pct=max_position_pct,
         fundamental_health=fundamental_health,
         recent_trend=recent_trend,
@@ -389,6 +405,8 @@ def evaluate_position(position, technical, live_data, portfolio, fundamental_hea
     if situation:
         action = f"{action_core} 今日情境：{'；'.join(situation)}。"
 
+    capital_intent = infer_capital_intent(technical)
+
     result = {
         "code": code,
         "name": name,
@@ -405,6 +423,7 @@ def evaluate_position(position, technical, live_data, portfolio, fundamental_hea
         "resistance": resistance,
         "score": score,
         "volume_ratio": volume_ratio,
+        "unified_volume_ratio": volume_ratio,
         "volume_price_tag": vp_tag_text,
         # 透传给组合聚合与盘中信号：
         # - benchmark_ok 是大盘过滤有没有把这只股的买入信号降级（组合过滤影响面要数它）
@@ -415,10 +434,13 @@ def evaluate_position(position, technical, live_data, portfolio, fundamental_hea
         "benchmark_ok": entry_info.get("benchmark_ok"),
         "price_change": change_pct,
         "trade_date": str(live_data.get("date") or "")[:10] or None,
-        "atr": technical.get("atr"),
+        "atr": atr_value,
         # 直接撤出话术门槛的上下文（trade_action_guard.allows_exit_directive）：
         # 基本面/价格位置/仓位三者占一才允许「清仓离场、不保留观察仓」类话术。
         "fundamental_level": fundamental_level,
+        "fundamental_reasons": list(getattr(fundamental_health, "reasons", []) or []),
+        "fundamental_as_of": str(getattr(fundamental_health, "analyzed_at", "") or ""),
+        "priority_evidence": dict(technical.get("priority_evidence") or {}),
         "position_share_pct": position_share_pct,
         "exit_directive_ok": exit_directive_ok,
         # 数据日期如实透传：日线停在远古（停牌/退市/数据源给错）时，
@@ -429,6 +451,9 @@ def evaluate_position(position, technical, live_data, portfolio, fundamental_hea
         "volatility": technical.get("volatility", {}),
         "trend_strength": technical.get("trend_strength", {}),
         "relative_strength": technical.get("relative_strength"),
+        "obv_change": technical.get("obv_change"),
+        "obv_divergence": technical.get("obv_divergence"),
+        "capital_intent": capital_intent,
         "price_position": technical.get("price_position"),
         "entry_state": entry_state,
         "entry_label": entry_label,
@@ -483,7 +508,10 @@ def format_portfolio_report(results, portfolio, analyzed_at=None):
     ]
     if not results:
         lines.append("尚未配置监控股票，或当前没有可用分析结果。")
-    for result in results:
+    lines.extend(summary_for_results(results))
+    lines.append("")
+    for result in sorted(results, key=lambda item: sort_key(decision_for_result(item))):
+        decision = decision_for_result(result)
         position_text = "未持仓观察"
         if result["quantity"] > 0:
             position_text = f"持仓{result['quantity']:.0f}股"
@@ -492,31 +520,11 @@ def format_portfolio_report(results, portfolio, analyzed_at=None):
         pct_text = ""
         if result["position_pct"] is not None:
             pct_text = f"，占总资金{result['position_pct']:.1f}%"
-        kind = (
-            "risk_exit"
-            if result.get("signal") == "减仓风险"
-            else "t_sell"
-            if result.get("signal") == "冲高做T"
-            else "buy"
-            if result.get("signal") == "买入观察"
-            else "hold"
-        )
-        guarded_action = guard_actionable_copy(
-            kind,
-            result["action"],
-            PositionEligibility(
-                total_quantity=int(result.get("quantity") or 0),
-                sellable_quantity=0,
-                buy_capacity_quantity=0,
-            ),
-            evidence=None,
-            trade_date=result.get("trade_date") or result.get("data_as_of"),
-        )
         lines.extend([
             f"{result['name']}（{result['code']}）",
             f"当前价 {result['price']:.2f}｜{position_text}{pct_text}",
-            f"状态：{result['signal']}｜评分 {result['score']:+d}",
-            f"状态含义：{_signal_meaning(result['signal'])}",
+            f"状态：{decision['label']}｜评分 {result['score']:+d}",
+            f"状态含义：{decision['reason']}",
             f"支撑 {result['support']:.2f}｜压力 {result['resistance']:.2f}｜量比 {result['volume_ratio']:.2f}",
         ])
         entry_label = result.get("entry_label")
@@ -572,7 +580,7 @@ def format_portfolio_report(results, portfolio, analyzed_at=None):
         if relative_strength is not None:
             lines.append(f"近20日相对沪指：{relative_strength:+.2f}个百分点")
         lines.extend([
-            f"应对：{guarded_action.text}",
+            f"应对：{decision['reason']}",
             "",
         ])
     lines.extend([

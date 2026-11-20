@@ -27,6 +27,8 @@ class PromotionEnvironmentDecision:
     blocked: bool
     reason: Optional[str]
     evidence: tuple[str, ...]
+    # 展示排序使用的市场风险层级；None 表示当轮没有足够市场输入，不能伪造为正常。
+    market_risk: Optional[str] = None
 
 
 def _finite(value: Optional[float]) -> bool:
@@ -80,31 +82,41 @@ def evaluate_environment(
     board_changes = [
         float(value) for value in environment.board_changes if _finite(value)
     ]
-    board_risk = bool(board_changes) and all(
-        value <= BOARD_WEAK_PCT for value in board_changes
-    )
     if board_changes:
         evidence.append(
             "已知板块变化：" + "、".join(f"{value:+.2f}%" for value in board_changes)
         )
+
+    # 板块只保留为同档候选的最终平手裁决证据，不参与状态门控或市场风险分级。
+    # 指数与涨跌停广度才描述全市场风险。
+    if len(index_changes) >= 2 and all(value <= INDEX_RISK_PCT for value in index_changes):
+        market_risk = "HIGH_QUALITY_ONLY"
+    elif index_risk:
+        market_risk = "TIGHTENED"
+    elif index_changes:
+        market_risk = "NORMAL"
+    else:
+        market_risk = None
+    if breadth_risk:
+        market_risk = "BLOCKED"
 
     if not enabled:
         return PromotionEnvironmentDecision(
             blocked=False,
             reason=None,
             evidence=tuple(evidence),
+            market_risk=market_risk,
         )
 
-    if index_risk:
-        reason = "主要指数进入风险区，暂缓候选晋级"
-    elif breadth_risk:
+    if breadth_risk:
         reason = "跌停数量明显偏多，市场承接转弱，暂缓候选晋级"
-    elif board_risk:
-        reason = "所属板块同步转弱，暂缓候选晋级"
+    elif index_risk:
+        reason = "主要指数进入风险区，暂缓候选晋级"
     else:
         reason = None
     return PromotionEnvironmentDecision(
         blocked=reason is not None,
         reason=reason,
         evidence=tuple(evidence),
+        market_risk=market_risk,
     )

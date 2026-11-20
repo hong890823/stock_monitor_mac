@@ -99,6 +99,32 @@ class FiveOneThreeEvaluateTests(unittest.TestCase):
         self.assertEqual(FiveOneThreeStage.OBSERVING, result["stage"])
         self.assertEqual("5连阳 5/5｜倍量阳 0/1｜缩量确认 0/3", result["detail"])
 
+    def test_five_bullish_accepts_small_positive_days(self):
+        bars = []
+        for _ in range(60):
+            bars.append(_make_bar(close=10.0, open_=10.0, volume=1_000.0))
+        gains = [0.008, 0.001, 0.003, 0.018, 0.005]
+        close = 10.0
+        for gain in gains:
+            open_ = close
+            close = open_ * (1.0 + gain)
+            bars.append(_make_bar(close=close, open_=open_, volume=1_000.0))
+
+        result = evaluate("sh600000", "测试股份", bars)
+        self.assertIsNotNone(result)
+        self.assertEqual(FiveOneThreeStage.OBSERVING, result["stage"])
+
+    def test_single_day_gain_above_five_percent_is_rejected(self):
+        bars = _declining_base_bars()
+        start = bars[-1]["close"]
+        for index in range(5):
+            gain = 0.06 if index == 2 else 0.01
+            close = start * (1.0 + gain)
+            bars.append(_make_bar(close=close, open_=start, volume=1_000.0))
+            start = close
+
+        self.assertIsNone(evaluate("sh600000", "测试股份", bars))
+
     def test_double_volume_bullish_day_returns_waiting_stage(self):
         result = evaluate(
             "sh600000",
@@ -176,14 +202,12 @@ class FiveOneThreeEvaluateTests(unittest.TestCase):
     def test_st_stock_is_excluded(self):
         self.assertIsNone(evaluate("sh600000", "ST测试", _bars_with_pattern()))
 
-    def test_close_below_ma5_without_tolerance_is_rejected(self):
-        # 收盘站上5日线改为无容差（原 0.97 倍容差取消）：
-        # 持续阴跌的底座 + 小阳线，首根收盘低于自身 MA5 → 不算 5 连阳
+    def test_ending_close_below_ma5_is_rejected(self):
+        # 只要求末根收盘站上 MA5，但仍不允许末根落在 MA5 下方。
         bars = []
-        for index in range(60):
-            close = 20.0 - index * 0.16
-            bars.append(_make_bar(close=close, open_=close * 1.01, volume=1_000.0))
-        start = bars[-1]["close"]
+        for _ in range(60):
+            bars.append(_make_bar(close=20.0, open_=20.0, volume=1_000.0))
+        start = 10.0
         for index in range(1, 6):
             close = start * (1.02 ** index)
             bars.append(_make_bar(close=close, open_=close / 1.02, volume=1_000.0))
@@ -331,7 +355,7 @@ class FiveOneThreeMenuTests(unittest.TestCase):
     """513 结果写进「📈 指标策略」子菜单的行格式。"""
 
     @staticmethod
-    def _titles(five_data, stats=None, strict_data=None, relaxed_data=None):
+    def _titles(five_data, stats=None, strict_data=None, relaxed_data=None, strong_data=None):
         from stock_menubar import StockMenuBar
 
         class _Scheduler:
@@ -344,6 +368,7 @@ class FiveOneThreeMenuTests(unittest.TestCase):
         class _Stub:
             indicator_data = strict_data or []
             relaxed_indicator_data = relaxed_data or []
+            strong_candidate_data = strong_data or []
             five_one_three_data = five_data
             five_one_three_stats = stats or {
                 'total_stocks': 0,
@@ -388,6 +413,29 @@ class FiveOneThreeMenuTests(unittest.TestCase):
 
         self.assertIn("513形态（0只）", titles)
         self.assertIn("暂无符合513形态的股票", titles)
+        self.assertIn("趋势延续（0只）", titles)
+
+    def test_trend_extension_menu_distinguishes_candidate_from_observation(self):
+        titles = self._titles([], strong_data=[
+            {
+                "name": "趋势候选", "price": 12.3,
+                "strong_state": "STRONG_CONTINUATION",
+                "strong_state_label": "强势延续",
+                "eligible_candidate": True,
+                "risk_line": "MA20", "risk_price": 11.8,
+            },
+            {
+                "name": "延伸观察", "price": 18.6,
+                "strong_state": "EXTENDED_CONTINUATION",
+                "strong_state_label": "延伸观察",
+                "eligible_candidate": False,
+                "risk_line": "MA5", "risk_price": 17.5,
+            },
+        ])
+        text = "\n".join(titles)
+        self.assertIn("趋势延续（2只）", titles)
+        self.assertIn("趋势候选 | 12.30 | 强势延续 | 候选｜风险线MA20 11.80", text)
+        self.assertIn("延伸观察 | 18.60 | 延伸观察 | 仅观察｜风险线MA5 17.50", text)
 
     def test_result_lists_come_first_and_rules_are_not_rendered(self):
         titles = self._titles(
@@ -419,8 +467,8 @@ class FiveOneThreeMenuTests(unittest.TestCase):
         )
         text = "\n".join(titles)
 
-        self.assertLess(text.index("第一档 · 严格策略"), text.index("第二档 · 宽松预警"))
-        self.assertIn("严格股份 | 10.00 | RSI 22 | K 20 > D 18", titles)
+        self.assertLess(text.index("第一档 · 严格低位反转"), text.index("第二档 · 宽松预警"))
+        self.assertIn("严格股份 | 10.00 | RSI 22 | K 20 > D 18 | 低位反转4/4", titles)
         self.assertIn("宽松股份 | 11.00 | 2/3分 | MACD:柱体转正 | RSI | KDJ金叉", titles)
         self.assertNotIn("MACD：", text)
         self.assertNotIn("RSI < 30", text)
@@ -441,7 +489,7 @@ class FiveOneThreeMenuTests(unittest.TestCase):
              "detail": "5连阳 5/5｜倍量阳 0/1｜缩量确认 0/3", "gain60": 1.0}
             for i in range(35)
         ])
-        self.assertIn("  …其余 5 只省略", titles)
+        self.assertIn("  …其余 32 只省略", titles)
 
     def test_menu_renders_funnel_stats(self):
         titles = self._titles([], stats={
@@ -453,9 +501,7 @@ class FiveOneThreeMenuTests(unittest.TestCase):
             'confirmed': 3,
         })
 
-        self.assertIn("  全市场扫描5200只｜有效日线5100只", titles)
-        self.assertIn("  历史5连阳320只｜当前5连阳45只", titles)
-        self.assertIn("  倍量阳确认12只｜完整513确认3只", titles)
+        self.assertIn("513统计｜扫描5200 · 有效5100 · 确认3", titles)
 
 
 if __name__ == "__main__":

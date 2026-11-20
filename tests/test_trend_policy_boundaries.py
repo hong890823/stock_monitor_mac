@@ -71,13 +71,17 @@ class TrendPolicyBoundaryTests(unittest.TestCase):
         self.assertFalse(permissions.allow_normal_buy)
 
     def test_missing_minute_evidence_keeps_high_position_pending(self):
+        """分钟证据缺失只阻止 SECOND_WAVE_CONFIRMED，不把整个高位结构判成 MISSING。
+
+        否则日线复核里的高位派发/支撑失守分支永远不可达。
+        """
         result = assess_high_position(HighPositionInput(
             price=20,
             price_location="HIGH",
             timeframe=None,
         ))
 
-        self.assertEqual(result.state, HighPositionState.MISSING)
+        self.assertEqual(result.state, HighPositionState.HIGH_PENDING)
 
     def test_risk_action_survives_missing_normal_opportunity_data(self):
         permissions = build_trade_permissions(

@@ -15,6 +15,27 @@ class RiskLine(str, Enum):
     MA20 = "MA20"
 
 
+# 突破参考位回看窗口（根数，不含最近5根）。入池扫描约取120个自然日（~80根），
+# 观察池复核取400根日线；两端窗口不一致时，复核端会拿19个月的历史高点当
+# “突破参考位”，把正常回踩判成 REJECTED_BREAKOUT 误淘汰。所有计算
+# breakout_reference 的地方必须共用本窗口。
+BREAKOUT_REFERENCE_LOOKBACK = 80
+
+
+def breakout_reference_from_closes(closes) -> Optional[float]:
+    """按统一回看窗口计算突破参考位（最近 N+5 根中前 N 根的最高收盘）。"""
+    values = [close for close in (closes or [])]
+    if len(values) <= 5:
+        return None
+    window = values[-(BREAKOUT_REFERENCE_LOOKBACK + 5):-5]
+    if not window:
+        return None
+    reference = max(window)
+    if reference is None or reference <= 0:
+        return None
+    return float(reference)
+
+
 class StrongContinuationState(str, Enum):
     MISSING = "数据不足"
     NOT_STRONG = "非强势"
@@ -148,19 +169,30 @@ def assess_strong_continuation(value: StrongContinuationInput) -> StrongContinua
         )
 
     if breakout_reference is not None and price < breakout_reference:
+        # 与 M5/M20 动态风险线同一口径：跌破参考位 0.5% 以内只算风险预警；
+        # 深度跌破且K线已完成（或已获双周期确认）才判「破位确认」，
+        # 避免单根盘中K/贴线回踩直接触发淘汰
+        confirmed = bool(
+            price <= breakout_reference * 0.995
+            and (value.bar_complete or value.break_confirmed)
+        )
         return StrongContinuationAssessment(
             state=StrongContinuationState.REJECTED_BREAKOUT,
             risk_line=risk_line,
             risk_price=risk_price,
             breakout_reference=breakout_reference,
             risk_warning=True,
-            risk_confirmed=value.bar_complete,
+            risk_confirmed=confirmed,
             risk_released=False,
             eligible_candidate=False,
-            reasons=("价格重新跌回突破参考位", "突破结构失效"),
+            reasons=(
+                "破位确认" if confirmed else "风险预警",
+                "价格重新跌回突破参考位",
+                "突破结构失效",
+            ),
             blockers=("不进入强势候选",),
             missing_data=(),
-            confidence="高",
+            confidence="高" if confirmed else "中",
         )
 
     below_risk_line = price < risk_price

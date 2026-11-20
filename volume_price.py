@@ -40,6 +40,13 @@ class VolumePriceSignal(Enum):
     EXPAND_FLAT_REBOUND = ("反弹遇阻滞涨",  Tone.NEUTRAL, "")
     EXPAND_FLAT_HIGH   = ("高位放量滞涨",   Tone.CAUTION, "⚠️")
 
+    # ── 量稳（量能中性：0.8 < 量比 < 1.3）──
+    # 注意：量没放、价在涨 ≠ 「滞涨」，这一族语义是量能平稳下的上涨
+    STEADY_UP          = ("量稳上涨",       Tone.NEUTRAL, "")
+    STEADY_UP_LOW      = ("低位量稳上涨",   Tone.NEUTRAL, "")
+    STEADY_UP_REBOUND  = ("反弹量稳上涨",   Tone.NEUTRAL, "")
+    STEADY_UP_HIGH     = ("高位量稳上涨",   Tone.CAUTION, "⚠️")
+
     # ── 缩量 ──
     SHRINK_UP          = ("缩量上涨",       Tone.NEUTRAL, "")
     SHRINK_UP_LOW      = ("缩量弱反弹",     Tone.NEUTRAL, "")
@@ -119,15 +126,15 @@ class VolumePrice:
                 else:
                     return VolumePriceSignal.SHRINK_UP
             else:
-                # 量能中性 + 上涨：按位置细分滞涨信号
+                # 量能中性（未放量）+ 价在涨：量稳上涨，不是「滞涨」
                 if is_low and not has_rebounded:
-                    return VolumePriceSignal.EXPAND_FLAT_LOW
+                    return VolumePriceSignal.STEADY_UP_LOW
                 elif is_low and has_rebounded:
-                    return VolumePriceSignal.EXPAND_FLAT_REBOUND
+                    return VolumePriceSignal.STEADY_UP_REBOUND
                 elif is_high:
-                    return VolumePriceSignal.EXPAND_FLAT_HIGH
+                    return VolumePriceSignal.STEADY_UP_HIGH
                 else:
-                    return VolumePriceSignal.EXPAND_FLAT
+                    return VolumePriceSignal.STEADY_UP
 
         # ── 跌 ──
         if change_pct < -VolumePrice.FLAT_PCT:
@@ -148,6 +155,7 @@ class VolumePrice:
                 return VolumePriceSignal.NEUTRAL
 
         # ── 持平（涨跌幅在 ±FLAT_PCT 以内）──
+        # 真正的「放量滞涨」只在价走平时成立：量在放、价不涨
         if is_expand:
             if is_low and not has_rebounded:
                 return VolumePriceSignal.EXPAND_FLAT_LOW

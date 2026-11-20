@@ -77,7 +77,12 @@ def _normalize_title(title: str) -> str:
 
 def _contains_keyword(normalized: str, keyword: str) -> bool:
     if keyword.isascii() and keyword.isalnum():
-        return re.search(rf"\b{re.escape(keyword)}\b", normalized) is not None
+        # \b 在中文语境下不成立（中文字符属于 \w），"7月CPI同比" 会漏配；
+        # 改用前后非字母数字边界。
+        return re.search(
+            rf"(?<![a-z0-9]){re.escape(keyword)}(?![a-z0-9])",
+            normalized,
+        ) is not None
     return keyword in normalized
 
 
@@ -110,7 +115,17 @@ def select_headlines(
             continue
         key = _normalize_title(item.title).casefold()
         existing = by_title.get(key)
-        if existing is None or item.published_at > existing.published_at:
+        # 标题键继续用规范化形式消除普通重复；来源偏好只适用于字面完全相同的标题，
+        # 不让空格或大小写不同的近似标题覆盖更晚的新闻。
+        exact_duplicate = existing is not None and item.title == existing.title
+        prefer_item = exact_duplicate and item.fetch_channel == "WALLSTREETCN"
+        prefer_existing = exact_duplicate and existing.fetch_channel == "WALLSTREETCN"
+        if (
+            existing is None
+            or (prefer_item and not prefer_existing)
+            or (not exact_duplicate and item.published_at > existing.published_at)
+            or (exact_duplicate and prefer_item == prefer_existing and item.published_at > existing.published_at)
+        ):
             by_title[key] = item
 
     selected = [

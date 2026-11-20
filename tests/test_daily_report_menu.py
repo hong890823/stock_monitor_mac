@@ -77,10 +77,11 @@ def result(code="sh600118", name="中国卫星", quantity=1100, cost=88.38,
 
 
 class DailyReportMenuTests(unittest.TestCase):
-    def _render(self, results, positions, quotes, index_pct=-1.0, mode="final"):
+    def _render(self, results, positions, quotes, index_pct=-1.0, mode="final", opportunities=False):
         app = StockMenuBar.__new__(StockMenuBar)   # 不跑 __init__，避免拉起 AppKit
-        app._portfolio_info_menu_item = _FakeMenuItem("📦 持仓信息")
+        app._portfolio_info_menu_item = _FakeMenuItem("📦 持仓")
         app.portfolio = {"positions": positions}
+        app._opportunity_feature_enabled = opportunities
         app.stock_data = dict(quotes)
         pnl = compute_pnl(positions, quotes)
         overview = build_overview(results, pnl, {"index_pct": index_pct})
@@ -106,8 +107,15 @@ class DailyReportMenuTests(unittest.TestCase):
         item = self._one_holding()
         self.assertIsNone(item.callback)
         opener = item.children[0]
-        self.assertEqual(opener.title, "📄 打开完整报告")
+        self.assertEqual(opener.title, "📋 查看持仓复盘")
         self.assertIsNotNone(opener.callback)
+
+    def test_opportunity_entry_is_clickable_even_before_first_assessment(self):
+        item = self._render([], [], {}, opportunities=True)
+        entries = [child for child in item.children if isinstance(child, _FakeMenuItem)]
+        entry = next(child for child in entries if child.title == '📍 查看盘中补仓与ETF监测')
+        self.assertIsNotNone(entry.callback)
+        self.assertTrue(any(child.title == '重点持仓待复评' for child in entries))
 
     def test_open_action_always_present(self):
         for kwargs in (
@@ -116,12 +124,12 @@ class DailyReportMenuTests(unittest.TestCase):
         ):
             item = self._render(kwargs["results"], kwargs["positions"], kwargs["quotes"])
             titles = [c.title for c in item.children if isinstance(c, _FakeMenuItem)]
-            self.assertIn("📄 打开完整报告", titles)
-            self.assertEqual(titles[0], "📄 打开完整报告")
+            self.assertIn("📋 查看持仓复盘", titles)
+            self.assertEqual(titles[0], "📋 查看持仓复盘")
 
     def test_title_carries_total_and_pct(self):
         item = self._one_holding()
-        self.assertTrue(item.title.startswith("📦 持仓信息"))
+        self.assertTrue(item.title.startswith("📦 持仓"))
         self.assertIn("+100", item.title)
         self.assertIn("+10.00%", item.title)
 
@@ -157,7 +165,7 @@ class DailyReportMenuTests(unittest.TestCase):
         self.assertIn("+200", app._portfolio_info_menu_item.title)
         self.assertIn("+20.00%", app._portfolio_info_menu_item.title)
 
-    def test_same_day_buy_uses_buy_price_for_live_menu_pnl(self):
+    def test_same_day_buy_uses_prev_close_for_live_menu_pnl(self):
         class FakeLedger:
             def position_summary(self, _code, _trade_date):
                 return {
@@ -170,7 +178,7 @@ class DailyReportMenuTests(unittest.TestCase):
         quotes = {"sh600118": quote(price=3.39, prev_close=3.43)}
         quotes["sh600118"].update({"date": "2026-10-26", "time": "11:00:00"})
         app = StockMenuBar.__new__(StockMenuBar)
-        app._portfolio_info_menu_item = _FakeMenuItem("📦 持仓信息")
+        app._portfolio_info_menu_item = _FakeMenuItem("📦 持仓")
         app.portfolio = {"positions": positions}
         app.stock_data = quotes
         app._last_daily_report = None
@@ -181,7 +189,7 @@ class DailyReportMenuTests(unittest.TestCase):
             fake_datetime.now.return_value = fixed_now
             app._update_daily_report_menu()
 
-        self.assertIn("-762.00", app._portfolio_info_menu_item.title)
+        self.assertIn("-240.00", app._portfolio_info_menu_item.title)
 
     def test_stale_quote_is_not_shown_as_current_pnl(self):
         """行情时间明显过期时宁可显示数据不足，也不显示旧盈亏。"""
@@ -192,7 +200,7 @@ class DailyReportMenuTests(unittest.TestCase):
             "time": "13:23:00",
         })
         app = StockMenuBar.__new__(StockMenuBar)
-        app._portfolio_info_menu_item = _FakeMenuItem("📦 持仓信息")
+        app._portfolio_info_menu_item = _FakeMenuItem("📦 持仓")
         app.portfolio = {"positions": positions}
         app.stock_data = {"sh600118": stale_quote}
         app._last_daily_report = {
@@ -253,14 +261,14 @@ class DailyReportMenuTests(unittest.TestCase):
         item = self._render(results, positions, quotes, index_pct=-2.0)
         info = [c.title for c in item.children
                 if isinstance(c, _FakeMenuItem)
-                and c.title != "📄 打开完整报告"
+                and c.title != "📋 查看持仓复盘"
                 and c.title.strip()]
         self.assertLessEqual(len(info), MENU_SUMMARY_MAX_LINES)
 
     def test_no_cache_state_shows_live_pnl_without_waiting_for_report(self):
         """重启后报告缓存为空也必须能显示实时盈亏，不能卡在半小时槽位提示。"""
         app = StockMenuBar.__new__(StockMenuBar)
-        app._portfolio_info_menu_item = _FakeMenuItem("📦 持仓信息")
+        app._portfolio_info_menu_item = _FakeMenuItem("📦 持仓")
         app.portfolio = {"positions": [pos(quantity=100, cost=10)]}
         app.stock_data = {"sh600118": quote(12, 10)}
         app._last_daily_report = None
@@ -271,7 +279,7 @@ class DailyReportMenuTests(unittest.TestCase):
         self.assertIn("+20.00%", app._portfolio_info_menu_item.title)
         titles = [c.title for c in app._portfolio_info_menu_item.children
                   if isinstance(c, _FakeMenuItem)]
-        self.assertEqual(titles[0], "📄 打开完整报告")
+        self.assertEqual(titles[0], "📋 查看持仓复盘")
         self.assertTrue(any("技术报告" in t for t in titles))
         self.assertFalse(any("等待盘中刷新槽位" in t for t in titles))
 
@@ -351,10 +359,13 @@ class FinalizeLockContractTests(unittest.TestCase):
         self.assertEqual(len(self._run(app, 15, 6)), 0)
 
     def test_finalized_today_with_same_fingerprint_is_skipped(self):
-        app = self._app(state={
+        app = self._app()
+        app._daily_report_state = {
             "finalized_date": "2026-10-12",
-            "portfolio_fingerprint": portfolio_fingerprint([pos()]),
-        })
+            "portfolio_fingerprint": portfolio_fingerprint(
+                [pos()], app._report_fingerprint_extras()
+            ),
+        }
         self.assertEqual(self._run(app, 16, 0), [])
 
     def test_portfolio_change_after_finalize_reopens(self):

@@ -22,6 +22,7 @@ class Trade:
     trade_date: str
     quantity: int
     price: float
+    fee: float = 0.0
     source: str = "manual"
 
 
@@ -33,6 +34,7 @@ class TradeDraft:
     trade_date: str
     quantity: int
     price: float
+    fee: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -44,6 +46,22 @@ class LedgerAdjustment:
     quantity_delta: int
     cost: float
     reason: str
+
+
+@dataclass(frozen=True)
+class TradeLogEntry:
+    """只读交易日志行；手工调整不会伪装成真实成交。"""
+    occurred_date: str
+    sequence: int
+    kind: str
+    code: str
+    name: str
+    quantity: int
+    price: Optional[float]
+    fee: Optional[float]
+    realized_pnl: Optional[float]
+    pnl_status: str
+    note: str
 
 
 @dataclass
@@ -119,6 +137,7 @@ class TradeLedger:
             trade_date=item["trade_date"],
             quantity=int(item["quantity"]),
             price=float(item["price"]),
+            fee=float(item.get("fee") or 0.0),
             source=str(item.get("source") or "manual"),
         )
 
@@ -148,7 +167,7 @@ class TradeLedger:
         )
 
     @staticmethod
-    def _validate_trade(side, code, name, trade_date, quantity, price):
+    def _validate_trade(side, code, name, trade_date, quantity, price, fee=0.0):
         if side not in {"buy", "sell"}:
             raise ValueError("交易方向必须是买入或卖出")
         normalized_code = str(code or "").lower().strip()
@@ -162,11 +181,13 @@ class TradeLedger:
             raise ValueError("交易数量必须是正整数")
         if float(price) != float(price) or price <= 0:
             raise ValueError("成交价格必须大于0")
+        if float(fee) != float(fee) or fee < 0:
+            raise ValueError("交易费用不能为负数")
         return normalized_code, str(name or normalized_code).strip(), parsed_date.isoformat()
 
-    def record_trade(self, side, code, name, trade_date, quantity, price, source="manual") -> Trade:
+    def record_trade(self, side, code, name, trade_date, quantity, price, fee=0.0, source="manual") -> Trade:
         normalized_code, normalized_name, normalized_date = self._validate_trade(
-            side, code, name, trade_date, quantity, price
+            side, code, name, trade_date, quantity, price, fee
         )
         quantity = int(quantity)
         if side == "sell":
@@ -181,6 +202,7 @@ class TradeLedger:
             trade_date=normalized_date,
             quantity=quantity,
             price=float(price),
+            fee=float(fee),
             source=str(source or "manual"),
         )
         self._append_trade(trade, save=True)
@@ -193,7 +215,7 @@ class TradeLedger:
             for draft in drafts:
                 code, name, trade_date = self._validate_trade(
                     draft.side, draft.code, draft.name, draft.trade_date,
-                    draft.quantity, draft.price,
+                    draft.quantity, draft.price, draft.fee,
                 )
                 if draft.side == "sell":
                     sellable = self.sellable_quantity(code, trade_date)
@@ -207,6 +229,7 @@ class TradeLedger:
                     trade_date=trade_date,
                     quantity=int(draft.quantity),
                     price=float(draft.price),
+                    fee=float(draft.fee),
                     source="manual",
                 )
                 self._append_trade(trade, save=False)
@@ -229,7 +252,12 @@ class TradeLedger:
             set(self._inconsistent_codes),
         )
 
-    def restore_state(self, snapshot):
+    def restore_state(self, snapshot, persist=False):
+        """恢复内存快照；persist=True 时同时把恢复后的账本原子写回磁盘。
+
+        持仓保存失败时，账本可能已经先落盘；只恢复内存会让重启后
+        持仓与账本分叉，必须连磁盘一起回滚。
+        """
         (
             self.trades,
             self.adjustments,
@@ -238,6 +266,8 @@ class TradeLedger:
             self._reference_costs,
             self._inconsistent_codes,
         ) = snapshot
+        if persist:
+            self._save()
 
     @staticmethod
     def _validate_adjustment(code, name, effective_date, quantity_delta, cost):
@@ -406,6 +436,95 @@ class TradeLedger:
             "consistent": consistent,
         }
 
+    def transaction_log_entries(self):
+        """投影只读交易日志，重放真实成交 FIFO，不改写 T+1 账本状态。
+
+        `adjustments` 没有成交价/费用，绝不视为买卖。若某卖出之前出现同股票
+        的手工数量调整，成本链已不可审计，该卖出的已实现盈亏显示为暂无法计算。
+        """
+        replay_lots = {}
+        rows = []
+        manual_before = {}
+        for adjustment in self.adjustments:
+            if adjustment.quantity_delta:
+                manual_before.setdefault(adjustment.code, []).append(
+                    adjustment.effective_date
+                )
+
+        for sequence, trade in enumerate(self.trades):
+            lots = replay_lots.setdefault(trade.code, [])
+            if trade.side == "buy":
+                unit_cost = (trade.price * trade.quantity + trade.fee) / trade.quantity
+                lots.append({
+                    "remaining": trade.quantity,
+                    "unit_cost": unit_cost,
+                    "source": trade.source,
+                })
+                if trade.source == "legacy":
+                    kind, note = "历史底仓", "由现有持仓迁移的参考成本，不是原始成交"
+                else:
+                    kind, note = "买入", "真实成交；买入费用已分摊到后续卖出成本"
+                rows.append(TradeLogEntry(
+                    trade.trade_date, sequence, kind, trade.code, trade.name,
+                    trade.quantity, trade.price, trade.fee, None, "—", note,
+                ))
+                continue
+
+            adjusted_dates = manual_before.get(trade.code, [])
+            has_manual_gap = any(day <= trade.trade_date for day in adjusted_dates)
+            allocations = []
+            remaining = trade.quantity
+            cost_total = 0.0
+            legacy_used = False
+            for lot in lots:
+                if remaining <= 0:
+                    break
+                used = min(lot["remaining"], remaining)
+                if used <= 0:
+                    continue
+                allocations.append((lot, used))
+                cost_total += used * lot["unit_cost"]
+                legacy_used = legacy_used or lot["source"] == "legacy"
+                remaining -= used
+            if remaining > 0 or has_manual_gap:
+                realized, status = None, "暂无法计算"
+                note = (
+                    "存在手工数量调整，未记录成交价/费用，成本链不完整"
+                    if has_manual_gap else "缺少可追溯买入成交，成本链不完整"
+                )
+            else:
+                for lot, used in allocations:
+                    lot["remaining"] -= used
+                realized = trade.quantity * trade.price - trade.fee - cost_total
+                status = "参考估算" if legacy_used else "完整"
+                note = (
+                    "使用迁移的历史参考成本估算，非可审计原始买入成交"
+                    if legacy_used else "FIFO 已实现盈亏，已扣买入和卖出费用"
+                )
+            rows.append(TradeLogEntry(
+                trade.trade_date, sequence, "卖出", trade.code, trade.name,
+                trade.quantity, trade.price, trade.fee, realized, status, note,
+            ))
+
+        adjustment_base = len(self.trades)
+        for offset, adjustment in enumerate(self.adjustments):
+            if adjustment.quantity_delta > 0:
+                kind, quantity = "手工加仓/批次补记", adjustment.quantity_delta
+                note = "参考成本补记，非真实成交；不计已实现盈亏"
+            elif adjustment.quantity_delta < 0:
+                kind, quantity = "手工减仓/删除", -adjustment.quantity_delta
+                note = "未记录卖出成交价/费用，无法计算已实现盈亏"
+            else:
+                kind, quantity = "成本参考修正", 0
+                note = "仅修正持仓参考成本，非交易"
+            rows.append(TradeLogEntry(
+                adjustment.effective_date, adjustment_base + offset, kind,
+                adjustment.code, adjustment.name, quantity,
+                adjustment.cost if adjustment.cost > 0 else None, None,
+                None, "—", note,
+            ))
+        return tuple(rows)
+
     def sync_legacy_positions(self, positions: Iterable[dict]):
         changed = False
         for position in positions or []:
@@ -521,9 +640,10 @@ def parse_trade_text(text, resolver) -> List[TradeDraft]:
         if not row.strip():
             continue
         fields = [field.strip() for field in row.split(",")]
-        if len(fields) != 5:
-            raise ValueError("每笔交易必须是：方向,代码或名称,日期,数量,价格")
-        side_text, keyword, trade_date, quantity_text, price_text = fields
+        if len(fields) not in (5, 6):
+            raise ValueError("每笔交易必须是：方向,代码或名称,日期,数量,价格[,费用]")
+        side_text, keyword, trade_date, quantity_text, price_text = fields[:5]
+        fee_text = fields[5] if len(fields) == 6 else "0"
         side_map = {
             "buy": "buy", "买入": "buy", "买": "buy",
             "sell": "sell", "卖出": "sell", "卖": "sell",
@@ -543,8 +663,12 @@ def parse_trade_text(text, resolver) -> List[TradeDraft]:
             price = float(price_text)
         except (TypeError, ValueError) as error:
             raise ValueError("成交价格必须是数字") from error
+        try:
+            fee = float(fee_text or 0)
+        except (TypeError, ValueError) as error:
+            raise ValueError("交易费用必须是数字") from error
         normalized_code, normalized_name, normalized_date = TradeLedger._validate_trade(
-            side, code, name, trade_date, quantity, price
+            side, code, name, trade_date, quantity, price, fee
         )
         drafts.append(TradeDraft(
             side=side,
@@ -553,5 +677,6 @@ def parse_trade_text(text, resolver) -> List[TradeDraft]:
             trade_date=normalized_date,
             quantity=quantity,
             price=price,
+            fee=fee,
         ))
     return drafts
