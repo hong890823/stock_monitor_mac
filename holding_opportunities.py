@@ -51,10 +51,34 @@ def build_price_window(position, portfolio, recommendation, technical):
     support = number(technical.get('support'))
     resistance = number(technical.get('resistance'))
     stop = number(getattr(recommendation, 'stop_price', None))
-    if not 0 < stop < support < resistance:
-        return failed('可信支撑、压力或止损结构不足，价格区间待确认')
-    lower = math.ceil(max(support * .995, stop + .01) * 100) / 100
-    upper = math.floor(min(support * 1.015, (resistance + 2 * stop) / 3) * 100) / 100
+    # 回踩锚点分层（docs/strategies/分层回踩与分批进场执行策略.md）：
+    # S 强势态锚上移（上行 M20/前高平台取较高者，band ±2.5%），N 震荡态维持
+    # 现行 20 日低锚（±1.5%）。W 弱势态 pullback_anchor.price=0，不生成补仓窗口。
+    # support 仍是风险口径（跌破判定），不因锚点上移而改变。
+    anchor = technical.get('pullback_anchor') or {}
+    anchor_price = number(anchor.get('price'))
+    anchor_band = number(anchor.get('band_pct')) / 100
+    anchor_label = str(anchor.get('label') or '20日低')
+    if str(anchor.get('state') or '') == 'W':
+        return failed('趋势转弱/大趋势向下，不提供回踩加仓锚点')
+    if anchor_price > 0 and anchor_band > 0 and str(anchor.get('state') or '') == 'S':
+        # 深度失效线（max(止损价, 20日低)）= 早失效、偏保守；窗口/盘中判定/通知
+        # 三处共用同一个 stop，避免文案失效线和实际失效判定打架。
+        anchor_invalidation = number(anchor.get('invalidation')) or 0.0
+        if anchor_invalidation > stop:
+            stop = anchor_invalidation
+        if not 0 < stop < anchor_price:
+            return failed('可信支撑、压力或止损结构不足，价格区间待确认')
+        if resistance <= 0:
+            return failed('可信支撑、压力或止损结构不足，价格区间待确认')
+        lower = math.ceil(max(anchor_price * (1 - anchor_band), stop + .01) * 100) / 100
+        upper = math.floor(min(anchor_price * (1 + anchor_band), (resistance + 2 * stop) / 3) * 100) / 100
+    else:
+        # N 震荡态/无锚点数据：维持现行口径（下沿 -0.5%、上沿 +1.5%）
+        if not 0 < stop < support < resistance:
+            return failed('可信支撑、压力或止损结构不足，价格区间待确认')
+        lower = math.ceil(max(support * .995, stop + .01) * 100) / 100
+        upper = math.floor(min(support * 1.015, (resistance + 2 * stop) / 3) * 100) / 100
     if lower > upper or (upper - stop) / upper > .10:
         return failed('支撑至压力的空间不足或止损距离过大')
     shares = min(int(getattr(recommendation, 'shares', 0)),
@@ -73,6 +97,9 @@ def build_price_window(position, portfolio, recommendation, technical):
         return failed('扣除双边费用和滑点后的空间不足，不生成补仓机会')
     return dict(ready=True, lower=lower, upper=upper, stop=stop, resistance=resistance,
                 shares=shares, expected_net_space=round(estimate.expected_net_pnl, 2),
+                anchor_price=anchor_price or support, anchor_label=anchor_label,
+                anchor_invalidation=number(anchor.get('invalidation')) or stop,
+                anchor_deep_reference=number(anchor.get('deep_reference')) or 0.0,
                 reason='价格须在区间内且盘中企稳确认；上方压力不是保证卖出价')
 
 
@@ -82,12 +109,19 @@ def purchase_details(position, portfolio, price, shares, window, now):
     estimated = calculate_trade(position['quantity'], cost, 'buy', shares, price, fees=fee)
     average = f"{estimated['after_average_cost']:.3f}元" if cost > 0 else '暂缺（参考成本未填写）'
     after_pct = (number(position['quantity']) + shares) * price / number(portfolio['total_capital']) * 100
+    anchor_price = number(window.get('anchor_price'))
+    anchor_note = (
+        f"锚点：{window.get('anchor_label') or '锚'} {anchor_price:.2f}"
+        f"（第1/2批，第2批等缩量回踩企稳）\n"
+        if anchor_price > 0 else ''
+    )
     return (
         f"报价时间{now:%Y-%m-%d %H:%M:%S}｜现价{price:.2f}元；"
         f"可补区间{window['lower']:.2f}～{window['upper']:.2f}元，最高接受价{window['upper']:.2f}元，超过不追。\n"
+        f"{anchor_note}"
         f"本次参考{shares}股，新增投入{price * shares:,.2f}元＋估算买入费用{fee:.2f}元；"
         f"补后参考均价{average}，补后仓位{after_pct:.1f}%。\n"
-        f"失效：跌破{window['stop']:.2f}元、结构/资金/组合风险条件变化，或报价失效时暂停。"
+        f"失效：跌破{window['stop']:.2f}元、结构/资金/组合风险条件变化，或报价失效时暂停；当日失效不自动恢复。"
         '费用沿用程序默认假设，实际成交与费用以券商记录为准；均价下降不等于盈利。'
     )
 

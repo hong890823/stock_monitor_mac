@@ -18,6 +18,7 @@ from entry_structure import EntryInput, compute_entry_input, evaluate as evaluat
 from high_position_policy import HighPositionInput, assess_high_position, high_position_to_dict
 from obv_divergence import evaluate as evaluate_obv_divergence
 from price_position import PriceLocation, PricePosition
+from pullback_anchor_policy import assess_pullback_anchor
 from volume_ratio import VolumeRatio, trading_minutes_elapsed
 from situation_notes import situation_notes
 from strong_continuation_policy import (
@@ -688,6 +689,24 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
         "risk_only": permissions.risk_only,
         "blockers": list(permissions.blockers),
     }
+    # 分层回踩锚点（docs/strategies/分层回踩与分批进场执行策略.md）：
+    # S 强势锚上行 MA20/前高平台，N 震荡锚 20 日低，W 弱势不给加仓锚点。
+    # support 字段保持 20 日最低不动（风险口径兼容）；「大趋势向下/下跌趋势中的
+    # 反弹」都按 W 处理——大趋势仍向下，反弹不给加仓锚点。
+    _major_trend_value = str(entry_info["trend_assessment"].get("major_trend") or "")
+    pullback_anchor = assess_pullback_anchor(
+        price=price,
+        ma20=ma20,
+        ma20_prev=entry_input.ma20_prev,
+        prior_high=prior_high,
+        low20=recent20_low,
+        stop_price=entry.stop_price or 0.0,
+        relative_strength=relative_strength,
+        trend_weak=bool(entry.trend_weak),
+        major_trend_down=_major_trend_value in {
+            "DOWN", "大趋势向下", "DOWN_MAJOR_REBOUND", "下跌趋势中的反弹",
+        },
+    ).to_dict()
     data_as_of = (dates[-1] if dates else "") or ""
     data_age_days = None
     if data_as_of:
@@ -724,6 +743,7 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
             # 否则现价 >= 当日 low >= 含当日支撑，broken_support 恒假。
             "support": support_reference,
             "resistance": recent20_high,
+            "pullback_anchor": pullback_anchor,
             "rsi": rsi_v,
             "macd": {"dif": dif_v, "dea": dea_v,
                      "hist": hist_v, "previous_hist": prev_hist_v},
@@ -838,6 +858,7 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
         "ma60": ma60,
         "support": recent20_low,
         "resistance": recent20_high,
+        "pullback_anchor": pullback_anchor,
         "macd": {"dif": dif_v, "dea": dea_v, "hist": hist_v, "previous_hist": prev_hist_v},
         "rsi": rsi_v,
         "kdj": {"k": k_v, "d": d_v, "j": j_v},

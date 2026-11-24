@@ -84,6 +84,7 @@ from trend_assessment import (
 )
 from technical_assessment import TechnicalAssessmentPolicy
 from selection_entry_policy import entry_timing_blocker, ma5_bias_pct
+from acceleration_policy import assess_from_bars, entry_blocker as acceleration_entry_blocker
 from multi_timeframe_trend import evaluate as evaluate_multi_timeframe
 
 import pandas as pd
@@ -676,12 +677,19 @@ class ObservationPool:
             bars[-1]['close'], ma5, strong_state=strong_info['state'],
             confirmed_pullback=confirmed_pullback,
         ) if strong_candidate or leader_candidate else None
+        acceleration = assess_from_bars(
+            bars, price=bars[-1]["close"], volume_ratio=volume_ratio,
+        )
+        acceleration_blocker = acceleration_entry_blocker(
+            acceleration, leader=leader_candidate, confirmed_pullback=confirmed_pullback,
+        )
         strong_ok = ((not strong_candidate) or strong_result.eligible_candidate
                      or (strong_info['state'] == 'EXTENDED_CONTINUATION' and confirmed_pullback))
         entry_can_buy = (
             strong_ok
             and entry.can_buy
             and not timing_blocker
+            and not acceleration_blocker
             and high_result.state.value not in {"高位派发风险", "二波候选"}
         )
         can_enter = entry_can_buy
@@ -929,6 +937,14 @@ class ObservationPool:
             ))
             can_enter = False
             reason = timing_blocker + '；' + reason
+        if acceleration_blocker:
+            risk_facts.append(fact(
+                'ACCELERATION_EXTENDED', '放量加速末端', acceleration_blocker,
+                severity='watch', blocks_promotion=True, price=price,
+                reference=acceleration.high_60, date=date,
+            ))
+            can_enter = False
+            reason = acceleration_blocker + '；' + reason
         risk_facts = merge_facts(risk_facts)
         if technical_level == "风险优先":
             can_enter = False
@@ -948,6 +964,8 @@ class ObservationPool:
                 "entry_can_buy": entry_can_buy,
                 "ma5_bias_pct": ma5_bias_pct(price, ma5),
                 "entry_timing_blocker": timing_blocker,
+                "acceleration": acceleration.state.value,
+                "acceleration_blocker": acceleration_blocker,
                 "structure": entry.state_label, "ma20": entry_input.ma20,
                 "volume_ratio": entry_input.volume_ratio, "benchmark_ok": benchmark_ok,
                 "stop_price": entry.stop_price, "invalid_rule": entry.invalid_rule, "reason": reason,
@@ -967,7 +985,9 @@ class ObservationPool:
                 "risk_evidence": evidence_lines(risk_facts, limit=4),
                 "promotion_blockers": promotion_blockers(risk_facts),
                 "trade_permissions": {
-                    "allow_normal_buy": permissions.allow_normal_buy and not timing_blocker,
+                    "allow_normal_buy": (permissions.allow_normal_buy
+                                         and not timing_blocker
+                                         and not acceleration_blocker),
                     "allow_add": permissions.allow_add,
                     "allow_reentry": permissions.allow_reentry,
                     "allow_t": permissions.allow_t,

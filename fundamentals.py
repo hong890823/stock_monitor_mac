@@ -39,6 +39,7 @@ from entry_structure import (
     combine_fundamental_and_technical,
     fundamental_bucket_from_score,
 )
+import risk_warning_policy as risk_warning
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Data Structures
@@ -373,6 +374,8 @@ class FundamentalResult:
     contract_receipts_ratio: Optional[float] = None
     contract_visibility_good: bool = False
     positive_signals: List[str] = field(default_factory=list)
+    # 行情简称/公告里的 ST、风险警示、立案等重大风险；报告顶部与风险清单共用。
+    risk_warning: Optional[risk_warning.RiskWarningAssessment] = None
 
 
 @dataclass
@@ -393,6 +396,8 @@ class FundamentalPayload:
     # 构建、现金流字段填 0，分析侧把 OCF 相关指标置 None 并在 notes 里说明。
     cashflow_missing: bool = False
     balance_history: List[BalanceSheetSnapshot] = field(default_factory=list)
+    # 行情接口返回的最新简称（可能已带 ST/*ST），优先于用户输入的历史名称。
+    quote_name: Optional[str] = None
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -421,7 +426,12 @@ class ReportMarkup:
 _WINDOW_DAYS = 180
 
 _ALERT_KEYWORDS = [
-    ("立案", "被立案调查"), ("处罚", "行政处罚"), ("违规", "违规事项"),
+    # 风险警示必须排在「退市」前面：*ST 公告的标题通常同时含「退市」和「风险警示」，
+    # 先匹配更具体的类型，报告才能说清是退市风险警示还是其他风险警示。
+    ("退市风险警示", "退市风险警示"), ("其他风险警示", "其他风险警示"),
+    ("风险警示", "风险警示"),
+    ("立案", "被立案调查"), ("处罚", "行政处罚"), ("违规担保", "违规担保"),
+    ("违规", "违规事项"),
     ("冻结", "股份被冻结"), ("终止上市", "终止上市"), ("退市", "退市相关"),
     ("无法表示意见", "审计意见异常"), ("否定意见", "审计意见异常"),
     ("保留意见", "审计意见非标"), ("监管措施", "被采取监管措施"),
@@ -477,6 +487,8 @@ class AnnouncementSummary:
             return None
         if reason == "定增/再融资事项":
             return AnnouncementSummary._private_placement(title, plain)
+        if "风险警示" in reason:
+            return AnnouncementSummary._risk_warning(plain)
         if any(k in reason for k in ("处罚", "立案", "监管", "纪律", "违规")):
             return AnnouncementSummary._negative_compliance(plain)
         if reason == "股东质押":
@@ -560,7 +572,23 @@ class AnnouncementSummary:
             subject = "违规整改事项"
         else:
             subject = "监管或处罚事项"
-        return f"偏利空：涉及{subject}，可能带来罚款、整改或追责影响，需关注后续处理结果。"
+        tail = "严重时可能触发风险警示或退市；" if "立案" in plain or "处罚" in plain else ""
+        return (f"偏利空：涉及{subject}，可能带来罚款、整改或追责影响；"
+                f"{tail}需关注后续处理结果。")
+
+    @staticmethod
+    def _risk_warning(plain: str) -> str:
+        if "撤销" in plain:
+            return ("影响待确认：公告涉及撤销风险警示，需确认生效日期、"
+                    "是否已恢复普通股票交易规则，以及触发原因是否真正消除。")
+        if "退市风险警示" in plain:
+            return ("偏利空：公司股票被实施退市风险警示（*ST），存在终止上市风险；"
+                    "需核对触发指标、整改期限和撤销条件，具体以交易所公告为准。")
+        if "其他风险警示" in plain or "风险警示" in plain:
+            return ("偏利空：公司股票被实施其他风险警示（ST），"
+                    "涨跌幅限制、流动性与退市规则不同于普通股票；"
+                    "需核对触发原因、整改期限和撤销条件。")
+        return "偏利空：公告涉及风险警示事项，需核对触发原因、生效日期和撤销条件。"
 
     @staticmethod
     def _pledge(plain: str) -> str:
@@ -641,6 +669,8 @@ def scan_announcements(
         if alert:
             level = RiskLevel.ALERT
             reason = alert
+            if item.title and "撤销" in item.title and "风险警示" in item.title:
+                continue
         elif good:
             level = RiskLevel.GOOD
             reason = good
@@ -661,6 +691,17 @@ def scan_announcements(
         )
 
     result: List[GovernanceItem] = []
+    if any(
+        ("结案" in item.title) or ("终止调查" in item.title) or
+        ("不予立案" in item.title) or ("撤销立案" in item.title)
+        for item in items
+    ):
+        by_reason.pop("被立案调查", None)
+    if any("撤销" in item.title and "处罚" in item.title for item in items):
+        by_reason.pop("行政处罚", None)
+    if any("撤销" in item.title and "风险警示" in item.title for item in items):
+        for key in ("退市风险警示", "其他风险警示", "风险警示"):
+            by_reason.pop(key, None)
     for group in by_reason.values():
         newest = max(group, key=lambda g: g.date)
         newest.count = len(group)
@@ -708,6 +749,7 @@ MAINOP_COLUMNS = "SECUCODE,REPORT_DATE,MAINOP_TYPE,ITEM_NAME,MAIN_BUSINESS_INCOM
 PERIOD_PAGE_SIZE = 16
 ANNOUNCEMENT_PAGE_SIZE = 100
 MAX_ANNOUNCEMENT_PAGES = 4
+MAX_MAJOR_ANNOUNCEMENT_PAGES = 8
 MAX_ANNOUNCEMENT_DETAIL_PAGES = 8
 VALUATION_PAGE_SIZE = 3000
 MAX_VALUATION_PAGES = 3
@@ -907,6 +949,7 @@ class FundamentalsClient:
             raise RuntimeError(f"没有取到 {name} 的当前价格")
         if total_shares <= 0 and peers and peers.market_cap and peers.market_cap > 0:
             total_shares = peers.market_cap / price
+        quote_name = str((snapshot or {}).get("name") or "").strip()
 
         # Main business
         main_business: List[MainBusinessItem] = []
@@ -919,7 +962,7 @@ class FundamentalsClient:
         # Announcements
         announcements: List[Announcement] = []
         try:
-            announcements = self._fetch_announcements(plain)
+            announcements = self._fetch_announcements(plain, quote_name or name)
         except Exception:
             pass
 
@@ -944,6 +987,7 @@ class FundamentalsClient:
             shareholder=shareholder,
             cashflow_missing=cashflow_missing,
             balance_history=balance_history,
+            quote_name=quote_name or None,
         )
 
     def _fetch_shareholder_analysis(
@@ -1085,9 +1129,19 @@ class FundamentalsClient:
             market_cap=market_cap,
         )
 
-    def _fetch_announcements(self, plain: str) -> List[Announcement]:
+    def _fetch_announcements(self, plain: str, name: str = "") -> List[Announcement]:
+        """公告列表。
+
+        普通治理事项仍按 180 天窗口抓取；一旦行情简称是 ST/*ST，或标题里出现
+        立案/处罚/风险警示等重大合规事项，就把窗口扩到 730 天，用来回溯「先立案、
+        后 ST」的完整链条。只有风险股会多翻几页，普通股票的网络成本不变。
+        """
         all_items: List[Announcement] = []
-        for page in range(1, MAX_ANNOUNCEMENT_PAGES + 1):
+        target_days = _WINDOW_DAYS
+        max_pages = MAX_ANNOUNCEMENT_PAGES
+        risk_seen = risk_warning.st_kind(name) is not None
+        page = 1
+        while page <= max_pages:
             url = (
                 f"https://np-anotice-stock.eastmoney.com/api/security/ann?sr=-1"
                 f"&page_size={ANNOUNCEMENT_PAGE_SIZE}&page_index={page}"
@@ -1104,20 +1158,31 @@ class FundamentalsClient:
                 break
             if not rows:
                 break
+            page_items: List[Announcement] = []
             for row in rows:
                 date = (row.get("notice_date") or "")[:10]
                 title = _clean_title(row.get("title", ""))
                 if len(date) == 10 and title:
-                    all_items.append(Announcement(
+                    item = Announcement(
                         date=date, title=title, art_code=_first_present(
                             row, ("art_code", "artCode", "notice_id", "id")
                         ),
-                    ))
+                    )
+                    all_items.append(item)
+                    page_items.append(item)
+            if not risk_seen and any(
+                risk_warning.is_major_compliance_title(item.title) for item in page_items
+            ):
+                risk_seen = True
+            if risk_seen:
+                target_days = risk_warning.MAJOR_WINDOW_DAYS
+                max_pages = MAX_MAJOR_ANNOUNCEMENT_PAGES
             if len(rows) < ANNOUNCEMENT_PAGE_SIZE:
                 break
             # Check window coverage
-            if _announcement_window_covered(all_items):
+            if _announcement_window_covered(all_items, target_days):
                 break
+            page += 1
 
         # Deduplicate and sort
         seen = set()
@@ -1134,6 +1199,12 @@ class FundamentalsClient:
             reference_date = max(a.date for a in deduped)
             detail_keys = {
                 (g.date, g.title) for g in scan_announcements(deduped, reference_date)
+            }
+            detail_keys |= {
+                (w.date, w.title) for w in risk_warning.assess(
+                    name, deduped, reference_date
+                ).warnings
+                if not w.from_name and w.date
             }
             for i, item in enumerate(deduped):
                 if (item.date, item.title) in detail_keys:
@@ -1238,7 +1309,9 @@ def _extract_pages(raw: Optional[str]) -> Optional[str]:
     return raw
 
 
-def _announcement_window_covered(items: List[Announcement]) -> bool:
+def _announcement_window_covered(
+    items: List[Announcement], window_days: int = _WINDOW_DAYS
+) -> bool:
     dates = [a.date for a in items if len(a.date) == 10]
     if len(dates) < 2:
         return False
@@ -1247,7 +1320,7 @@ def _announcement_window_covered(items: List[Announcement]) -> bool:
     try:
         d1 = datetime.strptime(oldest, "%Y-%m-%d")
         d2 = datetime.strptime(newest, "%Y-%m-%d")
-        return (d2 - d1).days >= _WINDOW_DAYS
+        return (d2 - d1).days >= window_days
     except ValueError:
         return False
 
@@ -2538,6 +2611,11 @@ class Fundamentals:
             else datetime.now().strftime("%Y-%m-%d")
         )
         governance = scan_announcements(payload.announcements, ref_date)
+        risk_warning_result = risk_warning.assess(
+            stock_name=payload.quote_name or payload.name,
+            announcements=payload.announcements,
+            reference_date=ref_date,
+        )
 
         # Risk scan
         risks = _risk_scan(
@@ -2545,10 +2623,12 @@ class Fundamentals:
             net_cash_ratio, roe, payload.main_business,
         )
         _append_financial_quality_risks(risks, financial_quality, ttm)
-        # Governance ALERT items go into risk list
+        # 重大合规（立案/处罚/风险警示）由 risk_warning 统一入列，避免同一条公告重复两次。
         for g in governance:
-            if g.level == RiskLevel.ALERT:
+            if g.level == RiskLevel.ALERT and not risk_warning.is_major_compliance_title(g.title):
                 risks.append(RiskItem(RiskLevel.ALERT, f"公告提示：{g.title}（{g.date}）"))
+        for text in risk_warning.risk_texts(risk_warning_result):
+            risks.append(RiskItem(RiskLevel.ALERT, text))
 
         # 单季由盈转亏（上季盈利、本季亏损，profit_yoy 为 None 的变脸路径）：
         # 追加 ALERT 风险条目，让健康分级与加仓否决两条消费链都能捕获。
@@ -2646,6 +2726,7 @@ class Fundamentals:
             balance=balance,
             main_business=_main_business_of(payload.main_business),
             governance=governance,
+            risk_warning=risk_warning_result,
             announcements_scanned=len(payload.announcements),
             announcement_from=min((a.date for a in payload.announcements), default=None),
             announcement_to=max((a.date for a in payload.announcements), default=None),
@@ -3337,7 +3418,10 @@ def _risk_conclusion(result: FundamentalResult) -> str:
     good = sum(1 for r in result.risks if r.level == RiskLevel.GOOD)
     base = f"本期共 {len(result.risks)} 条（⛔ {alerts} 条、⚠️ {watches} 条、✅ {good} 条）。"
     if alerts > 0:
-        return base + "有 ⛔ 级信号，这些项在买入前应当先核实清楚。"
+        risk_prefix = ""
+        if result.risk_warning is not None and result.risk_warning.has_warning:
+            risk_prefix = "存在风险警示/重大合规事项，先处理交易资格与合规风险；"
+        return base + risk_prefix + "有 ⛔ 级信号，这些项在买入前应当先核实清楚。"
     if watches > 0:
         return base + "没有 ⛔ 级信号，但 ⚠️ 项会在行业下行时放大，建议列进跟踪清单。"
     return base + "没有需要警惕的信号。"
@@ -3362,6 +3446,11 @@ class FundamentalsReport:
         lines.append(f"📊 {name}（{code}）基本面分析")
         lines.append(f"行情：{_money(price)} 元｜最新报告期：{latest.date if latest else '—'}｜生成于 {as_of}")
         lines.append("")
+
+        banner = risk_warning.banner_lines(result.risk_warning)
+        if banner:
+            lines.extend(banner)
+            lines.append("")
 
         # Section 1: Quick overview
         lines.append("一、快速概览")
@@ -3465,6 +3554,11 @@ class FundamentalsReport:
                     lines.append(f"{_mark(g.level)}{g.date} {g.title}{repeat}")
         _append_shareholder(lines, result)
         lines.append(f"结论：{_governance_conclusion(result)}")
+        if result.risk_warning is not None and result.risk_warning.has_warning:
+            lines.append(
+                "历史重大合规（立案/处罚/风险警示）按 730 天回溯，见报告顶部「风险预警」；"
+                "本节只列 180 天内的常规公告事项。"
+            )
         lines.append("")
 
         # Section 7: Main business

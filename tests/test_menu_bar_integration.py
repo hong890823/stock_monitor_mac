@@ -59,7 +59,7 @@ class MenuBarIntegrationTests(unittest.TestCase):
         from stock_menubar import StockMenuBar
 
         source = inspect.getsource(StockMenuBar.__init__)
-        self.assertIn('"👀 监控", callback=None', source)
+        self.assertIn('"👀 监控.龙空龙", callback=None', source)
         self.assertNotIn('📋 查看全部行情', source)
         refresh_source = inspect.getsource(StockMenuBar._refresh_menu_display)
         self.assertNotIn('📋 查看全部行情', refresh_source)

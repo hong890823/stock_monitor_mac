@@ -14,6 +14,7 @@ from observation_pool import completed_bars
 from strong_continuation_policy import format_strong_risk
 from volume_ratio import VolumeRatio
 from selection_entry_policy import entry_timing_blocker
+from acceleration_policy import assess_from_bars, entry_blocker as acceleration_entry_blocker
 
 
 def is_entry_session(now):
@@ -151,14 +152,28 @@ class ObservationEntryTracker:
                 volume_ratio=volume_ratio, benchmark_ok=market_live["price"] >= market_ma20,
             )
             entry = evaluate(entry_input)
+            confirmed_pullback = bool(
+                entry.can_buy
+                and getattr(getattr(entry, "state", None), "name", "") == "PULLBACK_M20"
+            )
             if record.get('strategy') in {'LEADER', 'LIMIT_UP_CONTINUATION'} or 'strong' in record.get('sources', []):
                 ma5 = (sum(bar['close'] for bar in history[-4:]) + live['price']) / 5
                 blocker = entry_timing_blocker(
                     live['price'], ma5, strong_state=record.get('strong_state'),
-                    confirmed_pullback=entry.can_buy and entry.state.name == 'PULLBACK_M20',
+                    confirmed_pullback=confirmed_pullback,
                 )
                 if blocker:
                     raise ValueError(blocker)
+            acceleration = assess_from_bars(
+                current, price=live['price'], volume_ratio=volume_ratio,
+            )
+            accel_blocker = acceleration_entry_blocker(
+                acceleration,
+                leader=record.get('strategy') in {'LEADER', 'LIMIT_UP_CONTINUATION'},
+                confirmed_pullback=confirmed_pullback,
+            )
+            if accel_blocker:
+                raise ValueError(accel_blocker)
             if not entry.can_buy or entry.trend_weak:
                 raise ValueError("当前回踩未站稳或入场结构不成立")
         except (ValueError, TypeError, KeyError, AttributeError, ZeroDivisionError):

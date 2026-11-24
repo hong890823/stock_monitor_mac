@@ -16,6 +16,7 @@ from datetime import datetime
 from portfolio_daily_report import (
     EXCESS_NEUTRAL_PP,
     MENU_SUMMARY_MAX_LINES,
+    acceleration_watch_tag,
     build_actions,
     build_overview,
     _format_one_position,
@@ -577,6 +578,23 @@ class OverviewTests(unittest.TestCase):
         self.assertIn("市场背景", text)
         self.assertIn("资金：个股：中国卫星", text)
         self.assertIn("平台口径主力净流出", text)
+
+    def test_market_flow_evidence_is_preserved_and_rendered(self):
+        evidence = (
+            "大盘资金：平台口径主力净流出 85.2亿（-1.30%）；"
+            "近15分钟净流出 12.4亿｜数据时间 2026-10-12 10:01"
+        )
+        pnl = compute_pnl([], {})
+        overview = build_overview([], pnl, {"market_flow": evidence})
+
+        self.assertEqual(evidence, overview["market_flow"])
+        text = format_daily_report(
+            overview, [], pnl,
+            {"generated_at": "10:02", "quote_date": "2026-10-12"},
+        )
+
+        self.assertIn("市场背景", text)
+        self.assertIn("大盘资金：平台口径主力净流出", text)
 
 
 class NewsImpactSectionTests(unittest.TestCase):
@@ -1454,6 +1472,63 @@ class DecisionConvergenceTests(unittest.TestCase):
         overview["actions"] = []  # 调用方明确给了空清单，报告不得自行重算补齐
         text = format_daily_report(overview, [res], pnl, {"generated_at": "15:02"})
         self.assertIn("暂无可排序持仓", text)
+
+
+def accel_result(**changes):
+    res = result()
+    res.update({
+        "price": 100.0,
+        "price_change": 3.0,
+        "unified_volume_ratio": 1.8,
+        "price_position": {"location": "高位", "location_key": "HIGH", "range_high": 101.0},
+        "entry_structure": {"trend_assessment": {"change_5d_pct": 12.0}},
+    })
+    res.update(changes)
+    return res
+
+
+class AccelerationWatchTagTests(unittest.TestCase):
+    """研究观察标签只做展示，不放宽任何风险判断。"""
+
+    def test_near_high_acceleration_is_tagged(self):
+        self.assertIn("放量加速", acceleration_watch_tag(accel_result()) or "")
+
+    def test_stall_variant_does_not_claim_acceleration(self):
+        tag = acceleration_watch_tag(accel_result(price_change=0.5)) or ""
+        self.assertIn("高位放量分歧", tag)
+        self.assertNotIn("加速", tag)
+
+    def test_missing_run5_or_volume_returns_none(self):
+        self.assertIsNone(acceleration_watch_tag(accel_result(
+            entry_structure={"trend_assessment": {"change_5d_pct": 6.0}})))
+        self.assertIsNone(acceleration_watch_tag(accel_result(unified_volume_ratio=1.0)))
+
+    def test_none_unified_ratio_falls_back_to_volume_ratio(self):
+        res = accel_result(unified_volume_ratio=None, volume_ratio=1.8)
+        self.assertIn("放量加速", acceleration_watch_tag(res) or "")
+
+    def test_far_from_high_returns_none(self):
+        self.assertIsNone(acceleration_watch_tag(accel_result(price=90.0)))
+
+    def test_missing_range_high_returns_none(self):
+        self.assertIsNone(acceleration_watch_tag(result()))
+
+    def test_tag_is_display_only_not_risk_tag(self):
+        res = accel_result()
+        text = "\n".join(_format_one_position(res, {"today": 120, "pct": 1.2}))
+        self.assertIn("研究观察", text)
+        self.assertNotIn("风险 放量", text)
+
+    def test_report_footer_marks_tag_as_unverified(self):
+        results = [accel_result()]
+        positions = [{"code": "sh600118", "name": "中国卫星", "quantity": 1100, "cost": 88.38}]
+        quotes = {"sh600118": quote(price=100.0, prev_close=99.0)}
+        pnl = compute_pnl(positions, quotes)
+        text = format_daily_report(
+            build_overview(results, pnl, {}), results, pnl, {"generated_at": "15:02"}
+        )
+        self.assertIn("研究观察标签（放量加速/高位分歧）来自历史事件研究", text)
+        self.assertIn("未实盘验证，不参与评分与动作", text)
 
 
 if __name__ == "__main__":

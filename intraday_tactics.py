@@ -27,6 +27,8 @@ from market_environment import (
     MarketEnvironmentStatus,
     evaluate_market_environment,
 )
+from acceleration_policy import assess_intraday, breakout_note, t_sell_note
+from gap_fade_policy import evaluate_gap_fade, holding_message
 
 
 # ── 信号类型 ─────────────────────────────────────────────────────────────────
@@ -47,6 +49,7 @@ class IntradaySignalType(Enum):
     TREND_WEAK    = "趋势转弱观察"
     TRADE_WAIT    = "交易条件观察"
     NEXT_DAY_REVIEW = "T+1次日处置"
+    GAP_FADE      = "高开低走"
 
 
 # ── 信号 ─────────────────────────────────────────────────────────────────────
@@ -224,12 +227,16 @@ class IntradayTactics:
         # 等待类（权限/趋势阻断的观察事实）：条件稳定两轮再播报，与
         # 「非风险类信号默认2轮」的文档口径一致（此前落入底部立即触发分支）
         IntradaySignalType.TRADE_WAIT,
+        # 高开低走：两轮确认，避免开盘瞬时冲高被当成全天走势
+        IntradaySignalType.GAP_FADE,
     }
 
     # 风险提醒永远发送、不占共享预算；预算只挡机会类提示（做T / 站回 / 离场窗口等）。
     RISK_SIGNALS = {
         IntradaySignalType.BREAK_SUPPORT,
         IntradaySignalType.EXIT_RISK,
+        # 高开低走是风险提醒，不占机会类共享预算
+        IntradaySignalType.GAP_FADE,
     }
 
     # ── 内部：获取或初始化状态 ────────────────────────────────────────────
@@ -281,8 +288,12 @@ class IntradayTactics:
         leader_hold: bool = False,
         leader_note: str = "",
         daily_high_price: float | None = None,
+        prev_close: float | None = None,
+        open_price: float | None = None,
+        session_minutes: int | None = None,
         market_index_price: float | None = None,
         market_index_high_price: float | None = None,
+        market_index_low_price: float | None = None,
         industry_breadth: float | None = None,
         concept_breadth: float | None = None,
         recent_market_turnovers: list[float] | tuple[float, ...] | None = None,
@@ -292,6 +303,7 @@ class IntradayTactics:
         trade_permissions=None,
         trend=None,
         high_position=None,
+        pullback_anchor: dict | None = None,
     ) -> IntradaySignal | None:
         """判断当前行情是否触发信号（不关心跃迁/冷却）。
 
@@ -314,6 +326,31 @@ class IntradayTactics:
         holding = quantity > 0
         t_threshold = _atr_adjusted_t_threshold(limit_pct, atr_pct)
         pullback_band = _atr_adjusted_pullback_band(atr_pct)
+
+        # ── 分层回踩锚点（可选，docs/strategies/分层回踩与分批进场执行策略.md）──
+        # S 态：回踩参照锚上移（上行 M20/前高平台），触发带 ±max(锚带, ATR带)。
+        # W 态：不给回踩买入/接回信号。N 态/未传锚点：维持旧口径（20日低触发带）。
+        anchor_info = pullback_anchor if isinstance(pullback_anchor, dict) else {}
+        anchor_state = str(anchor_info.get('state') or '')
+        if anchor_state == 'W':
+            pullback_zone = None  # 弱势态：不提供回踩买入/接回锚点
+        elif anchor_state == 'S':
+            anchor_price = float(anchor_info.get('price') or 0)
+            anchor_band_pct = float(anchor_info.get('band_pct') or 0)
+            anchor_label = str(anchor_info.get('label') or '锚')
+            if anchor_price <= 0:
+                pullback_zone = None
+            else:
+                band = max(anchor_band_pct / 100, pullback_band)
+                pullback_zone = (
+                    anchor_price * (1 - band),
+                    anchor_price * (1 + band),
+                    f"{anchor_label}{anchor_price:.2f}",
+                )
+        elif support > 0:
+            pullback_zone = (support, support * (1 + pullback_band), f"支撑{support:.2f}")
+        else:
+            pullback_zone = None
         deep = is_deep_loss(cost, price, atr_pct)
         high_price = str(price_location or "").upper() == "HIGH"
         non_deep_known = floating_pnl_pct(cost, price) is not None and not deep
@@ -377,6 +414,12 @@ class IntradayTactics:
             and recent_above_ma20_5d is not None
             and recent_above_ma20_5d >= 3
             and (recent_volume_3d is None or recent_volume_3d >= 0.8)
+        )
+        acceleration = assess_intraday(
+            today_pct=change_pct,
+            run5_pct=recent_change_5d,
+            volume_ratio=volume_ratio,
+            high_position=high_position,
         )
         sector_supportive = sector_change_pct is not None and sector_change_pct >= STRONG_SECTOR_PCT
         strong_market = expanded and stock_near_high and sector_supportive and environment.strong
@@ -515,7 +558,28 @@ class IntradayTactics:
                 notification_body=notification_text,
             )
 
-        # 1c. 趋势转弱观察（有效跌破 M20，不等同于立即清仓）
+        # 1c. 高开低走 / 冲高回落（持仓）：优先于趋势观察与做T提醒。
+        # 旧做T分支要求“现价仍高于阈值涨幅”，一路跌回昨收下方时 rally=False，
+        # 恰恰在最该提醒的回落段静默；这里用开盘价/日高/现价独立判定。
+        gap_fade = evaluate_gap_fade(
+            open_price=open_price,
+            prev_close=prev_close,
+            high_price=daily_high_price,
+            price=price,
+            atr_pct=atr_pct,
+            session_minutes=session_minutes,
+            holding=True,
+        ) if holding else None
+        if gap_fade is not None:
+            gap_title, gap_body, gap_notification = holding_message(name, gap_fade)
+            return IntradaySignal(
+                signal_type=IntradaySignalType.GAP_FADE,
+                title=gap_title,
+                body=gap_body,
+                notification_body=gap_notification,
+            )
+
+        # 1d. 趋势转弱观察（有效跌破 M20，不等同于立即清仓）
         if holding and ma20_broken:
             if broken_support and reclaimed_support:
                 body = (
@@ -569,22 +633,23 @@ class IntradayTactics:
                     ),
                     notification_body=f"{label}｜仅观察，不追涨",
                 )
+            accel_note = breakout_note(acceleration)
             body = f"现价{price:.2f} 突破压力{resistance:.2f}，量比{volume_ratio:.1f}"
             if ma20_rising is False:
                 body += "；且 M20 仍在下行，突破可靠性不足"
+            if accel_note:
+                body += f"；{accel_note}"
             body += "。可继续持有观察，不追高"
+            notification_tail = (
+                "仅观察；加速末端" if accel_note
+                else "仅观察；M20下行" if ma20_rising is False
+                else "持有观察，不追高"
+            )
             return IntradaySignal(
                 signal_type=IntradaySignalType.BREAKOUT,
                 title=f"🔥 {name} 放量突破",
                 body=body,
-                notification_body=(
-                    f"压力{resistance:.2f}｜"
-                    + (
-                        "仅观察；M20下行"
-                        if ma20_rising is False
-                        else "持有观察，不追高"
-                    )
-                ),
+                notification_body=f"压力{resistance:.2f}｜{notification_tail}",
             )
 
         # 3. 冲高做T（乖离过大时也要提示）
@@ -646,6 +711,7 @@ class IntradayTactics:
                     ),
                     notification_body="量能待确认｜暂缓做T",
                 )
+            t_note = t_sell_note(acceleration)
             return IntradaySignal(
                 signal_type=IntradaySignalType.T_SELL,
                 title=f"📈 {name} 冲高做T",
@@ -658,9 +724,11 @@ class IntradayTactics:
                         and recent_above_ma20_5d is not None
                         else ""
                     )
+                    + (f"；{t_note}" if t_note else "")
                 ),
                 notification_body=(
-                    "做T候选｜分仓与净收益待复核；未成交不接回"
+                    ("加速末端｜" if t_note else "")
+                    + "做T候选｜分仓与净收益待复核；未成交不接回"
                 ),
                 t_rebuy_anchor=support,
                 t_trigger_pct=t_threshold,
@@ -670,9 +738,10 @@ class IntradayTactics:
         if (
             holding
             and change_pct <= -t_threshold
-            and support > 0
-            and support <= price <= support * (1 + pullback_band)
+            and pullback_zone is not None
+            and pullback_zone[0] <= price <= pullback_zone[1]
         ):
+            ref_text = pullback_zone[2]
             blocker = _opportunity_blocker(
                 trade_permissions, trend, high_position, "reentry"
             )
@@ -691,21 +760,22 @@ class IntradayTactics:
                 signal_type=IntradaySignalType.T_BUY,
                 title=f"📉 {name} 回踩接回",
                 body=(
-                    f"回踩支撑{support:.2f}附近，量比回落至{volume_ratio:.1f}，"
+                    f"回踩{ref_text}附近，量比回落至{volume_ratio:.1f}，"
                     "可考虑接回之前减出的仓位"
                     if volume_ratio is not None
-                    else f"回踩支撑{support:.2f}附近，可考虑接回之前减出的仓位"
+                    else f"回踩{ref_text}附近，可考虑接回之前减出的仓位"
                 ),
-                notification_body=f"支撑{support:.2f}｜接回之前减仓",
+                notification_body=f"{ref_text}｜接回之前减仓",
             )
 
         # 5. 回踩上行 M20（未持仓）：M20 下行或未止跌 → 不提示买入
         if (
             not holding
             and score >= 2
-            and support > 0
-            and support <= price <= support * (1 + pullback_band)
+            and pullback_zone is not None
+            and pullback_zone[0] <= price <= pullback_zone[1]
         ):
+            ref_text = pullback_zone[2]
             blocker = _opportunity_blocker(
                 trade_permissions, trend, high_position, "buy"
             )
@@ -727,7 +797,7 @@ class IntradayTactics:
             if ma20 is not None and ma20 > 0 and price < ma20 and change_pct <= 0:
                 return None  # 未止跌：不提示买入
             body = (
-                f"回踩支撑{support:.2f}附近，评分{score}分"
+                f"回踩{ref_text}附近，评分{score}分"
                 + ("，M20 上行" if ma20_rising else "")
                 + "，可等待止跌确认后分批观察"
             )
@@ -735,7 +805,7 @@ class IntradayTactics:
                 signal_type=IntradaySignalType.PULLBACK,
                 title=f"📍 {name} 回踩上行M20",
                 body=body,
-                notification_body=f"支撑{support:.2f}｜等止跌，分批观察",
+                notification_body=f"{ref_text}｜等止跌，分批观察",
             )
 
         return None
@@ -908,8 +978,12 @@ class IntradayTactics:
         leader_hold: bool = False,
         leader_note: str = "",
         daily_high_price: float | None = None,
+        prev_close: float | None = None,
+        open_price: float | None = None,
+        session_minutes: int | None = None,
         market_index_price: float | None = None,
         market_index_high_price: float | None = None,
+        market_index_low_price: float | None = None,
         industry_breadth: float | None = None,
         concept_breadth: float | None = None,
         recent_market_turnovers: list[float] | tuple[float, ...] | None = None,
@@ -919,6 +993,7 @@ class IntradayTactics:
         trade_permissions=None,
         trend=None,
         high_position=None,
+        pullback_anchor: dict | None = None,
     ) -> IntradaySignal | None:
         """评估信号并做跃迁 / 两轮确认 / 冷却 / 每日上限过滤。
 
@@ -962,8 +1037,12 @@ class IntradayTactics:
             leader_hold=leader_hold,
             leader_note=leader_note,
             daily_high_price=daily_high_price,
+            prev_close=prev_close,
+            open_price=open_price,
+            session_minutes=session_minutes,
             market_index_price=market_index_price,
             market_index_high_price=market_index_high_price,
+            market_index_low_price=market_index_low_price,
             industry_breadth=industry_breadth,
             concept_breadth=concept_breadth,
             recent_market_turnovers=recent_market_turnovers,
@@ -973,6 +1052,7 @@ class IntradayTactics:
             trade_permissions=trade_permissions,
             trend=trend,
             high_position=high_position,
+            pullback_anchor=pullback_anchor,
         )
         # 防御性兜底：未持仓只允许 PULLBACK（回踩上行 M20 买点）。
         # evaluate 已按文档在 BREAKOUT 等分支加了持仓门槛，这里保留以防新分支遗漏。

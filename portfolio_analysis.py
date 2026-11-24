@@ -229,6 +229,7 @@ def evaluate_position(position, technical, live_data, portfolio, fundamental_hea
         price_location=price_location,
         leader_hold=leader_hold,
         leader_note=leader_note,
+        pullback_anchor=technical.get("pullback_anchor"),
     )
 
     # ── 量价信号标签 ──
@@ -421,6 +422,7 @@ def evaluate_position(position, technical, live_data, portfolio, fundamental_hea
         "situation_notes": situation,
         "support": support,
         "resistance": resistance,
+        "pullback_anchor": technical.get("pullback_anchor"),
         "score": score,
         "volume_ratio": volume_ratio,
         "unified_volume_ratio": volume_ratio,

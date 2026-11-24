@@ -1,8 +1,31 @@
 # Changelog
 
 > 会话级完整归档（含根因、验证记录、经验教训，供后续改动作历史依据）：
-> `CHANGES_2026-10-26.md`、`CHANGES_2026-10-23.md`、`CHANGES_2026-10-22.md`、`CHANGES_2026-10-21.md`、`CHANGES_2026-10-20.md`、`CHANGES_2026-10-19.md`、`CHANGES_2026-10-15.md`、`CHANGES_2026-10-13.md`、
+> `CHANGES_2026-11-24.md`、`CHANGES_2026-11-23.md`、`CHANGES_2026-10-26.md`、`CHANGES_2026-10-23.md`、`CHANGES_2026-10-22.md`、`CHANGES_2026-10-21.md`、`CHANGES_2026-10-20.md`、`CHANGES_2026-10-19.md`、`CHANGES_2026-10-15.md`、`CHANGES_2026-10-13.md`、
 > `CHANGES_2026-10-12.md`、`CHANGES_2026-10-10.md`、`CHANGES_2026-10-09.md`、`CHANGES_2026-10-08.md`、`CHANGES_2026-09-30.md`、`CHANGES_2026-09-29.md`、`CHANGES_2026-09-28.md`
+
+## [2026-11-24] - 分层回踩锚点与追高劝阻（强势股回踩价修复）
+
+- **问题**：回踩/补仓建议统一锚「近 20 日最低」（`stock_analysis.py`），强势上涨股的锚点比现价低 20%+（海立股份案例：现价 15.07 / 参考支撑 11.04），等不到加仓位；真跌到那里趋势已坏，反而不该买。
+- **策略层**：新增 `pullback_anchor_policy.py`（纯函数）。锚点分层：S 强势态（M20 上行+现价站上 M20+近20日强于大盘）锚「上行 M20 / 前高平台」取较高者（±2.5%，复用 `PULLBACK_NEAR_PCT`）；N 震荡态维持 20 日低锚（现行口径）；W 弱势态（趋势转弱/大趋势向下/下跌反弹）不提供加仓锚点。深度失效线 = max(止损价, 20日低)，早失效偏保守，仅失效判定用。追高劝阻三触发（3日涨幅≥12%、乖离≥8%、放量大阳）降级买入建议为「等回踩锚点，不追」，已回踩到锚点带不劝阻；缺数据的触发项跳过不猜。
+- **接入**：`stock_analysis.py` 输出 `pullback_anchor`（`support` 字段不动，风险口径兼容）；`holding_opportunities.py::build_price_window` S 态窗口锚上移且 stop 提升为深度失效线（窗口/盘中判定/通知三处同一线），W 态拒绝，N 态/无锚数据完全走旧口径；`intraday_tactics.py` PULLBACK/T_BUY 触发带 S 态改锚±max(锚带,ATR带)、W 态不触发，未传锚点维持旧口径；`technical_assessment.py` 回踩文案改用分层锚点并接入追高劝阻；`portfolio_daily_report.py` 逐股明细新增锚点行（回踩买点区间/失效/20日低参考/退化标注）。
+- **未实现**：批次进度跨日状态机（仅文案「第1/2批」提示）、分歧日次日确认（维持软提示不接线，2026-10-26 环境门控决定）。
+- **验证**：`tests/test_pullback_anchor_policy.py` 新增 27 项；`tests/` 全量 1957 项通过（1 项跳过），根目录 `test_intraday_tactics` 68 项通过；未启动应用、未触发真实通知。S 态判定与劝阻阈值的实际效果待实盘观察（阈值为经验值，未经回测）。
+
+## [2026-11-23] - 盘中大盘资金 × 个股资金四象限建议
+
+- **数据层**：`capital_flow.py` 抽出共用东财分钟资金流解析器，新增 `fetch_market_flow_snapshot`（`secid=1.000001` + `secid2=0.399001`，沪深两市口径，可注入 requester）；大盘快照只落一个 `market` 聚合到 `_capital_flow_cache.json`，不存全市场逐股。
+- **策略层**：新增 `market_flow_advice.py`。大盘 tone 要求日净占比与近 15 分钟同向（±1.0% 阈值，未经回测）；个股 tone 复用 `assess_fund_flow`。四象限只在两个角改变动作：`both_outflow` 把可执行买入降级观察，`both_inflow` 把 `T_SELL` 暂缓为资金语义的 `T_HOLD_CAUTION`；风险信号永不抑制，且不新增 danger 路径。
+- **接入**：`_refresh_capital_flow` 拉取大盘快照（失败隔离，不触发 120 秒退避）；`_flow_context_for` 用 `FundFlowWindowTracker.observe` 的返回值构建近 5/15 分钟窗口；`_check_intraday_signals` 附加资金结论；新增 `_check_holding_flow_advice` 低频切换通知（30 分钟冷却、同股 2 次/日、全局 6 次/日、多股合并）。
+- **通知**：`_notify` 新增 `context_note`（只在最终文本追加，不改同日计划字段）；`FLOW_ADVICE_OBSERVATION` 早返回，避免观察通知被 `last_observation_signature` 吞掉。
+- **展示**：持仓日报新增「大盘资金」一行；`market_evidence` 的个股/板块资金判定不变。
+- **验证**：`tests/` 全量 1873 项通过（1 项跳过），根目录 `test_intraday_tactics` 66 项通过；新增 3 个、扩展 4 个测试文件；未启动应用、未发送真实通知。东财分钟接口探测在当前环境被连接重置，真实覆盖范围待首次实盘确认（代码已按失败返回 `None`）。
+
+## [2026-11-23] - 下探回升降为观察级
+
+- **通知级别**：`_check_dip_rebound` 原先在放量确认（`alert.vibrate=True`）时按 `danger` 送达，会弹【危险提醒】模态框、持续跳 Dock 并穿透专注模式。深跌回升只是超跌反弹观察，现统一按 `info`（观察提醒）送达；放量强弱只保留在标题/文案里，不再升级打断级别。
+- **验证**：`tests.test_dip_rebound`（新增送达级别回归）、`tests.test_intraday_notification`、`tests.test_notify_urgency`、`tests.test_alert_dialog`、`tests.test_all_intraday_action_surfaces`、`tests.test_intraday_strategy_optimizations` 共 87 项通过；菜单三项 37 项通过（1 项跳过）；未启动应用、未发送真实通知。
+- **菜单改名**：一级下拉菜单「👀 监控」改为「👀 监控.龙空龙」（初始化、菜单重建、替代窗口分区标题三处同步），`tests.test_menu_bar_integration` 断言同步更新。
 
 ## [2026-11-20] - 第二轮模块审查（基本面/市场/资金流/新闻/交易计算）
 

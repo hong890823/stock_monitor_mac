@@ -185,6 +185,8 @@ class Alert:
     code: str
     title: str
     body: str
+    # 放量确认标记（强信号，无趋势/抛压风险）。只用于区分文案强弱，
+    # 送达级别始终是观察级 info，不升级为危险提醒。
     vibrate: bool
     stock: bool
     stage: int = 2  # 1=反弹观察, 2=深跌回升确认, 3=反弹回落；默认 2 保持旧调用兼容

@@ -26,6 +26,9 @@ stock / start_menubar.sh
 - 日报计算入口包括 `portfolio_daily_report.py::compute_pnl`、`compute_account_pnl`、`decide_report_mode`。缓存指纹看 `portfolio_fingerprint`；不要改文本报告来代替修正数据或计算。
 - 2026-11-19 补充：缺行情或账本不完整时 `decide_report_mode` 只能出盘中版，不得锁定收盘定稿；账户“组合涨跌幅”的分子含当日买入盈亏时分母必须计入买入成本；观察股（数量 0）不进入持仓风险/技术面统计；定稿指纹还包含当日成交、费用与资金配置。
 - 2026-11-20 补充：市场总成交额只汇总行情日期为今天的指数；个股资金流快照需带 `turnover_yi` 才参与 3 日窗口可靠性判定；菜单标题优先原地 `setTitle_`，不再每轮替换原生菜单项。
+- 2026-11-23 补充：盘中新增「大盘资金 × 个股资金」四象限建议。大盘聚合快照写入 `_capital_flow_cache.json::market`（只此一条，不存全市场逐股）；近 5/15 分钟窗口必须用 `FundFlowWindowTracker.observe` 的返回值（`context()` 不保留当日净占比）；四象限只对既有信号做降级/暂缓/文案，风险信号优先。低频切换通知状态在 `_flow_advice_state.json`，`history.kind="FLOW_ADVICE_OBSERVATION"` 走 `_notify` 早返回，不写同日计划。
+- 2026-11-24 补充：指数与持仓的高开低走统一走 `gap_fade_policy.py`（打开盘价/昨收/日高/现价，不用“当前涨幅阈值”代替回落事实）。指数由 `market_alert.py::MarketAlertEngine` 每只每日一次；持仓由 `intraday_tactics.py::IntradayTactics.evaluate` 产生 `高开低走` 风险提醒，文案包含“评估做T或减仓”，但 `_intraday_policy_intent` 固定返回 `hold`，不生成股数、不进入净收益门控。`evaluate/check_signal` 必须接受调用方 `market_context` 的全部键（含 `market_index_low_price`）；11-23 09:36 起该签名缺失导致整轮盘中信号被跳过，新增参数时需同步两端签名。
+- 2026-11-24 补充：回踩/补仓参考位分层（`pullback_anchor_policy.py`）。`stock_analysis.py` 结果带 `pullback_anchor`（S 强势锚上行 M20/前高平台、N 震荡锚 20 日低、W 弱势无锚）；**`support` 仍是 20 日最低，风险/破位口径不变**。S 态补仓窗口（`holding_opportunities.py::build_price_window`）与盘中回踩触发带（`intraday_tactics.py` PULLBACK/T_BUY）改锚，W 态不给回踩买入/接回；深度失效线 max(止损价, 20日低) 在窗口/盘中判定/通知三处共用同一线。规则详见 [分层回踩与分批进场执行策略](strategies/分层回踩与分批进场执行策略.md)。
 
 ## 持仓设置、账本和分仓
 
@@ -131,6 +134,8 @@ maybe_refresh_indicators（指标 / 513 / 趋势筛选）
 - 首板日期来自有日期的涨停池快照，不以日线复核日替代；观察天数使用指数完整日线日期加当日新鲜报价，不借用会扣除市场门控日期的候选观察天数。旧候选缺少可信首板日期时不猜测；窗口内缺失工作日日线时暂停，不把缺口默认为节假日。当前未接入官方休市日历，因此跨未核实休市缺口的窗口也保守暂停。
 - `ObservationPool.candidate_alerts_allowed` 在同一观察池锁下为两类候选提醒共享开关及预算；已交付回执保存到 `screen_observation_state.json`。首板低点计时仅在内存，不跨重启、午休、行情断更续算。拿到观察池锁后重新读取时钟检查报价与提醒时段。发送后保存失败时保留内存去重并记录错误，后续检测通过 `flush_first_board_receipts` 独立重试落盘而不重发；重试成功前崩溃的去重无法保证，不能声称跨系统事务投递。
 
+2026-11-24 补充：日线 `ObservationPool._assess` 与盘中 `ObservationEntryTracker.evaluate` 在原有入场/时机门控之后调用 `acceleration_policy.entry_blocker`，加速末端只暂缓晋级与买点确认（不淘汰候选）；`LEADER`、`LIMIT_UP_CONTINUATION` 与 `PULLBACK_M20` 回踩确认豁免。`ENTRY_BLOCK_ENABLED=False` 只关闭这一层，不影响日报 `watch_label` 与 `intraday_tactics` 的文案证据。
+
 ## 文件职责与读取顺序
 
 下列均为仓库根目录下的本地运行时路径，可能尚不存在；不要为补齐导航而创建、重置或提交。这里列文件职责，不记录个人持仓数值。`.gitignore` 不覆盖已跟踪文件，也不保证每种个人文件均已忽略，操作前核对实际状态。
@@ -150,7 +155,7 @@ maybe_refresh_indicators（指标 / 513 / 趋势筛选）
 | `entry_review.sqlite3`、`entry_review_config.json`、`_entry_review.txt` | 买点事件与模拟复盘；`EntryReviewService` | 不是真实成交/账户收益 |
 | `sector_leaders.json`、`holding_sectors.json` | 龙头及持仓板块手动配置；`sector_leaders.py` | 保护用户选择 |
 | `_sector_map.json`、`_sector_tech_cache.json`、`sector_strength_history.json` | 板块映射、技术缓存与强弱历史 | 检查来源、日期和覆盖范围 |
-| `_capital_flow_cache.json`、`_turnover_tracker.json`、`_market_cycle_state.json` | 资金/成交额/阶段数据与状态 | 平台口径及数据缺口不能忽略 |
+| `_capital_flow_cache.json`、`_turnover_tracker.json`、`_market_cycle_state.json`、`_flow_advice_state.json` | 资金/成交额/阶段数据；资金建议切换状态 | 平台口径及数据缺口不能忽略；资金状态只做通知冷却，不替代建议账本 |
 | `today_headlines.json`、`_today_headlines.txt` | 要闻状态与报告 | 新闻匹配不等于已确认交易信号 |
 | `ai_config.json`、`ai_config.example.json` | 私有AI设置与公开示例；`ai_analysis.py` | 不输出密钥；配置格式优先看示例 |
 | `_market_summary.txt`、`_technical_analysis.txt`、`_ai_analysis.txt`、`_trade_log.txt` | 各功能生成报告 | 可能过期，勿全文无差别加载 |

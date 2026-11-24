@@ -16,9 +16,22 @@ from capital_flow import (
     normalize_flow_frame,
     parse_amount_yi,
     parse_ratio_pct,
+    fetch_market_flow_snapshot,
     fetch_sector_flow,
+    fetch_stock_flow_snapshot,
     flow_confirmation_state,
 )
+
+
+class _FakeResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self.payload
 
 
 class CapitalFlowParsingTests(unittest.TestCase):
@@ -245,6 +258,64 @@ class CapitalFlowConfirmationTests(unittest.TestCase):
                 stock_confirmed=True, sector_confirmed=True,
             ),
         )
+
+
+class MarketFlowFetcherTests(unittest.TestCase):
+    def _payload(self, row="2026-11-23 10:30,120000000,0,0,20000000,100000000,1.5"):
+        return {"data": {"klines": [row]}}
+
+    def test_market_snapshot_uses_both_indices_and_normalizes_units(self):
+        calls = []
+
+        def requester(url, params=None, timeout=None):
+            calls.append((url, params, timeout))
+            return _FakeResponse(self._payload())
+
+        snapshot = fetch_market_flow_snapshot(
+            requester=requester, turnover_yi=20000,
+        )
+
+        self.assertIsNotNone(snapshot)
+        self.assertEqual("market", snapshot.key)
+        self.assertEqual("全市场", snapshot.name)
+        self.assertEqual("market", snapshot.kind)
+        self.assertEqual("沪深两市大盘", snapshot.scope)
+        self.assertEqual("2026-11-23", snapshot.quote_date)
+        self.assertEqual(1.2, snapshot.net_yi)
+        self.assertEqual(1.5, snapshot.net_ratio_pct)
+        self.assertEqual(20000, snapshot.turnover_yi)
+        self.assertEqual("1.000001", calls[0][1]["secid"])
+        self.assertEqual("0.399001", calls[0][1]["secid2"])
+        self.assertEqual("1", calls[0][1]["klt"])
+
+    def test_market_snapshot_derives_ratio_when_interface_omits_it(self):
+        row = "2026-11-23 10:30,120000000,0,0,20000000,100000000,--"
+        snapshot = fetch_market_flow_snapshot(
+            requester=lambda *a, **k: _FakeResponse(self._payload(row)),
+            turnover_yi=20000,
+        )
+        self.assertIsNotNone(snapshot)
+        self.assertAlmostEqual(0.006, snapshot.net_ratio_pct, places=6)
+
+    def test_market_snapshot_returns_none_for_empty_malformed_or_error(self):
+        self.assertIsNone(fetch_market_flow_snapshot(
+            requester=lambda *a, **k: _FakeResponse({"data": {"klines": []}}),
+        ))
+        self.assertIsNone(fetch_market_flow_snapshot(
+            requester=lambda *a, **k: _FakeResponse({"data": {"klines": ["x,y"]}}),
+        ))
+        self.assertIsNone(fetch_market_flow_snapshot(
+            requester=lambda *a, **k: (_ for _ in ()).throw(OSError("down")),
+        ))
+
+    def test_stock_snapshot_still_parses_after_shared_parser_refactor(self):
+        snapshot = fetch_stock_flow_snapshot(
+            "sh600519",
+            requester=lambda *a, **k: _FakeResponse(self._payload()),
+        )
+        self.assertIsNotNone(snapshot)
+        self.assertEqual("sh600519", snapshot.key)
+        self.assertEqual("stock", snapshot.kind)
 
 
 if __name__ == "__main__":

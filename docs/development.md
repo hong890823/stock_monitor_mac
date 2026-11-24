@@ -43,6 +43,8 @@ rg -n 'reconcile_position|sale_estimate' daily_advice.py tests/test_daily_advice
 | 持仓报告与菜单 | `python3 -m unittest tests.test_portfolio_analysis tests.test_portfolio_priority_policy tests.test_portfolio_daily_report tests.test_daily_report_menu -q` |
 | 加仓评估、逐股原因与组合暂停 | `python3 -m unittest tests.test_addition_diagnostics tests.test_portfolio_addition tests.test_portfolio_addition_report tests.test_portfolio_addition_integration -q` |
 | 重点持仓、盘中补仓与ETF承接 | `python3 -m unittest tests.test_portfolio_focus tests.test_holding_permission_context tests.test_holding_opportunities tests.test_portfolio_opportunity_service tests.test_etf_support_monitor tests.test_daily_advice -q` |
+| 分层回踩锚点与追高劝阻 | `python3 -m unittest tests.test_pullback_anchor_policy tests.test_holding_opportunities tests.test_technical_assessment_policy tests.test_analyze_history_integration -q` |
+| 盘中大盘资金 × 个股资金建议 | `python3 -m unittest tests.test_market_flow_advice tests.test_flow_advice_gate tests.test_holding_flow_advice tests.test_capital_flow tests.test_capital_flow_integration -q` |
 | 候选状态与可见列表 | `python3 -m unittest tests.test_candidate_state_policy tests.test_candidate_ranking_policy tests.test_observation_pool_v3 tests.test_selection_menu tests.test_observation_ui_integration -q` |
 | 选股防追高、首板观察与独立刷新 | `/usr/bin/python3 -B -m unittest tests.test_selection_entry_timing tests.test_first_board_reclaim tests.test_selection_timing_integration -q` |
 | 程序AI问答与文档检索 | `python3 -m unittest tests.test_ai_analysis -q` |
@@ -57,6 +59,8 @@ git diff --check
 ```
 
 `discover -s tests` **不包含**根目录的 `test_intraday_tactics.py`。根目录 `test_notification.py` 是可发真实系统通知的手工脚本，不应不加区分地运行所有 `test*.py`。回测脚本可能联网、耗时或写报告，不代替单测。
+
+其中 `backtest_retail_reversal.py` 与 `backtest_retail_reversal_sensitivity.py` 只读 `_backtest_bars_cache.json`，不联网、不改业务 gate；建议用 `--out /tmp/...` 避免往仓库写运行时结果。
 
 ## 已知诊断线索，而不是免检清单
 

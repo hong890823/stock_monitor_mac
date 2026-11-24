@@ -30,6 +30,7 @@ import re
 from datetime import datetime, time
 from typing import Any, Dict, List, Optional
 
+from acceleration_policy import assess_from_result, watch_label
 from capital_intent import format_intent as format_capital_intent
 from capital_intent import infer as infer_capital_intent
 from deep_loss_policy import (
@@ -47,6 +48,7 @@ from market_evidence import (
     summarize_t_filter_outcomes,
 )
 from strong_continuation_policy import format_strong_risk
+from pullback_anchor_policy import format_anchor_line
 from portfolio_analysis import highest_priority_action
 from portfolio_priority import decision_for_result, sort_key, summary_for_results
 
@@ -73,7 +75,6 @@ RS_WEAK_PP = -2.0
 PRIORITY_NO_RISK_ORDER = 4
 
 SIGNAL_TREND_WEAK = "趋势转弱观察"
-
 
 def format_t_filter_events(events) -> str:
     """格式化被强势环境暂缓的做T机会，并显示后续价格结果。"""
@@ -139,6 +140,16 @@ def _safe_float(value, default=0.0):
 def _positive_float(value) -> Optional[float]:
     number = _safe_float(value, default=None)
     return number if number is not None and math.isfinite(number) and number > 0 else None
+
+
+def acceleration_watch_tag(result) -> Optional[str]:
+    """价近 60 日高位且近 5 日放量加速/滞涨时的研究观察标签。
+
+    口径来自新闻/回测文档「主力跟随与散户反向分层」：5 日涨幅 ≥10%、量比 ≥1.3、
+    现价 ≥60 日区间高点 ×97%。事件研究显示加速组 5 日跑输，但**未经实盘验证**，
+    所以这里只做展示，不参与评分、排序、动作、通知或任何 gate。
+    """
+    return watch_label(assess_from_result(result))
 
 
 def _fmt_amount(value) -> str:
@@ -1096,6 +1107,7 @@ def build_overview(results, pnl, market) -> Dict[str, Any]:
         "vs_own_sector": vs_own_sector,
         "market_timing": (market or {}).get("market_timing") or "",
         "capital_flow": (market or {}).get("capital_flow") or "",
+        "market_flow": (market or {}).get("market_flow") or "",
         "t_filter_events": (market or {}).get("t_filter_events") or [],
         "evidence_cards": build_evidence_cards(market_evidence),
         "decision_review": build_decision_review(market_evidence, {
@@ -1456,6 +1468,17 @@ def _compact_capital_flow(text: Any) -> str:
     return "；".join(parts)
 
 
+def _compact_market_flow(text: Any) -> str:
+    parts = []
+    for line in str(text or "").splitlines():
+        for raw in re.split(r"[；;]", line):
+            part = raw.strip()
+            if not part or part.startswith("口径："):
+                continue
+            parts.append(part)
+    return "；".join(parts)
+
+
 def _short_action(reason: Any) -> str:
     text = str(reason or "").strip()
     if text.startswith("行情或技术数据缺失/日期不一致"):
@@ -1534,6 +1557,10 @@ def format_market_context_section(overview) -> List[str]:
     capital_flow = _compact_capital_flow(overview.get("capital_flow"))
     if capital_flow:
         parts.append(("资金", capital_flow))
+
+    market_flow = _compact_market_flow(overview.get("market_flow"))
+    if market_flow:
+        parts.append(("大盘资金", market_flow))
 
     review = overview.get("decision_review") or {}
     review_bits = []
@@ -1938,6 +1965,7 @@ def format_daily_report(
         "今日榜括号份额=占当日持仓盈亏绝对额合计；浮亏榜括号为相对成本浮亏幅度。",
         "排序口径：portfolio-priority-v1｜风险类别→严重程度→数据确认→持仓市值降序→代码。",
         "主力意图是量价行为推断，不是真实机构账户交易；不独立构成买卖信号。",
+        "研究观察标签（放量加速/高位分歧）来自历史事件研究，未实盘验证，不参与评分与动作。",
         "除权日当日盈亏含除权影响。⚠️ 市场有风险，投资需谨慎，不构成投资建议。",
     ])
     return "\n".join(lines)
@@ -2014,6 +2042,9 @@ def _format_one_position(
         context.append("日线就绪（非交易执行）")
     if blockers and tuple(blockers) != tuple(common_blockers):
         context.append("差异限制：" + "；".join(blockers))
+    watch_tag = acceleration_watch_tag(result)
+    if watch_tag:
+        context.append(watch_tag)
     out.append("｜".join(context))
 
     state_parts = [
@@ -2028,6 +2059,9 @@ def _format_one_position(
     else:
         state_parts.append("支撑 —")
     state_parts.append(f"压力 {resistance:.2f}" if resistance > 0 else "压力 —")
+    anchor_line = format_anchor_line(result.get("pullback_anchor"))
+    if anchor_line:
+        state_parts.append(anchor_line)
 
     tags = []
     age = result.get("data_age_days")

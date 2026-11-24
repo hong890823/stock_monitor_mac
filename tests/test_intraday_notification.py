@@ -33,6 +33,37 @@ class IntradayNotificationTests(unittest.TestCase):
         self.assertFalse(sent)
         subject._notify_via_usernotifications.assert_not_called()
 
+    def test_context_note_is_appended_to_delivered_body(self):
+        subject = object.__new__(StockMenuBar)
+        subject._daily_advice_store = None
+        subject._deliver_notification = Mock(return_value=True)
+
+        sent = subject._notify(
+            "盘中信号", "现价 30.00", "破位待确认",
+            context_note="｜大盘资金流出",
+        )
+
+        self.assertTrue(sent)
+        kwargs = subject._deliver_notification.call_args.kwargs
+        self.assertEqual("破位待确认\n｜大盘资金流出", kwargs["body"])
+
+    def test_flow_advice_observation_bypasses_daily_advice_store(self):
+        subject = object.__new__(StockMenuBar)
+        subject._daily_advice_store = Mock()
+        subject._is_market_open = Mock(return_value=True)
+        subject.portfolio = {"positions": []}
+        subject._deliver_notification = Mock(return_value=True)
+
+        sent = subject._notify(
+            "💧 资金环境观察", "现价 30.00", "大盘与个股同步流出",
+            level="info",
+            history={"kind": "FLOW_ADVICE_OBSERVATION", "code": "sh600519"},
+        )
+
+        self.assertTrue(sent)
+        subject._daily_advice_store.prepare.assert_not_called()
+        subject._deliver_notification.assert_called_once()
+
     def test_shallow_break_notification_is_one_clear_action(self):
         signal = IntradayTactics().evaluate(
             code="sh600522",

@@ -8,6 +8,7 @@ import math
 from typing import Any, Dict, Optional
 
 from multi_timeframe_trend import PeriodTrend
+from pullback_anchor_policy import chase_blocker
 
 
 TREND_LABELS = {
@@ -367,6 +368,20 @@ class TechnicalAssessmentPolicy:
         resistance = _number(technical.get("resistance"))
         ma20 = _price(technical.get("ma20"))
         ma60 = _price(technical.get("ma60"))
+        # 回踩参考用分层锚点（S 强势锚上行 M20/前高，N 震荡锚 20 日低）；
+        # 「跌破支撑」的风险路径继续用 support（20 日最低），风险口径不漂移。
+        anchor = technical.get("pullback_anchor") or {}
+        anchor_price = _number(anchor.get("price"))
+        anchor_ready = anchor_price is not None and anchor_price > 0
+        ref_price = anchor_price if anchor_ready else support
+        ref_label = str(anchor.get("label") or "锚") if anchor_ready else "支撑"
+        if anchor_ready:
+            band_pct = _number(anchor.get("band_pct")) or 0.0
+            ref_range = (
+                f"{ref_price * (1 - band_pct / 100):.2f}~{ref_price * (1 + band_pct / 100):.2f}"
+            )
+        else:
+            ref_range = _price(ref_price)
         entry = technical.get("entry_structure") or {}
         trend = entry.get("trend_assessment") or {}
         short_trend = str(technical.get("short_trend") or trend.get("short_trend") or "").upper()
@@ -394,13 +409,27 @@ class TechnicalAssessmentPolicy:
                 f"暂不补仓：{trend_text}仍偏弱；短线关键均线看 MA20（{ma20}），"
                 f"趋势参考 MA60（{ma60}），等待重新站稳。"
             )
-        near_support = support is not None and support > 0 and price is not None and price <= support * 1.02
+        near_support = ref_price is not None and ref_price > 0 and price is not None and price <= ref_price * 1.02
         near_resistance = resistance is not None and resistance > 0 and price is not None and price >= resistance * 0.98
+        # 追高劝阻：只降级买入类建议（等回踩锚点，不追），不作用于风险/卖出/持有观察路径
+        chase = chase_blocker(
+            change_3d_pct=_number((entry.get("recent_trend") or {}).get("change_3d_pct")),
+            bias_pct=_number(entry.get("bias_pct")),
+            change_pct=_number(technical.get("price_change")),
+            volume_ratio=_number(technical.get("volume_ratio") or technical.get("unified_volume_ratio")),
+        )
         if hot_risk:
-            return f"等待回踩确认：{trend_text}存在过热或高位风险，不追高；回踩不破支撑再评估。"
+            return f"等待回踩确认：{trend_text}存在过热或高位风险，不追高；回踩不破{ref_label}再评估。"
         if support is not None and resistance is not None and resistance > support and price is not None and support < price < resistance:
-            return f"持有观察：现价 {_price(price)} 仍在压力 {_price(resistance)} 与支撑 {_price(support)} 之间，不追高。"
+            return (
+                f"持有观察：现价 {_price(price)} 仍在压力 {_price(resistance)} "
+                f"与{ref_label} {ref_range} 之间，不追高。"
+            )
         if score >= 70:
+            # 追高劝阻只拦「不在锚点还追价」；已回踩到锚点带的建议照常给
+            #（回踩给的是位置，不是劝阻对象）。
+            if chase and not near_support:
+                return f"等回踩锚点，不追：{chase}；回踩买点 {ref_range}（{ref_label}）企稳再评估。"
             state = str(entry.get("state") or entry.get("type") or "").upper()
             has_structure = state not in {"", "NONE", "NO_STRUCTURE", "暂未形成有效入场结构"}
             confirmed = bool(entry.get("confirmed", has_structure and not entry.get("blockers")))
@@ -412,7 +441,10 @@ class TechnicalAssessmentPolicy:
             if near_resistance:
                 return f"等待突破确认：现价接近压力 {_price(resistance)}，站稳后再评估，不直接追入。"
             if near_support:
-                return f"可小仓观察：现价接近支撑 {_price(support)}，等回踩企稳和量能配合后再分批。"
+                return (
+                    f"可小仓观察：现价接近回踩买点 {ref_range}（{ref_label}），"
+                    "等回踩企稳和量能配合后再分批。"
+                )
             return f"可关注分批参与：{trend_text}和量价基本配合，先以小仓观察为主。"
         return (
             f"持有观察：{trend_text}与量价尚未形成高置信度入场条件；"

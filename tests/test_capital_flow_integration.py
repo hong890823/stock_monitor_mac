@@ -13,6 +13,7 @@ from unittest import mock
 import pandas as pd
 
 from capital_flow import CapitalFlowSnapshot, FlowCache, FlowDirectionTracker
+from intraday_fund_flow import FundFlowWindowTracker
 from stock_menubar import StockMenuBar
 
 
@@ -46,6 +47,11 @@ class CapitalFlowIntegrationTests(unittest.TestCase):
         app._capital_flow_cache = FlowCache(max_age_seconds=150)
         app._capital_flow_stock_tracker = FlowDirectionTracker(required_count=2)
         app._capital_flow_sector_tracker = FlowDirectionTracker(required_count=2)
+        app._flow_advice_window_tracker = FundFlowWindowTracker()
+        app._flow_advice_lock = threading.Lock()
+        app._flow_advice_tracker = None
+        app._flow_advice_state_error = False
+        app.stock_data = {}
         app.log_dir = tempfile.gettempdir()
         app._capital_flow_file = ""
         app.log = mock.Mock()
@@ -246,6 +252,78 @@ class CapitalFlowIntegrationTests(unittest.TestCase):
         self.assertEqual("breakout_confirmed", state)
         self.assertIn("平台口径主力净流入", note)
         self.assertIsNone(level)
+
+
+class MarketFlowIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.test = CapitalFlowIntegrationTests()
+        self.app = self.test.app()
+
+    def _market(self, net, as_of, ratio=1.2, turnover=20000):
+        return replace(
+            snapshot("market", net, kind="market", as_of=as_of),
+            name="全市场", scope="沪深两市大盘",
+            net_ratio_pct=ratio, turnover_yi=turnover,
+        )
+
+    def test_refresh_writes_single_market_snapshot(self):
+        app = self.app
+        now = datetime.now().replace(microsecond=0)
+        market = self._market(100.0, now)
+        stock = snapshot("sh600519", 1.5, as_of=now)
+        app._capital_flow_file = tempfile.mktemp(
+            dir=app.log_dir, prefix="capital-flow-test-", suffix=".json"
+        )
+        try:
+            with mock.patch("stock_menubar.fetch_market_flow_snapshot", return_value=market), \
+                    mock.patch("stock_menubar.fetch_stock_flow_snapshot", return_value=stock), \
+                    mock.patch("stock_menubar.fetch_sector_flow", return_value={}):
+                app._refresh_capital_flow(["sh600519"], [], now_monotonic=100)
+            self.assertIs(app._capital_flow_cache.get_any("market"), market)
+            with open(app._capital_flow_file, encoding="utf-8") as handle:
+                payload = json.load(handle)
+            self.assertEqual("market", payload["market"]["key"])
+            self.assertNotIn("全市场逐股", json.dumps(payload, ensure_ascii=False))
+        finally:
+            try:
+                import os
+                os.unlink(app._capital_flow_file)
+            except OSError:
+                pass
+
+    def test_market_failure_does_not_back_off_or_block_stock_flow(self):
+        app = self.app
+        now = datetime.now().replace(microsecond=0)
+        stock = snapshot("sh600519", 1.5, as_of=now)
+        with mock.patch("stock_menubar.fetch_market_flow_snapshot", side_effect=OSError("down")), \
+                mock.patch("stock_menubar.fetch_stock_flow_snapshot", return_value=stock), \
+                mock.patch("stock_menubar.fetch_sector_flow", return_value={}):
+            app._refresh_capital_flow(["sh600519"], [], now_monotonic=100)
+
+        self.assertIs(app._capital_flow_cache.get_any("sh600519"), stock)
+        self.assertEqual(0, app._capital_flow_next_refresh_monotonic)
+        self.assertIsNone(app._capital_flow_last_error)
+
+    def test_flow_context_keeps_day_ratio_and_builds_recent_window(self):
+        app = self.app
+        base = datetime(2026, 11, 23, 10, 0)
+        app._capital_flow_cache.put(self._market(100.0, base))
+        first = app._flow_context_for("market", now=base)
+        self.assertEqual(1.2, first.day_main_net_ratio_pct)
+        self.assertIsNone(first.recent15_main_net_yi)
+
+        later = base + timedelta(minutes=15)
+        app._capital_flow_cache.put(self._market(120.0, later, ratio=1.4, turnover=20100))
+        second = app._flow_context_for("market", now=later)
+        self.assertEqual(1.4, second.day_main_net_ratio_pct)
+        self.assertAlmostEqual(20.0, second.recent15_main_net_yi)
+
+    def test_flow_advice_unavailable_without_windows(self):
+        advice = self.app._flow_advice_for(
+            "sh600519", "回踩支撑", now=datetime(2026, 11, 23, 10, 0)
+        )
+        self.assertEqual("unavailable", advice.quadrant)
+        self.assertFalse(advice.suppress_buy)
 
 
 if __name__ == "__main__":

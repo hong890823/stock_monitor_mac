@@ -245,6 +245,34 @@ class TestTSell(unittest.TestCase):
         self.assertIn("股数待分仓", signal.body)
         self.assertIn("不直接执行", signal.body)
 
+    def test_acceleration_adds_t_sell_evidence_without_new_signal(self):
+        kwargs = dict(
+            self.kwargs, volume_ratio=1.6,
+            high_position={"state": "高位派发风险"},
+            recent_trend={"change_5d_pct": 15.0, "up_days_5d": 4,
+                          "closes_above_ma20_5d": 4, "volume_3d_vs_20d": 1.0},
+        )
+        tactics = IntradayTactics()
+        self.assertIsNone(tactics.check_signal(**kwargs))
+        signal = tactics.check_signal(**kwargs)
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal.signal_type, IntradaySignalType.T_SELL)
+        self.assertIn("优先了结", signal.body)
+        self.assertIn("加速末端", signal.notification_body)
+
+    def test_missing_high_position_keeps_old_t_sell_copy(self):
+        kwargs = dict(
+            self.kwargs, volume_ratio=1.6,
+            recent_trend={"change_5d_pct": 15.0, "up_days_5d": 4,
+                          "closes_above_ma20_5d": 4, "volume_3d_vs_20d": 1.0},
+        )
+        tactics = IntradayTactics()
+        self.assertIsNone(tactics.check_signal(**kwargs))
+        signal = tactics.check_signal(**kwargs)
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal.signal_type, IntradaySignalType.T_SELL)
+        self.assertNotIn("加速末端", signal.notification_body)
+
     def test_no_t_sell_without_holding(self):
         """未持仓时不触发做T"""
         self.kwargs["quantity"] = 0

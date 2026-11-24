@@ -530,3 +530,48 @@ class TestStatePersistence(unittest.TestCase):
         self.assertIsNone(alert)   # 首个采样即低点，只建状态
         alert = step(restored, stock(-1.0, timestamp=100.0), day="2026-10-23")
         self.assertIsNotNone(alert)
+
+
+class TestDeliveryLevel(unittest.TestCase):
+    """深跌回升是观察信号，送达级别必须是 info，不能升成危险提醒（2026-11-23）。"""
+
+    def test_strong_rebound_is_delivered_as_info(self):
+        from unittest.mock import Mock
+
+        from dip_rebound import Alert
+        from stock_menubar import StockMenuBar
+
+        class FakeEngine:
+            def __init__(self, alerts):
+                self._alerts = alerts
+
+            def update(self, samples, day):
+                return list(self._alerts)
+
+        app = object.__new__(StockMenuBar)
+        app.log = Mock()
+        app._notify = Mock(return_value=True)
+        app.market_alert_indices = ["sh000001"]
+        app.portfolio = {"positions": []}
+        app._last_portfolio_results = []
+        app.stock_data = {
+            "sh000001": {
+                "name": "上证指数", "price": 4000.0, "change_pct": -1.0,
+                "turnover": 1e9, "date": "2026-11-23 10:00:00",
+            },
+        }
+        app._dip_rebound_engine = FakeEngine([
+            Alert(
+                code="sh000001",
+                title="📈 上证指数·下探回升",
+                body="仅观察",
+                vibrate=True,                  # 放量确认的强信号
+                stock=False,
+                stage=2,
+            ),
+        ])
+
+        app._check_dip_rebound()
+
+        app._notify.assert_called_once()
+        self.assertEqual(app._notify.call_args.kwargs["level"], "info")

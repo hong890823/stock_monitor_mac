@@ -21,6 +21,8 @@ from enum import Enum
 from typing import Dict, List, Optional, Tuple, Set
 from collections import defaultdict
 
+from gap_fade_policy import evaluate_gap_fade, index_message, trading_minutes_since_open
+
 
 class AlertLevel(Enum):
     """预警级别（按严重程度递增）"""
@@ -53,6 +55,10 @@ class IndexSnapshot:
     change_pct: float
     volume: float  # 成交额（亿）
     timestamp: datetime
+    # 高开低走判定所需；旧调用方/测试不传时保持 None，不改变原预警行为。
+    open_price: Optional[float] = None
+    prev_close: Optional[float] = None
+    high_price: Optional[float] = None
 
 
 @dataclass
@@ -146,6 +152,8 @@ class MarketAlertEngine:
         self._speed_correlation_triggered_slots: Set[datetime] = set()
         self._last_speed_check: Dict[str, datetime] = {}
         self._pending_alerts: List[MarketAlert] = []  # 待合并的通知
+        # 每只指数当日只报一次高开低走（反弹后重新高开低走另行重置）
+        self._gap_fade_triggered: Set[str] = set()
 
         # 速度检测节流
         self._speed_check_interval = 60  # 每分钟最多检测一次
@@ -196,7 +204,12 @@ class MarketAlertEngine:
         # 3. 量能确认（作为附加信息，不单独触发）
         volume_info = self._check_volume(snapshot)
 
-        # 4. 弱势反抽观察
+        # 4. 高开低走（指数级）
+        gap_fade_alert = self._check_gap_fade(snapshot)
+        if gap_fade_alert:
+            alerts.append(gap_fade_alert)
+
+        # 5. 弱势反抽观察
         recovery_alert = self._check_recovery(snapshot, state)
         if recovery_alert:
             alerts.append(recovery_alert)
@@ -260,6 +273,45 @@ class MarketAlertEngine:
                 state.confirm_count = 0
                 state.pending_level = None
                 state.last_alert_pct = None
+
+    def _check_gap_fade(self, snapshot: IndexSnapshot) -> Optional[MarketAlert]:
+        """指数高开低走：高开 → 跌破开盘价 → 从日高明显回落。
+
+        与绝对跌幅/5分钟急跌相互独立：高开低走往往发生在指数仍为红盘时，
+        只盯跌幅阈值会整段静默。每只指数当日只报一次，避免同一走势刷屏。
+        """
+        code = snapshot.code
+        if code in self._gap_fade_triggered:
+            return None
+        finding = evaluate_gap_fade(
+            open_price=snapshot.open_price,
+            prev_close=snapshot.prev_close,
+            high_price=snapshot.high_price,
+            price=snapshot.price,
+            session_minutes=trading_minutes_since_open(snapshot.timestamp),
+            holding=False,
+        )
+        if finding is None:
+            return None
+        self._gap_fade_triggered.add(code)
+        title, body, _ = index_message(snapshot.name, finding)
+        level = AlertLevel.DANGER if finding.severity == "danger" else AlertLevel.WARNING
+        return MarketAlert(
+            level=level,
+            title=title,
+            body=body,
+            icon='📉',
+            index_name=snapshot.name,
+            change_pct=snapshot.change_pct,
+            timestamp=snapshot.timestamp,
+            alert_type='gap_fade',
+            extra_info={
+                'trigger_index': snapshot.name,
+                'gap_up_pct': finding.gap_up_pct,
+                'fade_pct': finding.fade_pct,
+                'gain_pct': finding.gain_pct,
+            },
+        )
 
     def _check_absolute_alert(
         self, snapshot: IndexSnapshot, state: AlertState
@@ -954,6 +1006,7 @@ class MarketAlertEngine:
         self._speed_correlation_triggered_slots.clear()
         self._last_speed_check.clear()
         self._pending_alerts.clear()
+        self._gap_fade_triggered.clear()
 
 
 # ── 辅助函数 ──

@@ -308,24 +308,33 @@ def _eastmoney_secid(code: str) -> str:
     return f"1.{text}" if text.startswith(("6", "68")) else f"0.{text}"
 
 
-def fetch_stock_flow_snapshot(
-    code: str,
+def _fetch_fflow_snapshot(
+    secid: str,
     *,
-    as_of: Optional[datetime] = None,
+    key: str,
+    name: str,
+    kind: str,
+    source: str,
+    scope: str,
     requester: Optional[Callable[..., Any]] = None,
     turnover_yi: Optional[float] = None,
+    secid2: Optional[str] = None,
 ) -> Optional[CapitalFlowSnapshot]:
-    """读取东方财富个股 1 分钟资金流最后一条，失败返回 None。"""
-    as_of = as_of or datetime.now()
+    """读取东方财富 1 分钟资金流最后一条，失败返回 None。
+
+    `secid2` 只用于大盘：东财大盘资金流同时接受沪指和深成指两个代码。
+    """
     requester = requester or requests.get
     params = {
         "lmt": "0",
         "klt": "1",
-        "secid": _eastmoney_secid(code),
+        "secid": secid,
         "fields1": "f1,f2,f3,f7",
         "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65",
         "ut": "b2884a393a59ad64002292a3e90d46a5",
     }
+    if secid2:
+        params["secid2"] = secid2
     try:
         response = requester(
             "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get",
@@ -342,23 +351,75 @@ def fetch_stock_flow_snapshot(
             return None
         stamp = parts[0]
         row_time = datetime.strptime(stamp[:16], "%Y-%m-%d %H:%M")
+        turnover = (
+            float(turnover_yi)
+            if turnover_yi is not None and float(turnover_yi) > 0 else None
+        )
+        net_yi = parse_amount_yi(parts[1], unit="yuan")
+        ratio = parse_ratio_pct(parts[6])
+        if ratio is None and net_yi is not None and turnover:
+            ratio = net_yi / turnover * 100.0
         return CapitalFlowSnapshot(
-            key=str(code),
-            name=str(code),
-            kind="stock",
+            key=str(key),
+            name=str(name),
+            kind=kind,
             quote_date=stamp[:10],
             as_of=row_time,
-            source="EastMoney.fflow.kline",
-            scope="个股",
+            source=source,
+            scope=scope,
             session="intraday",
-            net_yi=parse_amount_yi(parts[1], unit="yuan"),
-            net_ratio_pct=parse_ratio_pct(parts[6]),
+            net_yi=net_yi,
+            net_ratio_pct=ratio,
             large_net_yi=parse_amount_yi(parts[4], unit="yuan"),
             super_large_net_yi=parse_amount_yi(parts[5], unit="yuan"),
-            turnover_yi=(
-                float(turnover_yi)
-                if turnover_yi is not None and float(turnover_yi) > 0 else None
-            ),
+            turnover_yi=turnover,
         )
-    except (AttributeError, KeyError, IndexError, TypeError, ValueError, requests.RequestException):
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError,
+            OSError, requests.RequestException):
         return None
+
+
+def fetch_stock_flow_snapshot(
+    code: str,
+    *,
+    as_of: Optional[datetime] = None,
+    requester: Optional[Callable[..., Any]] = None,
+    turnover_yi: Optional[float] = None,
+) -> Optional[CapitalFlowSnapshot]:
+    """读取东方财富个股 1 分钟资金流最后一条，失败返回 None。"""
+    del as_of
+    return _fetch_fflow_snapshot(
+        _eastmoney_secid(code),
+        key=str(code),
+        name=str(code),
+        kind="stock",
+        source="EastMoney.fflow.kline",
+        scope="个股",
+        requester=requester,
+        turnover_yi=turnover_yi,
+    )
+
+
+def fetch_market_flow_snapshot(
+    *,
+    as_of: Optional[datetime] = None,
+    requester: Optional[Callable[..., Any]] = None,
+    turnover_yi: Optional[float] = None,
+) -> Optional[CapitalFlowSnapshot]:
+    """读取东方财富沪深两市大盘 1 分钟资金流最后一条，失败返回 None。
+
+    口径与 akshare `stock_market_fund_flow` 一致（沪指 + 深成指），
+    但这里用分钟接口，便于构建近 5/15 分钟边际。
+    """
+    del as_of
+    return _fetch_fflow_snapshot(
+        "1.000001",
+        secid2="0.399001",
+        key="market",
+        name="全市场",
+        kind="market",
+        source="EastMoney.fflow.kline.index",
+        scope="沪深两市大盘",
+        requester=requester,
+        turnover_yi=turnover_yi,
+    )
