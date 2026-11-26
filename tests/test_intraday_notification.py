@@ -2,7 +2,7 @@ import os
 import sys
 import unittest
 from datetime import datetime
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -36,6 +36,7 @@ class IntradayNotificationTests(unittest.TestCase):
     def test_context_note_is_appended_to_delivered_body(self):
         subject = object.__new__(StockMenuBar)
         subject._daily_advice_store = None
+        subject._is_market_open = Mock(return_value=True)
         subject._deliver_notification = Mock(return_value=True)
 
         sent = subject._notify(
@@ -48,11 +49,13 @@ class IntradayNotificationTests(unittest.TestCase):
         self.assertEqual("破位待确认\n｜大盘资金流出", kwargs["body"])
 
     def test_flow_advice_observation_bypasses_daily_advice_store(self):
+        """资金观察按投递分类只留痕：不推送、不进当日建议库。"""
         subject = object.__new__(StockMenuBar)
         subject._daily_advice_store = Mock()
         subject._is_market_open = Mock(return_value=True)
         subject.portfolio = {"positions": []}
         subject._deliver_notification = Mock(return_value=True)
+        subject._record_alert_history = Mock()
 
         sent = subject._notify(
             "💧 资金环境观察", "现价 30.00", "大盘与个股同步流出",
@@ -60,9 +63,15 @@ class IntradayNotificationTests(unittest.TestCase):
             history={"kind": "FLOW_ADVICE_OBSERVATION", "code": "sh600519"},
         )
 
-        self.assertTrue(sent)
+        self.assertEqual(sent, "record_only")
+        self.assertTrue(sent)  # 真值契约：调用方按已消费处理
         subject._daily_advice_store.prepare.assert_not_called()
-        subject._deliver_notification.assert_called_once()
+        subject._deliver_notification.assert_not_called()
+        subject._record_alert_history.assert_called_once()
+        self.assertEqual(
+            "record_only",
+            subject._record_alert_history.call_args.kwargs.get("delivery_status"),
+        )
 
     def test_shallow_break_notification_is_one_clear_action(self):
         signal = IntradayTactics().evaluate(
@@ -135,7 +144,10 @@ class IntradayNotificationTests(unittest.TestCase):
             "⚠️ 中天科技 破位风险观察",
             "现价 30.00",
             "风险观察：破位待确认，现在不卖。",
+            history=ANY,
         )
+        forward_history = subject._notify.call_args_list[0].kwargs.get("history") or {}
+        self.assertEqual("PORTFOLIO_INTRADAY_FORWARD", forward_history.get("kind"))
         logs = "\n".join(call.args[0] for call in subject.log.call_args_list)
         self.assertIn("支撑30.50｜反抽不站回减约600股", logs)
         self.assertIn("完整策略说明", logs)
@@ -167,7 +179,11 @@ class IntradayNotificationTests(unittest.TestCase):
             "中天科技·风险待确认",
             "现价 30.00",
             "跌破支撑待确认，暂不加仓，观察能否收回；不等于立即卖出",
+            history=ANY,
         )
+        state_history = subject._notify.call_args.kwargs.get("history") or {}
+        self.assertEqual("PORTFOLIO_STATE", state_history.get("kind"))
+        self.assertEqual("WATCH", state_history.get("portfolio_state"))
 
     def test_portfolio_state_notification_cannot_bypass_guard(self):
         """行情日期陈旧时状态通知只能给失败安全文案，不得出现任何动作指令。"""
@@ -190,6 +206,7 @@ class IntradayNotificationTests(unittest.TestCase):
             "中天科技·风险待确认",
             "现价 30.00",
             "行情或技术数据缺失/日期不一致，先刷新核实，不据此生成买卖动作",
+            history=ANY,
         )
 
     def test_portfolio_trend_weak_uses_next_checkpoint(self):
@@ -216,6 +233,7 @@ class IntradayNotificationTests(unittest.TestCase):
             "中天科技·风险待确认",
             "现价 30.00",
             "趋势转弱，暂不加仓，观察能否重新站稳；跌破均线不等于触发卖出",
+            history=ANY,
         )
 
     def test_leader_hold_notification_is_one_clear_action(self):

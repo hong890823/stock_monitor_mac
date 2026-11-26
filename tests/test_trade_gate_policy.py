@@ -10,6 +10,7 @@ from trend_assessment import (
     TrendAssessment,
     TrendConflict,
     TrendEvidence,
+    action_blockers,
     build_trade_permissions,
 )
 
@@ -75,6 +76,37 @@ class TradeGatePolicyTests(unittest.TestCase):
             "buy", 100000, 5,
         )
         self.assertFalse(permissions.allow_normal_buy)
+
+    def test_opportunity_flags_are_capability_snapshot_not_intent_filtered(self):
+        """权限快照是证据能力：全绿时做T/接回权限必须能为真（生产各构建点 intent 恒为 buy）。"""
+        permissions = build_trade_permissions(
+            trend(), True, "NOT_HIGH", True, True, timeframe(), "buy", 100000, 5
+        )
+        self.assertTrue(permissions.allow_t)
+        self.assertTrue(permissions.allow_reentry)
+
+    def test_entry_structure_only_blocks_buy_not_t(self):
+        """入场结构只挡普通买入/加仓，不挡做T与接回。"""
+        permissions = build_trade_permissions(
+            trend(), False, "NOT_HIGH", True, True, timeframe(), "buy", 100000, 5
+        )
+        self.assertFalse(permissions.allow_normal_buy)
+        self.assertFalse(permissions.allow_add)
+        self.assertTrue(permissions.allow_t)
+        self.assertTrue(permissions.allow_reentry)
+
+    def test_gate_blockers_are_filtered_by_action(self):
+        """拦截文案按动作过滤：做T不列入场结构，买入全列。"""
+        permissions = build_trade_permissions(
+            trend(MajorTrend.UP, ShortTrend.REBOUND, TrendConflict.NO_CONFIRMED_ALIGNMENT),
+            False, "NOT_HIGH", False, True, timeframe(), "buy", 100000, 5,
+        )
+        self.assertIn("个股入场结构未成立", permissions.blockers)
+        t_blockers = action_blockers(permissions, "t")
+        self.assertNotIn("个股入场结构未成立", t_blockers)
+        self.assertIn("长短趋势未同步向上", t_blockers)
+        self.assertIn("市场或板块条件缺失/偏弱", t_blockers)
+        self.assertIn("个股入场结构未成立", action_blockers(permissions, "buy"))
 
 
 if __name__ == "__main__":

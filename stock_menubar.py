@@ -32,7 +32,8 @@ from indicator_refresh import IndicatorRefreshScheduler
 from indicator_sort import order_relaxed_hits, order_strict_hits
 from indicator_screen_policy import relaxed_signal, strict_signal
 from limit_up_acceleration import evaluate_limit_up_acceleration
-from limit_up_policy import LimitCandidatePolicy
+from limit_up_policy import LimitCandidatePolicy, seal_quality_score
+from chip_distribution import compute_chip_distribution, format_chip_line
 from continuation_hold_policy import (
     ContinuationHoldInput,
     assess_continuation_hold,
@@ -55,11 +56,15 @@ from limit_seal_events import SealEventTracker, SealTick
 from limit_pool_client import fetch_pools
 from selection_timing_service import SelectionTimingMixin
 from intraday_ignition import (
+    CONFIRM_WINDOW_SEC,
+    IgnitionAlert,
+    IgnitionOutcome,
     IgnitionSample,
     IgnitionTracker,
     is_ignition_detection_time,
     session_elapsed_seconds,
 )
+from alert_push_policy import classify_alert
 from alert_repeat_guard import AlertRepeatGuard
 from alert_history import AlertHistoryStore
 from t_round_trip import estimate_t_round_trip
@@ -164,7 +169,7 @@ from sector_strength_history import SectorStrengthHistoryStore
 from quote_clock import parse_quote_clock
 from gap_fade_policy import trading_minutes_since_open
 from observation_ui import build_observation_view, decorate_stock, prioritize_stocks, indicator_color
-from selection_menu import build_near_buy_rows, build_selection_page
+from selection_menu import build_near_buy_rows, build_selection_page, build_today_signal_rows
 from market_news_client import fetch_today
 from news_digest_policy import select_headlines
 from today_headlines import (
@@ -473,6 +478,7 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
         # 选股结果落盘：盘中不自动扫描后，重启靠它恢复（超保质期的组不回填）
         self._load_screen_results()
         self.observation_pool = ObservationPool(self.observation_pool_file)
+        self._chip_line_cache = {}  # code -> 筹码摘要行（自选股报告用，随观察池复核预热）
         self._observation_refresh_lock = threading.Lock()
         self._observation_next_refresh_at = None
         self._observation_last_error = self.observation_pool.load_error
@@ -581,6 +587,8 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             store=PortfolioAdditionStore(self.portfolio_addition_cache_file),
         )
         self._portfolio_signals = {}
+        # 当日已推送过处置类盘中信号的股票（组合状态推送与盘中管线按日去重）
+        self._daily_disposal_pushed = {"date": "", "codes": set()}
         # 今日报告：内存缓存供菜单渲染（后台线程只写它，UI 只在主线程读）
         self._daily_report_state = self._load_daily_report_state()
         today_key = datetime.now().strftime("%Y-%m-%d")
@@ -3437,7 +3445,15 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
     def selection_page(self):
         observation_pool = getattr(self, "observation_pool", None)
         records = getattr(observation_pool, "records", {}) if observation_pool else {}
-        return build_selection_page(records)
+        store = getattr(self, "_alert_history_store", None)
+        history_rows, today_count = build_today_signal_rows(
+            store.load() if store is not None else [], datetime.now(),
+        )
+        return build_selection_page(
+            records,
+            today_signal_rows=history_rows,
+            today_signal_count=today_count,
+        )
 
     def selection_near_buy_rows(self):
         """从观察池筛出最高档及临近档，过滤所有弱信号和风险记录。"""
@@ -3679,6 +3695,12 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             selection_menu = self.menu[SELECTION_MENU_TITLE]
         selection_menu.clear()
         page = self.selection_page()
+        # 「今日信号」置顶分组：被降级留痕的可操作观察信号，点开选股即见
+        if page.today_signal_count:
+            selection_menu.add(rumps.MenuItem(self._compact_menu_text("⚡ 今日信号"), callback=None))
+            for title in page.today_signal_rows:
+                selection_menu.add(rumps.MenuItem(self._compact_menu_text(title), callback=None))
+            selection_menu.add(rumps.separator)
         for title in page.rows:
             selection_menu.add(rumps.MenuItem(self._compact_menu_text(title), callback=None))
         if page.actionable_count:
@@ -3687,6 +3709,8 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             title = f"{SELECTION_MENU_TITLE} · 观察{page.pool_count}"
         else:
             title = SELECTION_MENU_TITLE
+        if page.today_signal_count:
+            title += f" · 今日{page.today_signal_count}"
         replace_menu_item_title(
             selection_menu,
             title,
@@ -4516,6 +4540,8 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                 "open_count": stock.get("open_count"),
                 "seal_quality_score": stock.get("seal_quality_score"),
                 "seal_quality_coverage_pct": stock.get("seal_quality_coverage_pct"),
+                "seal_to_float_pct": stock.get("seal_to_float_pct"),
+                "seal_to_turnover_pct": stock.get("seal_to_turnover_pct"),
                 "data_coverage": stock.get("seal_quality_coverage_pct"),
                 "related_sectors": boards,
                 "continuous_observation": True,
@@ -4718,6 +4744,40 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             ).to_payload()
         return result
 
+    def _enhance_hits_with_chips(self, hits, histories, at):
+        """命中增强：补算成交量加权筹码指标；涨停命中用筹码维度重打封板质量分。
+
+        重打分值随 hit 流入观察池与候选排名；缺K线的命中保持原样。
+        """
+        cache = getattr(self, "_chip_line_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._chip_line_cache = cache
+        for hit in hits:
+            if not isinstance(hit, dict):
+                continue
+            code = str(hit.get("code") or "")
+            bars = histories.get(code) if isinstance(histories, dict) else None
+            if not bars:
+                continue
+            try:
+                chip = compute_chip_distribution(bars, price=hit.get("price"), now=at)
+            except Exception:
+                continue
+            hit["chip_metrics"] = chip
+            line = format_chip_line(chip)
+            if line:
+                hit["chip_line"] = line
+                cache[code] = line
+            if hit.get("source") == "limit" and (
+                hit.get("seal_to_float_pct") is not None
+                or hit.get("seal_to_turnover_pct") is not None
+            ):
+                quality = seal_quality_score(hit, chip=chip)
+                if quality.score is not None:
+                    hit["seal_quality_score"] = quality.score
+                    hit["seal_quality_coverage_pct"] = quality.coverage_pct
+
     def _refresh_observation_pool(self, hits=(), at=None):
         at = at or datetime.now()
         with self._observation_refresh_lock:
@@ -4725,6 +4785,12 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             try:
                 targets = {record["code"] for record in self.observation_pool.active_records()}
                 targets.update(hit["code"] for hit in hits if re.fullmatch(r"(?:sh|sz)\d{6}", str(hit.get("code", ""))))
+                # 自选股一并预热筹码摘要，供自选股报告展示（miss 时报告省略该行）
+                targets.update(
+                    str(item.get("code") or "")
+                    for item in (getattr(self, "watchlist", None) or [])
+                    if re.fullmatch(r"(?:sh|sz)\d{6}", str(item.get("code") or ""))
+                )
                 histories, names, quotes, flow_snapshots, errors = {}, {}, {}, {}, []
                 benchmark = []
                 if targets:
@@ -4773,6 +4839,7 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                                 errors.extend(f"{code}：{issue}" for issue in issues)
                             except Exception as error:
                                 errors.append(f"{code}：{error}")
+                self._enhance_hits_with_chips(hits, histories, at)
                 candidate_evidence = self._candidate_evidence_payloads(
                     targets, hits, histories, at
                 )
@@ -5011,6 +5078,11 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                                         notification_sent = self._notify(
                                             alert["title"], alert["subtitle"], alert["body"],
                                             level="info", sound=True,
+                                            history={
+                                                "kind": "OBSERVATION_ENTRY",
+                                                "code": code,
+                                                "category": "买点确认",
+                                            },
                                         )
                                     except Exception as error:
                                         errors.append(f"{code}系统通知失败，不影响买点弹框：{error}")
@@ -5979,8 +6051,13 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                 except OSError:
                     pass
 
-    def _record_alert_history(self, title, subtitle, body, level, channel, history=None):
-        """仅在系统通知通道接受请求后，追加一条只读提醒记录。"""
+    def _record_alert_history(self, title, subtitle, body, level, channel, history=None,
+                              delivery_status="submitted"):
+        """追加一条提醒记录。
+
+        delivery_status：submitted=已提交系统通知通道；record_only=仅记录未推送
+        （alert_push_policy 判定的观察/评估类，可在提醒历史与选股「今日信号」回看）。
+        """
         store = getattr(self, "_alert_history_store", None)
         if store is None:
             return
@@ -5997,9 +6074,10 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             "body": body,
             "level": level,
             "channel": channel,
-            "delivery_status": "submitted",
         }
         payload.update(extra)
+        # 保留字段最后写入，history 扩展字段不可覆盖投递状态。
+        payload["delivery_status"] = delivery_status
         try:
             store.record(payload)
         except Exception as error:
@@ -6012,7 +6090,8 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
         lines = [
             "提醒记录",
             "",
-            "仅记录应用已成功提交给系统通知通道的提醒；submitted 不代表已阅读或系统一定显示横幅。",
+            "submitted=已提交系统通知通道（不代表已阅读或系统一定显示横幅）；",
+            "record_only=仅记录未推送（观察/评估类，也可在选股「今日信号」回看）。",
             "",
         ]
         if not records:
@@ -8325,6 +8404,13 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                 force_popup=False, popup_body=None, *, history=None,
                 record_history=True, allow_after_hours=False, at=None,
                 context_note=None):
+        """投递一条提醒。返回三值契约：
+
+        - True：已提交系统通知通道；
+        - "record_only"（真值）：alert_push_policy 判定仅记录，已写提醒历史
+          （delivery_status="record_only"），不推送、不进当日建议库；
+        - False：未送达（收盘/门控拒绝/投递失败），调用方按原逻辑退款重试。
+        """
         context_note = str(context_note or "").strip()
 
         def _final(text):
@@ -8340,16 +8426,38 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             history=history,
             record_history=record_history, allow_after_hours=allow_after_hours, at=at,
         )
-        store = getattr(self, "_daily_advice_store", None)
-        if store is None or not record_history:
+        # 测试通知（record_history=False）绕过投递分类与建议库，直接验通道。
+        if not record_history:
             return self._deliver_notification(**delivery)
         if not allow_after_hours and not self._is_market_open(at):
             return False
         metadata = dict(history or {})
-        if metadata.get('kind') in {
-            'FIRST_BOARD_RECLAIM_OBSERVATION',
-            'FLOW_ADVICE_OBSERVATION',
-        }:
+        # ── 投递分类（alert_push_policy）：观察/评估类只留痕不推送 ──
+        decision = classify_alert(
+            kind=metadata.get("kind"),
+            signal_type=metadata.get("signal_type"),
+            guard_level=(metadata.get("advice") or {}).get("guard_level")
+            or metadata.get("guard_level"),
+            advice=metadata.get("advice"),
+            support_valid=metadata.get("support_valid"),
+            portfolio_state=metadata.get("portfolio_state"),
+            suppress_push=bool(metadata.get("suppress_push")),
+            seal_kind=metadata.get("seal_kind"),
+            leader_kind=metadata.get("leader_kind"),
+            alert_type=metadata.get("alert_type"),
+            alert_level=metadata.get("alert_level"),
+            phase=metadata.get("phase"),
+        )
+        if not decision.is_push:
+            level_name = str(getattr(level, "value", level) or "info").lower()
+            self._record_alert_history(
+                title, subtitle, _final(body), level_name, "record", metadata,
+                delivery_status="record_only",
+            )
+            self.log(f"仅记录不推送[{decision.reason}]: {title}", "INFO")
+            return "record_only"
+        store = getattr(self, "_daily_advice_store", None)
+        if store is None:
             return self._deliver_notification(**delivery)
         code = str(metadata.get("code") or "").lower()
         positions = (getattr(self, "portfolio", {}) or {}).get("positions", [])
@@ -8943,6 +9051,22 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             message=f"已发送 {sent_count} 条测试通知，请检查通知中心。",
         )
 
+    def _mark_disposal_pushed(self, code, at=None):
+        """记录该股当日已推送过处置类盘中信号（跨交易日自动重置）。"""
+        today = (at or datetime.now()).date().isoformat()
+        bucket = getattr(self, "_daily_disposal_pushed", None)
+        if not isinstance(bucket, dict) or bucket.get("date") != today:
+            bucket = {"date": today, "codes": set()}
+            self._daily_disposal_pushed = bucket
+        bucket["codes"].add(str(code))
+
+    def _disposal_already_pushed(self, code, at=None):
+        today = (at or datetime.now()).date().isoformat()
+        bucket = getattr(self, "_daily_disposal_pushed", None)
+        if not isinstance(bucket, dict) or bucket.get("date") != today:
+            return False
+        return str(code) in bucket["codes"]
+
     def _send_portfolio_notification(self, result):
         """只在信号状态变化时发一次 macOS 提示。"""
         # ── 盘中买卖点信号通知（优先级更高）──
@@ -8987,10 +9111,19 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                         notification_title,
                         f"现价 {result['price']:.2f}",
                         notification_body,
+                        history={
+                            "kind": "PORTFOLIO_INTRADAY_FORWARD",
+                            "signal_type": intraday.get("type"),
+                            "code": result["code"], "name": result["name"],
+                        },
                     )
                 except Exception as error:
                     self.log(f"发送盘中信号提醒失败: {error}", "WARNING")
-                if sent:
+                if sent == "record_only":
+                    # 盘中信号由盘中管线统一推送；组合路径只留痕，避免同一事实两路推。
+                    self._portfolio_signals[intraday_key] = True
+                    self.log(f"盘中信号仅记录（盘中管线负责推送）: {notification_title}", "INFO")
+                elif sent:
                     self._portfolio_signals[intraday_key] = True
                     self.log(
                         f"盘中信号通知: {notification_title} - {notification_body}",
@@ -9018,7 +9151,19 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
         if previous == state_key or decision["state"] not in {"EXIT", "REDUCE", "WATCH"}:
             return
         try:
-            self._notify(f"{result['name']}·{decision['label']}", f"现价 {result['price']:.2f}", decision["reason"])
+            self._notify(
+                f"{result['name']}·{decision['label']}",
+                f"现价 {result['price']:.2f}",
+                decision["reason"],
+                history={
+                    "kind": "PORTFOLIO_STATE",
+                    "portfolio_state": decision["state"],
+                    "code": result["code"], "name": result["name"],
+                    # 同一轮带 intraday_signal 或当日已推过处置类 → 去重只留痕
+                    "suppress_push": bool(intraday)
+                    or self._disposal_already_pushed(result["code"]),
+                },
+            )
         except Exception as error:
             self.log(f"发送持仓状态提醒失败: {error}", "WARNING")
 
@@ -9174,6 +9319,11 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                     "下探回升",
                     alert.body,
                     level="info",
+                    history={
+                        "kind": "DIP_REBOUND",
+                        "category": "下探回升",
+                        "code": getattr(alert, "code", "") or "",
+                    },
                 )
                 self.log(f"下探回升提醒(阶段{alert.stage}): {alert.title}", "INFO")
             except Exception as error:
@@ -9240,7 +9390,16 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                 f"当日第 {event.blowout_count} 次炸板；若回封会再提醒。"
             )
         try:
-            self._notify(title, "封板事件", body, level="info")
+            self._notify(
+                title, "封板事件", body, level="info",
+                history={
+                    "kind": "SEAL_EVENT",
+                    "seal_kind": event.kind,
+                    "code": getattr(event, "code", "") or "",
+                    "name": event.name,
+                    "category": "封板事件",
+                },
+            )
             self.log(f"封板事件: {title} - {body}", "INFO")
         except Exception as error:
             self.log(f"封板事件通知失败: {error}", "WARNING")
@@ -9282,41 +9441,119 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                         turnover_yi=flow_snapshot.turnover_yi,
                     )
                 alert = self._ignition_tracker.update(
-                    sample, clock.day, fund_flow=fund_flow
+                    sample, clock.day, fund_flow=fund_flow,
+                    quality_context=self._ignition_quality_context(code),
                 )
-                if alert is not None:
+                if isinstance(alert, IgnitionAlert):
                     self._notify_ignition(alert)
+                elif isinstance(alert, IgnitionOutcome):
+                    self._notify_ignition_outcome(alert)
             except Exception as error:
                 self.log(f"盘中点火检测失败 {name}: {error}", "WARNING")
 
+    def _ignition_quality_context(self, code):
+        """四维评级的环境/位置证据；缺数据记中性，不误判诱多。"""
+        values = {}
+        try:
+            values = (self._intraday_market_context(code) or {}).get("values") or {}
+        except Exception:
+            values = {}
+        result = {}
+        for item in (getattr(self, "_last_portfolio_results", None) or []):
+            if str(item.get("code")) == str(code):
+                result = item
+                break
+        recent = (
+            (result.get("entry_structure") or {}).get("recent_trend")
+            or result.get("recent_trend")
+            or {}
+        )
+        return {
+            "market_change_pct": values.get("market_change_pct"),
+            "sector_change_pct": values.get("sector_change_pct"),
+            "resistance": result.get("resistance"),
+            "recent_change_5d_pct": recent.get("change_5d_pct"),
+        }
+
     def _notify_ignition(self, alert):
-        """量价异动通知；高质量点火额外强提醒。"""
+        """分级双段 Phase 1：点火观察（带四维诱多评级），点火瞬间不弹窗。"""
+        rating = getattr(alert, "quality_rating", "") or ""
+        reasons = "；".join(getattr(alert, "quality_reasons", ()) or ())
         body = (
             f"5 分钟量能约为前 30 分钟均量的 {alert.volume_ratio:.1f} 倍，"
             f"5 分钟成交额 {alert.short_turnover / 10000:.0f} 万元；"
             f"现价 {alert.price:.2f}，较整理平台上沿 {alert.platform_top:.2f} "
             f"突破 {alert.breakout_pct * 100:.2f}%。"
             f"{alert.fund_flow_summary} "
+            f"诱多风险评级：{rating}（{reasons or '未见明显诱多特征'}）。"
+            f"{CONFIRM_WINDOW_SEC / 60:.1f} 分钟内守住平台且量能延续才会升级「点火确认」。"
             "仅为量价异动事实，不代表趋势启动，非买入指令。"
         )
-        if alert.level == "ignition":
-            title = f"🔥 {alert.name} {'尾盘强势异动' if alert.tail else '盘中点火'}"
-        else:
-            title = f"📊 {alert.name} {'尾盘量价异动' if alert.tail else '量价异动'}"
-        notify_level = "warning" if alert.level == "ignition" else "info"
+        title = f"🔥 {alert.name} {'尾盘' if alert.tail else ''}点火观察"
         try:
-            self._notify(title, f"现价 {alert.price:.2f}", body, level=notify_level)
-            self.log(f"量价异动: {title} - {body}", "INFO")
+            self._notify(
+                title, f"现价 {alert.price:.2f}", body, level="info",
+                history={
+                    "kind": "IGNITION", "phase": "observe",
+                    "quality_rating": rating,
+                    "code": getattr(alert, "code", "") or "",
+                    "name": alert.name,
+                    "category": "量价异动",
+                },
+            )
+            self.log(f"点火观察: {title} - {body}", "INFO")
         except Exception as error:
-            self.log(f"量价异动通知失败: {error}", "WARNING")
-        if alert.level == "ignition":
+            self.log(f"点火观察通知失败: {error}", "WARNING")
+
+    def _notify_ignition_outcome(self, outcome):
+        """分级双段 Phase 2：确认 → 强提醒+弹窗；回落 → 仅留痕结果行。"""
+        if outcome.result == "confirmed":
+            title = f"🔥 {outcome.name} 点火确认"
+            body = (
+                f"点火后守住整理平台上沿 {outcome.platform_top:.2f} 且量能延续，"
+                f"现价 {outcome.price:.2f}。封板仍可能追不上；"
+                "仅为量价异动事实，非买入指令。"
+            )
+            try:
+                self._notify(
+                    title, f"现价 {outcome.price:.2f}", body, level="warning",
+                    history={
+                        "kind": "IGNITION", "phase": "confirm",
+                        "code": getattr(outcome, "code", "") or "",
+                        "name": outcome.name,
+                        "category": "量价异动",
+                    },
+                )
+                self.log(f"点火确认: {title} - {body}", "INFO")
+            except Exception as error:
+                self.log(f"点火确认通知失败: {error}", "WARNING")
             try:
                 self._show_alert_dialog(
-                    title, f"现价 {alert.price:.2f}", body, "warning",
+                    title, f"现价 {outcome.price:.2f}", body, "warning",
                     label="盘中异动",
                 )
             except Exception as error:
-                self.log(f"盘中点火弹窗失败: {error}", "WARNING")
+                self.log(f"点火确认弹窗失败: {error}", "WARNING")
+            return
+        title = f"📊 {outcome.name} 点火结果｜回落"
+        body = (
+            f"点火后未守住整理平台上沿或量能衰竭（{outcome.reason}），"
+            f"现价 {outcome.price:.2f}。不再打扰；结果留痕供回看。"
+        )
+        try:
+            self._notify(
+                title, f"现价 {outcome.price:.2f}", body, level="info",
+                history={
+                    "kind": "IGNITION_OUTCOME", "phase": "outcome",
+                    "result": outcome.result,
+                    "code": getattr(outcome, "code", "") or "",
+                    "name": outcome.name,
+                    "category": "量价异动",
+                },
+            )
+            self.log(f"点火结果留痕: {title}", "INFO")
+        except Exception as error:
+            self.log(f"点火结果记录失败: {error}", "WARNING")
 
     @staticmethod
     def _intraday_policy_intent(signal):
@@ -9685,7 +9922,7 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                 title=guarded_notification_title(guarded, name, intent),
                 body=f"{guarded.text}\n原始盘口条件已记录，等待确认后再评估。",
                 notification_body=guarded.text,
-                advice=advice,
+                advice={**advice, "guard_level": guarded.level},
             )
         if decision.action == DecisionAction.NEXT_DAY_REVIEW:
             guarded = guard_actionable_copy(
@@ -9700,7 +9937,7 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                 title=guarded_notification_title(guarded, name, intent),
                 body=guarded.text,
                 notification_body=guarded.text,
-                advice=advice,
+                advice={**advice, "guard_level": guarded.level},
             )
         if decision.action == DecisionAction.BUY_SMALL:
             guarded = guard_actionable_copy(
@@ -9713,7 +9950,8 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                 title=guarded_notification_title(guarded, name, "buy"),
                 body=guarded.text,
                 notification_body=guarded.text,
-                advice={**advice, "confirmed": guarded.level == "actionable"},
+                advice={**advice, "confirmed": guarded.level == "actionable",
+                        "guard_level": guarded.level},
             )
         if decision.action == DecisionAction.RISK_EXIT:
             guarded = guard_actionable_copy(
@@ -9727,7 +9965,8 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                 title=guarded_notification_title(guarded, name, "risk_exit"),
                 body=guarded.text,
                 notification_body=guarded.text,
-                advice={**advice, "confirmed": guarded.level == "actionable"},
+                advice={**advice, "confirmed": guarded.level == "actionable",
+                        "guard_level": guarded.level},
             )
         if decision.action == DecisionAction.RISK_REDUCE:
             guarded = guard_actionable_copy(
@@ -9741,7 +9980,8 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                 title=guarded_notification_title(guarded, name, "risk_reduce"),
                 body=guarded.text,
                 notification_body=guarded.text,
-                advice={**advice, "confirmed": guarded.level == "actionable"},
+                advice={**advice, "confirmed": guarded.level == "actionable",
+                        "guard_level": guarded.level},
             )
         if decision.action == DecisionAction.NORMAL_EXIT:
             guarded = guard_actionable_copy(
@@ -9754,7 +9994,8 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                 title=guarded_notification_title(guarded, name, "normal_exit"),
                 body=guarded.text,
                 notification_body=guarded.text,
-                advice={**advice, "confirmed": guarded.level == "actionable"},
+                advice={**advice, "confirmed": guarded.level == "actionable",
+                        "guard_level": guarded.level},
             )
         if decision.action == DecisionAction.T_SELL:
             guarded = guard_actionable_copy(
@@ -9769,7 +10010,8 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                 title=guarded_notification_title(guarded, name, "t_sell"),
                 body=guarded.text,
                 notification_body=guarded.text,
-                advice={**advice, "confirmed": guarded.level == "actionable"},
+                advice={**advice, "confirmed": guarded.level == "actionable",
+                        "guard_level": guarded.level},
             )
         return signal
 
@@ -10171,13 +10413,29 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                         level=flow_level,
                         context_note=flow_advice.short if flow_advice.meaningful else None,
                         history={
+                            "kind": "INTRADAY_SIGNAL",
+                            "signal_type": signal.signal_type.value,
+                            "support_valid": result.get("support_valid"),
                             "code": code, "name": name, "quote_date": trade_date,
                             "price": price, "advice": signal.advice,
                         },
                     )
                 except Exception as error:
                     self.log(f"发送盘中信号提醒失败: {error}", "WARNING")
-                if sent:
+                if sent == "record_only":
+                    # 观察/评估类只留痕：退还推送预算（观察记录不该挤占可操作提醒），
+                    # 保留跃迁状态防同日重复记录。TRADE_WAIT 的预算已在去重前退还。
+                    if signal.signal_type != IntradaySignalType.TRADE_WAIT:
+                        self._intraday_tactics.release_signal_attempt(
+                            code, signal.signal_type
+                        )
+                    self.log(f"盘中信号仅记录: {signal.title}", "INFO")
+                elif sent:
+                    if signal.signal_type.value in {
+                        "跌破支撑", "离场风险", "反弹至压力", "T+1次日处置",
+                    }:
+                        # 处置类已推送：组合状态推送当日同事实去重
+                        self._mark_disposal_pushed(code)
                     self.log(
                         f"盘中信号通知: {signal.title} - {notification_body}",
                         "INFO",
@@ -10353,6 +10611,12 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                 self._notify(
                     title, subtitle, body, sound=True,
                     level=merged_alert.level.value,
+                    history={
+                        "kind": "MARKET_ALERT",
+                        "alert_type": merged_alert.alert_type,
+                        "alert_level": merged_alert.level.value,
+                        "category": "大盘预警",
+                    },
                 )
 
                 # 记录日志
@@ -10553,6 +10817,13 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                         f"📈 {stock_name} 龙头强承接",
                         f"现价 {self._safe_float((self.stock_data.get(position.get('code')) or {}).get('price'), 0):.2f}",
                         body,
+                        history={
+                            "kind": "LEADER_EVENT",
+                            "leader_kind": event.kind,
+                            "code": position.get("code") or "",
+                            "name": stock_name,
+                            "category": "板块龙头",
+                        },
                     )
                 except Exception as error:
                     self.log(f"发送龙头强承接提醒失败: {error}", "WARNING")
@@ -10611,6 +10882,13 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                         f"📉 {stock_name} {reason}｜做T条件恢复待确认",
                         f"龙头{name} {event.change_pct:+.1f}%",
                         body,
+                        history={
+                            "kind": "LEADER_EVENT",
+                            "leader_kind": event.kind,
+                            "code": position.get("code") or "",
+                            "name": stock_name,
+                            "category": "板块龙头",
+                        },
                     )
                 except Exception as error:
                     self.log(f"发送恢复做T提醒失败: {error}", "WARNING")
@@ -11176,9 +11454,11 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                 continue
             pct = data.get("change_pct", 0)
             arrow = "▲" if pct > 0 else "▼" if pct < 0 else "─"
+            chip_line = (getattr(self, "_chip_line_cache", None) or {}).get(item["code"])
+            chip_suffix = f"｜{chip_line}" if chip_line else ""
             rows.append(
                 f"{item['name']}  {data.get('price', 0):.2f}  "
-                f"{arrow}{abs(pct):.2f}%"
+                f"{arrow}{abs(pct):.2f}%{chip_suffix}"
             )
         self._alert(
             title="监控股票",

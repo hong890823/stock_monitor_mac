@@ -8,6 +8,11 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
+from chip_distribution import (
+    compute_chip_distribution,
+    format_chip_line,
+    format_chip_pressure_line,
+)
 from continuation_hold_policy import (
     ContinuationHoldInput,
     assess_continuation_hold,
@@ -16,6 +21,7 @@ from continuation_hold_policy import (
 )
 from entry_structure import EntryInput, compute_entry_input, evaluate as evaluate_entry
 from high_position_policy import HighPositionInput, assess_high_position, high_position_to_dict
+from support_validity import assess_support_validity
 from obv_divergence import evaluate as evaluate_obv_divergence
 from price_position import PriceLocation, PricePosition
 from pullback_anchor_policy import assess_pullback_anchor
@@ -112,86 +118,13 @@ def _calc_indicators(close, high, low, volume):
     }
 
 
-def _weighted_quantile(values, weights, quantile):
-    """计算成交量加权分位数，用于估算筹码覆盖区间。"""
-    values = np.asarray(values, dtype=float)
-    weights = np.asarray(weights, dtype=float)
-    order = np.argsort(values)
-    values = values[order]
-    weights = np.maximum(weights[order], 0)
-    total = weights.sum()
-    if total <= 0:
-        return float(np.quantile(values, quantile))
-    cumulative = np.cumsum(weights)
-    return float(np.interp(quantile * total, cumulative, values))
+def _estimate_chip_peaks(frame, *, dates=None, price=None):
+    """委托 chip_distribution 统一估算成交量加权筹码结构（保持旧键兼容）。
 
-
-def _estimate_chip_peaks(frame, close, volume):
-    """用历史收盘价和成交量估算成交密集区，不等同于真实筹码分布。"""
-    sample = frame.tail(120).copy()
-    prices = pd.to_numeric(sample["close"], errors="coerce")
-    weights = pd.to_numeric(sample["volume"], errors="coerce").fillna(0)
-    valid = prices.notna()
-    prices = prices[valid]
-    weights = weights[valid]
-    if prices.empty:
-        return {
-            "avg_cost": None,
-            "peaks": [],
-            "chip70_lower": None,
-            "chip70_upper": None,
-            "chip70_width_pct": None,
-            "concentration": "数据不足",
-            "method": "无有效价格数据",
-        }
-    if weights.sum() <= 0:
-        weights = pd.Series(1.0, index=prices.index)
-
-    chip70_lower = _weighted_quantile(prices.values, weights.values, 0.15)
-    chip70_upper = _weighted_quantile(prices.values, weights.values, 0.85)
-    chip70_mid = (chip70_lower + chip70_upper) / 2
-    chip70_width_pct = ((chip70_upper - chip70_lower) / chip70_mid * 100
-                        if chip70_mid else None)
-    if chip70_width_pct is None:
-        concentration = "数据不足"
-    elif chip70_width_pct <= 12:
-        concentration = "较集中"
-    elif chip70_width_pct <= 25:
-        concentration = "中等"
-    else:
-        concentration = "较分散"
-    low_price = float(prices.min())
-    high_price = float(prices.max())
-    if high_price <= low_price:
-        return {
-            "avg_cost": float(prices.iloc[-1]),
-            "peaks": [(float(prices.iloc[-1]), 100.0)],
-            "method": "价格无波动，无法形成峰值区间",
-        }
-
-    edges = np.linspace(low_price, high_price, 21)
-    indexes = np.clip(np.searchsorted(edges, prices, side="right") - 1, 0, 19)
-    buckets = np.zeros(20, dtype=float)
-    for index, weight in zip(indexes, weights):
-        buckets[int(index)] += float(weight)
-    total = buckets.sum()
-    ranked = np.argsort(buckets)[::-1]
-    peaks = []
-    for index in ranked[:3]:
-        if buckets[index] <= 0:
-            continue
-        center = (edges[index] + edges[index + 1]) / 2
-        peaks.append((float(center), float(buckets[index] / total * 100)))
-    avg_cost = float((prices * weights).sum() / weights.sum())
-    return {
-        "avg_cost": avg_cost,
-        "peaks": peaks,
-        "chip70_lower": chip70_lower,
-        "chip70_upper": chip70_upper,
-        "chip70_width_pct": chip70_width_pct,
-        "concentration": concentration,
-        "method": "近120个交易日收盘价按成交量加权估算；70%区间取加权15%至85%分位",
-    }
+    不等同于真实筹码分布。analyze_history 的 frame 不含日期列，
+    完成K线判定所需日期经 dates 平行序列传入。
+    """
+    return compute_chip_distribution(frame, price=price, dates=dates)
 
 
 def analyze_history(history, code, name, live_data=None, benchmark_history=None):
@@ -291,7 +224,7 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
     support_reference = float(prior_low_window.min())
     support_holds = price >= support_reference if support_reference else None
 
-    chip = _estimate_chip_peaks(frame, close, volume)
+    chip = _estimate_chip_peaks(frame, dates=dates, price=price)
     avg_cost = chip["avg_cost"]
     dif_v = float(dif.iloc[latest])
     dea_v = float(dea.iloc[latest])
@@ -688,6 +621,7 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
         "allow_probe": permissions.allow_probe,
         "risk_only": permissions.risk_only,
         "blockers": list(permissions.blockers),
+        "gate_blockers": [list(pair) for pair in permissions.gate_blockers],
     }
     # 分层回踩锚点（docs/strategies/分层回踩与分批进场执行策略.md）：
     # S 强势锚上行 MA20/前高平台，N 震荡锚 20 日低，W 弱势不给加仓锚点。
@@ -707,6 +641,20 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
             "DOWN", "大趋势向下", "DOWN_MAJOR_REBOUND", "下跌趋势中的反弹",
         },
     ).to_dict()
+    # 支撑有效性（2026-11-26 口径）：近20根已完成日线触及≥2次且从未收破，
+    # 或 S 态上行锚点。补仓/接回/站回类推送只在有效时发（alert_push_policy）。
+    _low_series = low.iloc[:-1] if intraday_partial_bar else low
+    _close_series = close.iloc[:-1] if intraday_partial_bar else close
+    support_validity = assess_support_validity(
+        support=recent20_low,
+        bars=[
+            {"low": float(low_value), "close": float(close_value)}
+            for low_value, close_value in zip(
+                _low_series.tail(20).tolist(), _close_series.tail(20).tolist(),
+            )
+        ],
+        anchor_state=str(pullback_anchor.get("state") or ""),
+    )
     data_as_of = (dates[-1] if dates else "") or ""
     data_age_days = None
     if data_as_of:
@@ -857,6 +805,8 @@ def analyze_history(history, code, name, live_data=None, benchmark_history=None)
         "ma20": ma20,
         "ma60": ma60,
         "support": recent20_low,
+        "support_valid": support_validity.valid,
+        "support_validity": support_validity.to_dict(),
         "resistance": recent20_high,
         "pullback_anchor": pullback_anchor,
         "macd": {"dif": dif_v, "dea": dea_v, "hist": hist_v, "previous_hist": prev_hist_v},
@@ -1083,6 +1033,8 @@ def format_report(result):
         f"控盘提示：{chip.get('control_caution', '筹码集中不等于主力控盘。')}",
         f"估算成本中枢：{_fmt_price(chip['avg_cost']) if chip['avg_cost'] is not None else '暂缺'}",
         f"成交密集区：{peak_text}",
+        format_chip_line(chip) or "筹码抛压结构：暂缺",
+        format_chip_pressure_line(chip) or "上方套牢密度：暂缺",
         "",
         "九、入场结构与择时",
         f"当前状态：{entry_info['state_label']}",

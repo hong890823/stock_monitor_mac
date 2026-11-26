@@ -177,10 +177,17 @@ class SelectionTimingIntegrationTests(TestCase):
         self.app.portfolio = {'positions': [dict(code='sh600001', name='样本', quantity=100)]}
         self.app._daily_advice_store = Mock()
         self.app._deliver_notification = Mock(return_value=True)
-        self.assertTrue(StockMenuBar._notify(
+        self.app._record_alert_history = Mock()
+        sent = StockMenuBar._notify(
             self.app, '样本｜首板分歧转强观察', body='不等同买入确认', at=self.now,
-            history=dict(kind='FIRST_BOARD_RECLAIM_OBSERVATION', code='sh600001')))
-        self.app._deliver_notification.assert_called_once()
+            history=dict(kind='FIRST_BOARD_RECLAIM_OBSERVATION', code='sh600001'))
+        # 首板观察按投递分类只留痕：不推送、不进当日建议库
+        self.assertEqual(sent, 'record_only')
+        self.app._deliver_notification.assert_not_called()
+        self.app._record_alert_history.assert_called_once()
+        self.assertEqual(
+            'record_only',
+            self.app._record_alert_history.call_args.kwargs.get('delivery_status'))
         self.assertEqual(self.app._daily_advice_store.mock_calls, [])
 
     def test_independent_five_minute_schedule_even_if_sector_hidden(self):

@@ -2045,6 +2045,9 @@ def _format_one_position(
     watch_tag = acceleration_watch_tag(result)
     if watch_tag:
         context.append(watch_tag)
+    chip_line = result.get("chip_line")
+    if chip_line:
+        context.append(f"{chip_line}（估算）")
     out.append("｜".join(context))
 
     state_parts = [

@@ -46,7 +46,9 @@ rg -n 'reconcile_position|sale_estimate' daily_advice.py tests/test_daily_advice
 | 分层回踩锚点与追高劝阻 | `python3 -m unittest tests.test_pullback_anchor_policy tests.test_holding_opportunities tests.test_technical_assessment_policy tests.test_analyze_history_integration -q` |
 | 盘中大盘资金 × 个股资金建议 | `python3 -m unittest tests.test_market_flow_advice tests.test_flow_advice_gate tests.test_holding_flow_advice tests.test_capital_flow tests.test_capital_flow_integration -q` |
 | 候选状态与可见列表 | `python3 -m unittest tests.test_candidate_state_policy tests.test_candidate_ranking_policy tests.test_observation_pool_v3 tests.test_selection_menu tests.test_observation_ui_integration -q` |
+| 筹码分布与封板质量筹码维度 | `python3 -m unittest tests.test_chip_distribution tests.test_seal_quality_chip tests.test_limit_up_policy tests.test_candidate_ranking_policy tests.test_observation_pool_v3 -q` |
 | 选股防追高、首板观察与独立刷新 | `/usr/bin/python3 -B -m unittest tests.test_selection_entry_timing tests.test_first_board_reclaim tests.test_selection_timing_integration -q` |
+| 投递分类（推送/仅记录）、支撑有效性、今日信号、点火分级 | `/usr/bin/python3 -B -m unittest tests.test_alert_push_policy tests.test_support_validity tests.test_record_only_delivery tests.test_today_signal_rows tests.test_ignition_quality tests.test_intraday_notification tests.test_intraday_ignition -q` |
 | 程序AI问答与文档检索 | `python3 -m unittest tests.test_ai_analysis -q` |
 | 菜单层级、替代窗口和更新协调 | `python3 -m unittest tests.test_menu_bar_integration tests.test_menu_bar_fallback tests.test_menu_update_coordinator -q` |
 

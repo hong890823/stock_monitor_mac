@@ -299,6 +299,8 @@ class ObservationPool:
             "seal_quality_score": None,
             "seal_quality_coverage_pct": None,
             "data_coverage": None,
+            "chip_metrics": None,
+            "chip_line": None,
             "related_sectors": [],
             "flow_window": [],
             "risk_evidence": [],
@@ -441,6 +443,8 @@ class ObservationPool:
             "seal_quality_score": hit.get("seal_quality_score"),
             "seal_quality_coverage_pct": hit.get("seal_quality_coverage_pct"),
             "data_coverage": hit.get("data_coverage"),
+            "chip_metrics": hit.get("chip_metrics"),
+            "chip_line": hit.get("chip_line"),
             "related_sectors": list(hit.get("related_sectors") or []),
             "flow_window": list(hit.get("flow_window") or []),
             "risk_evidence": list(hit.get("risk_evidence") or []),
@@ -994,6 +998,7 @@ class ObservationPool:
                     "allow_probe": permissions.allow_probe,
                     "risk_only": permissions.risk_only,
                     "blockers": list(permissions.blockers),
+                    "gate_blockers": [list(pair) for pair in permissions.gate_blockers],
                 },
                 "trend_mode": trend_result.conflict.name,
                 "missing_data": list(trend_result.missing_data) + list(high_result.missing_data),
@@ -1502,6 +1507,9 @@ class ObservationPool:
             source = hit.get("source", "relaxed")
             if source in self.SOURCE_LABELS and source not in record["sources"]:
                 record["sources"].append(source)
+            for key in ("chip_metrics", "chip_line"):
+                if hit.get(key) is not None:
+                    record[key] = hit.get(key)
             if source == "limit":
                 pool_date = hit.get('quote_date')
                 if pool_date and hit.get('limit_streak') == 1:
@@ -1679,14 +1687,15 @@ class ObservationPool:
                     continue
         return count < budget
 
-    def record_first_board_alert(self, alert):
+    def record_first_board_alert(self, alert, delivery_status="sent"):
         if self.load_error:
             raise ValueError(self.load_error)
         record = self.records.get(alert['code'])
         if not record or record.get('first_observed_date') != alert['first_observed_date']:
             return
         records = deepcopy(self.records)
-        records[alert['code']]['last_first_board_alert'] = dict(alert, delivery_status='sent')
+        # delivery_status：sent=已推送；record_only=仅记录未推送（投递分类降级）
+        records[alert['code']]['last_first_board_alert'] = dict(alert, delivery_status=delivery_status)
         self.records = records
         self._first_board_receipts_dirty = True
         self.flush_first_board_receipts()
@@ -1873,8 +1882,11 @@ class ObservationPool:
                     row.get("risk_summary")
                     or self._compact_display_reason(row.get("reason"), 36)
                 )
+                chip = row.get("chip_metrics") or {}
+                profit = chip.get("profit_ratio_pct")
+                chip_bonus = f"｜筹码获利{profit:.0f}%" if profit is not None else ""
                 lines.append(
-                    f"  {row['name']}({row['code']})｜{reason}"
+                    f"  {row['name']}({row['code']})｜{reason}{chip_bonus}"
                 )
             if len(rows) > limit:
                 lines.append(f"  …其余{len(rows) - limit}只见完整观察报告")
@@ -1937,6 +1949,8 @@ class ObservationPool:
                 lines.append(
                     f"{row['name']}({row['code']})｜收盘{price}｜日线{row.get('last_reviewed_date') or '--'}{stop}｜{reason}"
                 )
+                if row.get("chip_line"):
+                    lines.append(f"    {row['chip_line']}（估算）")
             if len(rows) > display_limit:
                 lines.append(f"…其余{len(rows) - display_limit}只同状态候选省略")
 

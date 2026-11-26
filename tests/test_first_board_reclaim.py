@@ -112,6 +112,20 @@ class FirstBoardReclaimTests(TestCase):
             self.assertIsNone(self.sample(minute, observation_day=2))
         self.assertIsNotNone(self.sample(5, observation_day=2))
 
+    def test_record_only_receipt_also_suppresses_re_emission(self):
+        """record_only 回执同样算已处理：否则降级记录会每轮重发一次。"""
+        for minute in range(5):
+            self.sample(minute)
+        self.tracker = FirstBoardReclaimTracker()
+        self.assertIsNone(self.sample(5))
+        for minute in range(6, 10):
+            self.sample(minute)
+        alert = self.sample(10)
+        self.record['last_first_board_alert'] = dict(alert, delivery_status='record_only')
+        self.tracker = FirstBoardReclaimTracker()
+        for minute in range(11, 18):
+            self.assertIsNone(self.sample(minute))
+
     def test_lunch_and_out_of_session_reset(self):
         self.now = self.now.replace(hour=11, minute=26)
         for minute in range(4):

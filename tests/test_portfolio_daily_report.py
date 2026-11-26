@@ -1627,3 +1627,17 @@ class ReportRenderingOptimizationTests(unittest.TestCase):
         self.assertIn("昨收持仓市值基数 57,750 元", text)
         self.assertNotIn("昨收持仓市值基数 +", text)
         self.assertIn("今日榜括号份额=占当日持仓盈亏绝对额合计", text)
+
+
+class ChipLineTests(unittest.TestCase):
+    def test_format_one_position_includes_chip_line(self):
+        row_result = result()
+        row_result["chip_line"] = "筹码：获利盘30%｜压力位60.12（距+14.9%）｜近20日浮盈+5.0%"
+        lines = _format_one_position(row_result, {})
+        joined = "\n".join(lines)
+        self.assertIn("获利盘30%", joined)
+        self.assertIn("（估算）", joined)
+
+    def test_format_one_position_without_chip_line(self):
+        lines = _format_one_position(result(), {})
+        self.assertNotIn("获利盘", "\n".join(lines))

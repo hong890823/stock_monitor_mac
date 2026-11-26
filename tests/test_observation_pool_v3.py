@@ -4,7 +4,7 @@
 import json
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from candidate_state_policy import CandidateState, CandidateStrategy
@@ -196,6 +196,53 @@ class ObservationPoolV3Tests(unittest.TestCase):
             FundFlowTone.SUSTAINED_OUTFLOW.value,
         )
         self.assertTrue(result["_flow_blocks_promotion"])
+
+    def test_legacy_record_gets_chip_defaults(self):
+        # 旧缓存没有 chip 键：迁移补默认值，不炸也不猜数据
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pool.json"
+            path.write_text(json.dumps(legacy_payload()), encoding="utf-8")
+            pool = ObservationPool(path)
+            record = pool.records["sh600000"]
+            self.assertIsNone(record.get("chip_metrics"))
+            self.assertIsNone(record.get("chip_line"))
+
+    @staticmethod
+    def _bars(count=400):
+        rows = []
+        day = datetime(2025, 1, 6)
+        for index in range(count):
+            while day.weekday() >= 5:
+                day += timedelta(days=1)
+            close = 10 + index * 0.01
+            rows.append({"date": day.strftime("%Y-%m-%d"), "open": close * 0.995,
+                         "high": close * 1.01, "low": close * 0.99,
+                         "close": close, "volume": 1000.0})
+            day += timedelta(days=1)
+        return rows
+
+    def test_review_copies_chip_fields_into_record(self):
+        pool = ObservationPool()
+        at = datetime(2026, 11, 26, 15, 30)
+        hit = {"code": "sh600001", "name": "样本", "source": "limit",
+               "quote_date": "2026-11-26", "limit_streak": 1, "open_count": 0,
+               "seal_quality_score": 70, "seal_quality_coverage_pct": 80,
+               "chip_metrics": {"profit_ratio_pct": 30.0},
+               "chip_line": "筹码：获利盘30%", "price": 10.0}
+        pool.review([hit], at, histories={"sh600001": self._bars()}, benchmark=self._bars())
+        record = pool.records["sh600001"]
+        self.assertEqual(record["chip_line"], "筹码：获利盘30%")
+        self.assertEqual(record["chip_metrics"], {"profit_ratio_pct": 30.0})
+
+    def test_item_for_exposes_chip_fields(self):
+        from observation_ui import _item_for
+        record = {"code": "sh600001", "name": "样本",
+                  "chip_line": "筹码：获利盘30%",
+                  "chip_metrics": {"profit_ratio_pct": 30.0},
+                  "history": []}
+        item = _item_for(record, datetime(2026, 11, 26, 15, 30))
+        self.assertEqual(item["chip_line"], "筹码：获利盘30%")
+        self.assertEqual(item["chip_metrics"]["profit_ratio_pct"], 30.0)
 
 
 if __name__ == "__main__":

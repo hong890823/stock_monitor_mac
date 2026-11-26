@@ -7,6 +7,7 @@ from typing import List, Mapping
 
 from candidate_risk_evidence import is_market_gate
 from observation_ui import _candidate_sort_key, _is_pending_review, candidate_section
+from alert_push_policy import TODAY_SIGNAL_KINDS, TODAY_SIGNAL_SIGNAL_TYPES
 
 
 TOP_SECTIONS = ("buy", "priority_reentry")
@@ -15,6 +16,15 @@ NEAR_BUY_LABELS = {
     "buy": "可择机",
     "priority_reentry": "优先复评",
     "near": "临近买点",
+}
+
+# 选股「今日信号」：被投递分类降级但有操作价值的当日信号（含结局标注）
+TODAY_SIGNAL_LABELS = {
+    "FIRST_BOARD_RECLAIM_OBSERVATION": "首板转强观察",
+    "放量突破": "放量突破",
+    "回踩支撑": "回踩买点",
+    "IGNITION": "点火观察",
+    "IGNITION_OUTCOME": "点火结果",
 }
 
 
@@ -45,6 +55,8 @@ class SelectionPage:
     deferred_count: int
     risk_count: int
     market_gate_count: int
+    today_signal_rows: List[str] = field(default_factory=list)
+    today_signal_count: int = 0
 
 
 def _candidate_state(record):
@@ -102,8 +114,61 @@ def _market_gate(record):
     return is_market_gate(record.get("risk_facts") or [])
 
 
+def _today_signal_label(record, key_field):
+    kind = str(record.get("kind") or "")
+    phase = str(record.get("phase") or "")
+    result = str(record.get("result") or "")
+    if key_field == "IGNITION":
+        return "点火确认" if phase == "confirm" else "点火观察"
+    if key_field == "IGNITION_OUTCOME":
+        return "点火确认" if result == "confirmed" else "点火回落"
+    return TODAY_SIGNAL_LABELS.get(key_field, key_field or "信号")
+
+
+def build_today_signal_rows(records, at=None) -> tuple:
+    """聚合当日提醒记录中的可操作观察信号，每只股票取最新一条。
+
+    records：alert_history 记录列表（含 kind/signal_type/at 等字段）。
+    返回 (行文本列表, 去重后的股票数)；行文 `⚡ 名称(代码)｜标签｜HH:MM`。
+    """
+    today = (at or datetime.now()).date().isoformat()
+    latest = {}
+    for record in records or []:
+        if not isinstance(record, Mapping):
+            continue
+        stamp = str(record.get("at") or "")
+        if stamp[:10] != today:
+            continue
+        kind = str(record.get("kind") or "")
+        signal_type = str(record.get("signal_type") or "")
+        if kind in TODAY_SIGNAL_KINDS:
+            key_field = kind
+        elif kind == "INTRADAY_SIGNAL" and signal_type in TODAY_SIGNAL_SIGNAL_TYPES:
+            key_field = signal_type
+        else:
+            continue
+        code = str(record.get("code") or "")
+        if not code:
+            continue
+        previous = latest.get(code)
+        if previous is None or stamp >= previous[0]:
+            latest[code] = (stamp, record, key_field)
+    rows = []
+    for stamp, record, key_field in sorted(
+        latest.values(), key=lambda item: item[0], reverse=True,
+    ):
+        code = str(record.get("code") or "")
+        name = str(record.get("name") or code)
+        hhmm = stamp[11:16] if len(stamp) >= 16 else ""
+        label = _today_signal_label(record, key_field)
+        rows.append(f"⚡ {name}({code})｜{label}｜{hhmm}".rstrip("｜"))
+    return rows, len(rows)
+
+
 def build_selection_page(
     records: Mapping[str, Mapping],
+    today_signal_rows=None,
+    today_signal_count=0,
 ) -> SelectionPage:
     """只构建最高两档：可参与与优先复评；低档股票不进入选股页。"""
     visible = [dict(record) for record in records.values() if _is_visible(record)]
@@ -140,6 +205,8 @@ def build_selection_page(
         deferred_count=len(deferred),
         risk_count=len(risk),
         market_gate_count=market_gate_count,
+        today_signal_rows=list(today_signal_rows or []),
+        today_signal_count=int(today_signal_count or 0),
     )
 
 

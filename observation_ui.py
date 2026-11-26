@@ -225,6 +225,8 @@ def _item_for(record, at):
         "risk_line": record.get("risk_line"),
         "risk_price": record.get("risk_price"),
         "flow_window": record.get("flow_window") or [],
+        "chip_line": record.get("chip_line"),
+        "chip_metrics": record.get("chip_metrics"),
         "structure_evidence": record.get("structure") or record.get("reason"),
         "risk_evidence": record.get("risk_evidence") or [],
         "risk_facts": record.get("risk_facts") or [],

@@ -29,6 +29,7 @@ from market_environment import (
 )
 from acceleration_policy import assess_intraday, breakout_note, t_sell_note
 from gap_fade_policy import evaluate_gap_fade, holding_message
+from trend_assessment import action_blockers
 
 
 # ── 信号类型 ─────────────────────────────────────────────────────────────────
@@ -87,6 +88,15 @@ ATR_THRESHOLD_MAX_SCALE = 1.5
 ATR_PULLBACK_BAND_MULTIPLIER = 0.75
 ATR_PULLBACK_BAND_MIN = 0.01
 ATR_PULLBACK_BAND_MAX = 0.03
+
+# ── 大趋势向下的强反弹签名（只升级措辞，不动门控）────────────────────────────
+# 下跌趋势中的放量强反弹：把静态「仅观察」升级为「下跌中的强反弹/反转候选观察」
+# 措辞并附回踩/证伪参照；不放开普通买入、接回或做T，也不改门控矩阵
+# （docs/strategies/统一趋势与高位结构决策.md）。
+REBOUND_SIGN_MIN_CHANGE_5D = 5.0   # 近5日涨幅下限（%）
+REBOUND_SIGN_MIN_UP_DAYS = 3       # 近5日上涨天数下限
+REBOUND_SIGN_MIN_ABOVE_MA20 = 2    # 近5日收在MA20上方天数下限
+REBOUND_SIGN_MIN_VOL_3D = 1.2      # 3日均量/20日均量下限（放量）
 
 
 def _atr_pct_value(atr_pct):
@@ -170,9 +180,50 @@ def _permission_allows(permissions, key):
     return bool(_mapping_value(permissions, key, False))
 
 
-def _opportunity_blocker(permissions, trend, high_position, intent):
+def _rebound_sign_note(recent_trend, trend, price, ma20, support, leader_note=""):
+    """大趋势向下时的强反弹签名：命中返回措辞片段，否则返回 None。
+
+    只用于升级「仅观察」文案（下跌中的强反弹/反转候选观察），不动任何交易门控。
+    条件：近5日涨幅与上涨天数达标、3日相对20日均量放量、近5日不再创新低、
+    价格站上MA20；任一数据缺失视为不命中，沿用静态文案。
+    """
+    change_5d = _recent_value(recent_trend, "change_5d_pct")
+    up_days = _recent_value(recent_trend, "up_days_5d")
+    above_ma20 = _recent_value(recent_trend, "closes_above_ma20_5d")
+    vol_3d = _recent_value(recent_trend, "volume_3d_vs_20d")
+    evidence = _mapping_value(trend, "evidence", None)
+    no_new_low = _mapping_value(evidence, "five_day_no_new_low", None)
+    if change_5d is None or up_days is None or vol_3d is None:
+        return None
+    if change_5d < REBOUND_SIGN_MIN_CHANGE_5D or up_days < REBOUND_SIGN_MIN_UP_DAYS:
+        return None
+    if vol_3d < REBOUND_SIGN_MIN_VOL_3D:
+        return None
+    if no_new_low is not True:
+        return None
+    on_ma20 = (ma20 is not None and ma20 > 0 and price > ma20) or (
+        above_ma20 is not None and above_ma20 >= REBOUND_SIGN_MIN_ABOVE_MA20
+    )
+    if not on_ma20:
+        return None
+    parts = [f"+{change_5d:.1f}%、上涨{int(up_days)}天、量能{vol_3d:.1f}倍"]
+    if ma20 is not None and ma20 > 0:
+        parts.append(f"回踩看M20 {ma20:.2f}")
+    if support > 0:
+        parts.append(f"破支撑{support:.2f}则反弹证伪")
+    if leader_note:
+        parts.append(str(leader_note))
+    return "，".join(parts)
+
+
+def _opportunity_blocker(permissions, trend, high_position, intent, rebound_note=None):
     major_trend = str(_enum_value(_mapping_value(trend, "major_trend", "")) or "")
     if major_trend in {"DOWN", "大趋势向下"}:
+        if rebound_note:
+            return (
+                f"大趋势向下，但放量强反弹（{rebound_note}）："
+                "属下跌中的强反弹/反转候选观察；仅观察，不执行普通买入、接回或做T"
+            )
         return "大趋势向下，仅观察，不执行普通买入、接回或做T"
 
     high_state = str(_enum_value(_mapping_value(high_position, "state", "")) or "").upper()
@@ -191,9 +242,20 @@ def _opportunity_blocker(permissions, trend, high_position, intent):
         "t": "allow_t",
     }[intent]
     if not _permission_allows(permissions, permission_key):
-        blockers = _mapping_value(permissions, "blockers", ()) or ()
+        blockers = action_blockers(permissions, intent)
         return "；".join(blockers) or "趋势、市场或15/30分钟条件未同时通过，仅观察"
     return None
+
+
+def _push_with_verdict(blocker, verdict):
+    """等待类推送正文必须自带结论句；blocker 已是完整结论句时不再重复追加。
+
+    「大趋势向下/高位结构未确认安全」等早退文案自带“仅观察，不执行…”结论；
+    门控条件片段拼接出的文案需要站点补结论，避免推送只剩条件列表。
+    """
+    if not blocker or "不执行" in blocker:
+        return blocker
+    return f"{blocker}；{verdict}"
 
 
 # ── 盘中策略引擎 ────────────────────────────────────────────────────────────
@@ -415,6 +477,10 @@ class IntradayTactics:
             and recent_above_ma20_5d >= 3
             and (recent_volume_3d is None or recent_volume_3d >= 0.8)
         )
+        # 强反弹签名：大趋势向下时只升级「仅观察」措辞，不动门控
+        rebound_note = _rebound_sign_note(
+            recent_trend, trend, price, ma20, support, leader_note=leader_note,
+        )
         acceleration = assess_intraday(
             today_pct=change_pct,
             run5_pct=recent_change_5d,
@@ -474,14 +540,15 @@ class IntradayTactics:
             and support <= price <= support * (1 + pullback_band)
         ):
             blocker = _opportunity_blocker(
-                trade_permissions, trend, high_position, "reentry"
+                trade_permissions, trend, high_position, "reentry",
+                rebound_note=rebound_note,
             )
             if blocker:
                 return IntradaySignal(
                     signal_type=IntradaySignalType.TRADE_WAIT,
                     title=f"🔎 {name} 站回支撑待确认",
                     body=f"{blocker}；站回支撑仅记录为观察事实。",
-                    notification_body=blocker,
+                    notification_body=_push_with_verdict(blocker, "站回支撑仅记录为观察事实"),
                 )
             if deep and red:
                 notification_body = (
@@ -660,14 +727,17 @@ class IntradayTactics:
             or (bias_far and expanded)
         ):
             blocker = _opportunity_blocker(
-                trade_permissions, trend, high_position, "t"
+                trade_permissions, trend, high_position, "t",
+                rebound_note=rebound_note,
             )
             if blocker and not leader_hold:
                 return IntradaySignal(
                     signal_type=IntradaySignalType.TRADE_WAIT,
                     title=f"🔎 {name} 做T条件待确认",
                     body=f"{blocker}；冲高只记录为观察事实，不执行做T。",
-                    notification_body=blocker,
+                    notification_body=_push_with_verdict(
+                        blocker, "冲高只记录为观察事实，不执行做T"
+                    ),
                 )
             # 板块龙头封板/强承接：跟风冲高延续概率更高，先于一切环境判断暂缓做T。
             # 龙头确认退潮、或当日再炸板，才会恢复（见 sector_leaders.LeaderGuard）。
@@ -743,14 +813,17 @@ class IntradayTactics:
         ):
             ref_text = pullback_zone[2]
             blocker = _opportunity_blocker(
-                trade_permissions, trend, high_position, "reentry"
+                trade_permissions, trend, high_position, "reentry",
+                rebound_note=rebound_note,
             )
             if blocker:
                 return IntradaySignal(
                     signal_type=IntradaySignalType.TRADE_WAIT,
                     title=f"🔎 {name} 回踩接回待确认",
                     body=f"{blocker}；回踩只记录为观察事实，不执行接回。",
-                    notification_body=blocker,
+                    notification_body=_push_with_verdict(
+                        blocker, "回踩只记录为观察事实，不执行接回"
+                    ),
                 )
             if recent_weak:
                 return None
@@ -777,14 +850,17 @@ class IntradayTactics:
         ):
             ref_text = pullback_zone[2]
             blocker = _opportunity_blocker(
-                trade_permissions, trend, high_position, "buy"
+                trade_permissions, trend, high_position, "buy",
+                rebound_note=rebound_note,
             )
             if blocker:
                 return IntradaySignal(
                     signal_type=IntradaySignalType.TRADE_WAIT,
                     title=f"🔎 {name} 回踩条件待确认",
                     body=f"{blocker}；回踩只记录为观察事实，不执行买入。",
-                    notification_body=blocker,
+                    notification_body=_push_with_verdict(
+                        blocker, "回踩只记录为观察事实，不执行买入"
+                    ),
                 )
             # M20 上下文可得时严格执行；不可得时退回旧口径
             if ma20_rising is False:

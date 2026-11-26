@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 from intraday_ignition import (
     IgnitionAlert,
+    IgnitionOutcome,
     IgnitionSample,
     IgnitionTracker,
     FundFlowContext,
@@ -195,7 +196,8 @@ class IgnitionTrackerTests(unittest.TestCase):
         fired = 0
         for _ in range(40):
             cum += SURGE_STEP_VOL
-            if tracker.update(sample(ts, 14.40, cum), day) is not None:
+            # 分级双段后 update 还会返回确认窗结果（IgnitionOutcome），不算再次触发
+            if isinstance(tracker.update(sample(ts, 14.40, cum), day), IgnitionAlert):
                 fired += 1
             ts += STEP
         self.assertEqual(fired, 1)
@@ -303,7 +305,31 @@ class IgnitionNotificationTests(unittest.TestCase):
         )
         return app, dialogs, fake_appkit
 
-    def test_strong_ignition_popup_labels_market_event_not_risk(self):
+    def test_confirm_outcome_popup_labels_market_event_not_risk(self):
+        """分级双段：弹窗只在「点火确认」出现，且标注盘面事件而非风险。"""
+        app, dialogs, fake_appkit = self._app_and_dialogs()
+        outcome = IgnitionOutcome(
+            code="sz002185",
+            name="华天科技",
+            result="confirmed",
+            reason="守住平台且量能延续",
+            price=14.45,
+            platform_top=14.15,
+        )
+
+        with patch.dict(sys.modules, {"AppKit": fake_appkit}):
+            app._notify_ignition_outcome(outcome)
+
+        self.assertEqual(len(dialogs), 1)
+        self.assertEqual(
+            dialogs[0].message_text,
+            "【盘中异动】🔥 华天科技 点火确认",
+        )
+        self.assertNotIn("风险", dialogs[0].informative_text)
+        self.assertIn("非买入指令", dialogs[0].informative_text)
+
+    def test_observation_phase_never_pops_modal(self):
+        """点火瞬间只推「点火观察」，不弹窗。"""
         app, dialogs, fake_appkit = self._app_and_dialogs()
         alert = IgnitionAlert(
             code="sz002185",
@@ -319,13 +345,11 @@ class IgnitionNotificationTests(unittest.TestCase):
         with patch.dict(sys.modules, {"AppKit": fake_appkit}):
             app._notify_ignition(alert)
 
-        self.assertEqual(len(dialogs), 1)
-        self.assertEqual(
-            dialogs[0].message_text,
-            "【盘中异动】🔥 华天科技 盘中点火",
-        )
-        self.assertNotIn("风险", dialogs[0].informative_text)
-        self.assertIn("非买入指令", dialogs[0].informative_text)
+        self.assertEqual(len(dialogs), 0)
+        app._notify.assert_called_once()
+        history = app._notify.call_args.kwargs.get("history") or {}
+        self.assertEqual("IGNITION", history.get("kind"))
+        self.assertEqual("observe", history.get("phase"))
 
     def test_normal_anomaly_uses_notification_without_modal(self):
         app, dialogs, fake_appkit = self._app_and_dialogs()
@@ -339,6 +363,7 @@ class IgnitionNotificationTests(unittest.TestCase):
             short_turnover=6_000_000.0,
             level="anomaly",
             tail=True,
+            quality_rating="点火质量高",
         )
 
         with patch.dict(sys.modules, {"AppKit": fake_appkit}):
@@ -348,7 +373,9 @@ class IgnitionNotificationTests(unittest.TestCase):
         app._notify.assert_called_once()
         title = app._notify.call_args.args[0]
         body = app._notify.call_args.args[2]
-        self.assertIn("尾盘量价异动", title)
+        self.assertIn("尾盘", title)
+        self.assertIn("点火观察", title)
+        self.assertIn("诱多风险评级：点火质量高", body)
         self.assertIn("不代表趋势启动", body)
 
 

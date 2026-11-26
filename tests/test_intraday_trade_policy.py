@@ -110,6 +110,19 @@ class IntradayTradePolicyTest(unittest.TestCase):
         self.assertLessEqual(decision.max_sell_quantity, 500)
         self.assertIn("原有可卖", decision.message)
 
+    def test_t_sell_passes_when_permission_snapshot_allows_t(self):
+        """权限快照放行做T时，策略层不得再因快照阻断改写成等待。"""
+        decision = evaluate_trade_action(
+            "t_sell",
+            evidence(),
+            PositionEligibility(total_quantity=600, sellable_quantity=500, today_locked_quantity=100, rolling_quantity=300),
+            invalidation_price=12.0,
+            t_round_trip=estimate_t_round_trip('sh600111', 32.31, 30., 100),
+            permissions={"allow_t": True, "blockers": [], "gate_blockers": []},
+        )
+
+        self.assertEqual(decision.action, DecisionAction.T_SELL)
+
     def test_t_sell_small_position_does_not_fall_back_to_full_sellable(self):
         """持仓不足三手时按1/3取整为0，不得回退成全部可卖——做T是减1/3不是清仓。"""
         decision = evaluate_trade_action(

@@ -124,9 +124,10 @@ class PortfolioOpportunityMixin:
             try:
                 delivered = self._notify(
                     '宽基ETF异常放量承接（资金身份未确认）', body=body,
-                    history={'source': 'etf_support', 'quote_date': now.date().isoformat()}, at=now,
+                    history={'kind': 'ETF_SUPPORT_OBSERVATION', 'source': 'etf_support',
+                             'quote_date': now.date().isoformat()}, at=now,
                 )
-                if delivered is True:
+                if delivered:
                     self._etf_support_monitor.acknowledge(alert)
             except Exception as error:
                 # 通知失败不能回滚已观测到的承接数据；下一轮新鲜观测再重试。
@@ -168,7 +169,8 @@ class PortfolioOpportunityMixin:
                     or plan.get('code') == except_code):
                 continue
             self._notify(f"{plan['name']}｜补仓条件暂缓", body=reason, at=now,
-                         history={'code': plan['code'], 'quote_date': now.date().isoformat(),
+                         history={'kind': 'HOLDING_ADD_WAIT',
+                                  'code': plan['code'], 'quote_date': now.date().isoformat(),
                                   'advice': {'side': 'buy', 'kind': 'wait', 'intent': 'holding_add',
                                              'confirmed': False, 'review_reason': reason,
                                              'confirmed_at': now.strftime('%Y-%m-%d %H:%M:%S')}})
@@ -344,7 +346,8 @@ class PortfolioOpportunityMixin:
                     lines.append(f"{position['name']}：{evidence['reason']}｜观察区间{window['lower']:.2f}～{window['upper']:.2f}元；非操作指令")
                     if evidence['confirmed'] and candidate is None:
                         if self._holding_policy_check(code, position, quote, window, technical, at or datetime.now()):
-                            candidate = (code, window, evidence['confirmed_at'], funding, quote['price'])
+                            candidate = (code, window, evidence['confirmed_at'], funding, quote['price'],
+                                         technical.get('support_valid'))
                         else:
                             lines.append(f"{position['name']}：既有盘中交易门控未通过，不发送补仓指令")
                 except Exception as error:
@@ -355,7 +358,7 @@ class PortfolioOpportunityMixin:
             self._pause_holding_additions(now, '本轮价格或企稳条件未延续确认', except_code=candidate[0] if candidate else None)
             if candidate is None:
                 return
-            code, window, confirmed_at, funding, confirmed_price = candidate
+            code, window, confirmed_at, funding, confirmed_price, support_valid = candidate
             quote = self.get_stock_data(code)
             checked_at = at or datetime.now()
             if (fingerprint != portfolio_opportunity_fingerprint(self.portfolio)
@@ -376,7 +379,9 @@ class PortfolioOpportunityMixin:
                           confirmed=True, confirmed_at=confirmed_at, buy_context=context)
             self._notify(f"{positions[code]['name']}｜重点持仓补仓机会", body=purchase_details(
                 positions[code], funding, quote['price'], window['shares'], window, checked_at), at=checked_at,
-                history={'code': code, 'quote_date': quote['date'], 'price': quote['price'], 'advice': advice})
+                history={'kind': 'HOLDING_ADD', 'code': code, 'quote_date': quote['date'],
+                         'price': quote['price'], 'advice': advice,
+                         'support_valid': support_valid})
         except Exception as error:
             if getattr(self, '_holding_entry_tracker', None):
                 self._holding_entry_tracker.reset()

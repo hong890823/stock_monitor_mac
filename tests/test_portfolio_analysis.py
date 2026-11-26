@@ -4,7 +4,7 @@
 
 import unittest
 
-from portfolio_analysis import evaluate_position
+from portfolio_analysis import evaluate_position, format_portfolio_report
 
 
 def _kline_frames(start="2026-07-01", n=80):
@@ -532,6 +532,42 @@ class TestSituationNotes(unittest.TestCase):
         self.assertIn("今日情境：", result["action"])
         self.assertNotIn("今日情境：", result["action_core"])
         self.assertTrue(result["action"].startswith(result["action_core"]))
+
+
+class TestChipLine(unittest.TestCase):
+    _PORTFOLIO = {
+        "total_capital": 400_000,
+        "available_capital": 100_000,
+        "initial_entry_pct": 5,
+        "max_position_pct": 20,
+    }
+
+    def test_chip_line_flows_into_result_and_report(self):
+        technical = _technical()
+        technical["chip"] = {
+            "profit_ratio_pct": 30.0, "pressure_price": 33.0,
+            "pressure_distance_pct": 10.0, "recent_20d_float_pct": 5.0,
+            "trapped_above_3_pct": 4.0, "trapped_above_5_pct": 6.0,
+            "trapped_above_8_pct": 9.0,
+        }
+        result = evaluate_position(
+            position={"code": "sh600522", "name": "中天科技", "quantity": 500, "cost": 45.0},
+            technical=technical, live_data={}, portfolio=self._PORTFOLIO,
+        )
+        self.assertIn("获利盘30%", result["chip_line"])
+        text = format_portfolio_report(
+            [result], self._PORTFOLIO, analyzed_at="2026-11-26 15:00"
+        )
+        self.assertIn("获利盘30%", text)
+        self.assertIn("（估算）", text)
+
+    def test_missing_chip_keeps_report_without_line(self):
+        result = _evaluate()
+        self.assertIsNone(result["chip_line"])
+        text = format_portfolio_report(
+            [result], self._PORTFOLIO, analyzed_at="2026-11-26 15:00"
+        )
+        self.assertNotIn("获利盘", text)
 
 
 if __name__ == "__main__":

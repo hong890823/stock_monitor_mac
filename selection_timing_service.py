@@ -141,9 +141,11 @@ class SelectionTimingMixin:
                                          price=alert['price'], evidence=alert['evidence']),
                         )
                         if sent:
+                            delivery_status = "record_only" if sent == "record_only" else "sent"
                             tracker.acknowledge(alert)
-                            pool.record_first_board_alert(alert)
-                            self.log(f"首板观察已发送：{code} {alert['evidence']}", 'INFO')
+                            pool.record_first_board_alert(alert, delivery_status=delivery_status)
+                            verb = "仅记录" if delivery_status == "record_only" else "已发送"
+                            self.log(f"首板观察{verb}：{code} {alert['evidence']}", 'INFO')
                 except Exception as error:
                     tracker.reset(code)
                     self.log(f'首板观察暂缓 {code}：{error}', 'WARNING')

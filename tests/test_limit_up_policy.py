@@ -24,6 +24,15 @@ def stock(code, **overrides):
     return row
 
 
+def chip_full():
+    """筹码三子项全满分：获利盘60%+、近端无套牢、压力距离12%+。"""
+    return {
+        "profit_ratio_pct": 60.0,
+        "trapped_above_5_pct": 0.0,
+        "pressure_distance_pct": 12.0,
+    }
+
+
 class LimitCandidatePolicyTests(unittest.TestCase):
     def test_admission_boundaries(self):
         self.assertTrue(LimitCandidatePolicy.eligible(stock("a")))
@@ -51,10 +60,17 @@ class LimitCandidatePolicyTests(unittest.TestCase):
             limit_streak=4,
             main_net_ratio_pct=2.0,
         )
+        # 无筹码维度：归一化后与旧四维口径同值，coverage=80
         result = seal_quality_score(strong)
         self.assertEqual(result.score, 100)
-        self.assertEqual(result.coverage_pct, 100)
-        self.assertGreater(result.components["seal_to_float"], 35)
+        self.assertEqual(result.coverage_pct, 80)
+        self.assertEqual(result.components["seal_to_float"], 32)
+        self.assertNotIn("chip", result.components)
+        # 带筹码维度：五维满贯 100/100
+        full = seal_quality_score(strong, chip=chip_full())
+        self.assertEqual(full.score, 100)
+        self.assertEqual(full.coverage_pct, 100)
+        self.assertEqual(full.components["chip"], 20)
 
     def test_limit_up_orders_by_seal_quality(self):
         weak = stock("weak", seal_to_float_pct=0.2, seal_to_turnover_pct=20.0, open_count=1)

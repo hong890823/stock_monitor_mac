@@ -51,8 +51,10 @@ class FirstBoardReclaimTracker:
             self._sent.clear()
             self._date = today
         receipt = record.get('last_first_board_alert') or {}
+        # record_only 回执同样抑制重复评估，否则降级记录会每轮重发一次。
         if ((today, code) in self._sent or (
-                receipt.get('date') == today and receipt.get('delivery_status') == 'sent')):
+                receipt.get('date') == today
+                and receipt.get('delivery_status') in {'sent', 'record_only'})):
             return None
         if (not is_entry_session(now)
                 or record.get('strategy') not in {'LEADER', 'LIMIT_UP_CONTINUATION'}

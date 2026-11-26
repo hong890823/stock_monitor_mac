@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, time
 from enum import Enum
@@ -112,6 +113,8 @@ class TradePermissions:
     probe_cap_ratio: float = 0.0
     probe_cap_amount: float = 0.0
     blockers: tuple[str, ...] = ()
+    # (门控条件ID, 文案) 结构化拦截原因，供 action_blockers 按动作过滤。
+    gate_blockers: tuple[tuple[str, str], ...] = ()
 
 
 def _finite(value: Any) -> Optional[float]:
@@ -445,6 +448,14 @@ def build_trade_permissions(
     trend, entry_can_buy, high_state, market_ok, sector_ok, timeframe,
     intent, total_capital, initial_entry_pct,
 ) -> TradePermissions:
+    """证据能力快照：allow_* 只反映条件是否成立。
+
+    机会类权限（买入/加仓/接回/做T/试错）不按 intent 过滤——快照会被
+    复用于全部动作判定，构建期的意图过滤会把其他动作永久堵死（例如
+    各构建点 intent 恒为 "buy" 时 allow_t 恒 False，「冲高做T」永不触达）。
+    动作意图在请求时由 _opportunity_blocker / evaluate_trade_action 判定。
+    intent 仅保留风险处置快捷通道（risk_exit 等直接放行风险动作）。
+    """
     intent = str(intent or "").lower()
     risk_intent = intent in {"risk_exit", "stop", "break_support", "risk"}
     if risk_intent:
@@ -460,33 +471,75 @@ def build_trade_permissions(
         and getattr(timeframe, "clearance_confirmed", True)
     )
     environment_ok = market_ok is True and sector_ok is True
-    blockers = []
+    gate_blockers = []
     if not aligned:
-        blockers.append("长短趋势未同步向上")
+        gate_blockers.append(("trend", "长短趋势未同步向上"))
     if not entry_can_buy:
-        blockers.append("个股入场结构未成立")
+        gate_blockers.append(("entry", "个股入场结构未成立"))
     if not high_safe:
-        blockers.append("高位结构不允许普通机会")
+        gate_blockers.append(("high", "高位结构不允许普通机会"))
     if not environment_ok:
-        blockers.append("市场或板块条件缺失/偏弱")
+        gate_blockers.append(("env", "市场或板块条件缺失/偏弱"))
     if not minutes_ok:
-        blockers.append("15/30分钟执行条件未完整确认")
+        gate_blockers.append(("minutes", "15/30分钟执行条件未完整确认"))
 
     normal = aligned and entry_can_buy and high_safe and environment_ok and minutes_ok
     ordinary_t = aligned and high_safe and environment_ok and minutes_ok
     allow_probe = trend.major_trend == MajorTrend.BOTTOMING and high_safe
     probe_cap = max(0.0, _finite(total_capital) or 0.0) * max(0.0, _finite(initial_entry_pct) or 0.0) / 100 * 0.25
     return TradePermissions(
-        allow_normal_buy=normal and intent == "buy",
-        allow_add=normal and intent in {"add", "buy"},
-        allow_reentry=ordinary_t and intent in {"reentry", "t_buy", "buyback", "do_t"},
-        allow_t=ordinary_t and intent in {"t_sell", "t_buy", "do_t"},
-        allow_probe=allow_probe and intent in {"probe_buy", "bottom_watch"},
+        allow_normal_buy=normal,
+        allow_add=normal,
+        allow_reentry=ordinary_t,
+        allow_t=ordinary_t,
+        allow_probe=allow_probe,
         risk_only=trend.major_trend == MajorTrend.DOWN,
         probe_cap_ratio=0.25 if allow_probe else 0.0,
         probe_cap_amount=probe_cap if allow_probe else 0.0,
-        blockers=tuple(dict.fromkeys(blockers)),
+        blockers=tuple(message for _, message in gate_blockers),
+        gate_blockers=tuple(gate_blockers),
     )
+
+
+# 每个动作真正受哪些门控拦截：入场结构只挡普通买入/加仓，做T与接回
+# 只看趋势共振、高位安全、市场板块与 15/30 分钟执行条件（ordinary_t）。
+_ACTION_GATES = {
+    "buy": ("trend", "entry", "high", "env", "minutes"),
+    "add": ("trend", "entry", "high", "env", "minutes"),
+    "t": ("trend", "high", "env", "minutes"),
+    "t_sell": ("trend", "high", "env", "minutes"),
+    "do_t": ("trend", "high", "env", "minutes"),
+    "t_buy": ("trend", "high", "env", "minutes"),
+    "reentry": ("trend", "high", "env", "minutes"),
+    "buyback": ("trend", "high", "env", "minutes"),
+}
+
+
+def action_blockers(permissions, action) -> tuple[str, ...]:
+    """按动作返回真正拦截它的门控条件文案（顺序同 gate_blockers）。
+
+    兼容 TradePermissions 与序列化 dict；没有结构化 gate_blockers 的旧
+    缓存/手工权限字典退回完整 blockers 文案。
+    """
+    def field(key, default):
+        if permissions is None:
+            return default
+        if isinstance(permissions, Mapping):
+            return permissions.get(key, default)
+        return getattr(permissions, key, default)
+
+    pairs = field("gate_blockers", ()) or ()
+    normalized = []
+    for item in pairs:
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            normalized.append((str(item[0]), str(item[1])))
+    if not normalized:
+        return tuple(str(x) for x in (field("blockers", ()) or ()))
+    gates = _ACTION_GATES.get(str(action or "").lower())
+    if gates is None:
+        return tuple(message for _, message in normalized)
+    allowed = set(gates)
+    return tuple(message for gate, message in normalized if gate in allowed)
 
 
 def trend_assessment_to_dict(value: TrendAssessment) -> dict:

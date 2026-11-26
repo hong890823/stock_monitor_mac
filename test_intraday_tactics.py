@@ -8,9 +8,12 @@
 """
 
 import unittest
+from dataclasses import asdict
+from types import SimpleNamespace
 from unittest.mock import patch
 from intraday_tactics import IntradayTactics, IntradaySignalType, limit_pct_for_board
 from market_environment import MarketEnvironmentStatus, evaluate_market_environment
+from trend_assessment import MajorTrend, ShortTrend, build_trade_permissions
 
 
 class TestMarketEnvironment(unittest.TestCase):
@@ -177,6 +180,122 @@ class TestTradeWait(unittest.TestCase):
         self.assertIsNotNone(signal2)
         self.assertEqual(signal2.signal_type, IntradaySignalType.TRADE_WAIT)
         self.assertIn("待确认", signal2.title)
+
+
+class TestTSellPermissionGate(unittest.TestCase):
+    """做T权限接线回归：权限快照全绿（生产 intent=buy）时冲高必须出「冲高做T」候选。"""
+
+    def setUp(self):
+        self.tactics = IntradayTactics()
+        self.t_shape = dict(
+            code="sh600519", name="贵州茅台", price=1850.0,
+            change_pct=3.5, volume_ratio=1.0, limit_pct=10.0,
+            support=1750.0, resistance=1850.0, score=3, quantity=300,
+        )
+
+    @staticmethod
+    def _permissions(*, aligned_up=True, entry_ok=True, market_ok=True):
+        trend = SimpleNamespace(
+            major_trend=MajorTrend.UP,
+            short_trend=ShortTrend.UP if aligned_up else ShortTrend.REBOUND,
+        )
+        timeframe = SimpleNamespace(
+            complete=True, m15_confirmations=2,
+            m30_aligned=True, clearance_confirmed=True,
+        )
+        return asdict(build_trade_permissions(
+            trend, entry_ok, "NOT_HIGH", market_ok, True,
+            timeframe, "buy", 100000, 5,
+        ))
+
+    def test_green_permission_snapshot_emits_t_sell_candidate(self):
+        pending = self.tactics.check_signal(
+            **self.t_shape, trade_permissions=self._permissions()
+        )
+        self.assertIsNone(pending)
+        signal = self.tactics.check_signal(
+            **self.t_shape, trade_permissions=self._permissions()
+        )
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal.signal_type, IntradaySignalType.T_SELL)
+        self.assertIn("冲高做T", signal.title)
+
+    def test_t_wait_notification_carries_verdict_and_filtered_blockers(self):
+        permissions = self._permissions(aligned_up=False, entry_ok=False, market_ok=False)
+        self.assertIsNone(self.tactics.check_signal(**self.t_shape, trade_permissions=permissions))
+        signal = self.tactics.check_signal(**self.t_shape, trade_permissions=permissions)
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal.signal_type, IntradaySignalType.TRADE_WAIT)
+        self.assertIn("做T条件待确认", signal.title)
+        self.assertIn("不执行做T", signal.notification_body)
+        self.assertIn("长短趋势未同步向上", signal.notification_body)
+        self.assertIn("市场或板块条件缺失/偏弱", signal.notification_body)
+        self.assertNotIn("个股入场结构未成立", signal.notification_body)
+
+
+class TestWaitNotificationVerdicts(unittest.TestCase):
+    """所有等待类站点的推送正文都要自带结论句，不能只发条件列表。"""
+
+    @staticmethod
+    def _blocked_permissions():
+        trend = SimpleNamespace(major_trend=MajorTrend.UP, short_trend=ShortTrend.REBOUND)
+        timeframe = SimpleNamespace(
+            complete=True, m15_confirmations=2,
+            m30_aligned=True, clearance_confirmed=True,
+        )
+        return asdict(build_trade_permissions(
+            trend, False, "NOT_HIGH", False, True,
+            timeframe, "buy", 100000, 5,
+        ))
+
+    @staticmethod
+    def _params(**overrides):
+        params = dict(
+            code="sh600519", name="贵州茅台", price=10.0, change_pct=-3.5,
+            volume_ratio=1.0, limit_pct=10.0, support=9.9, resistance=12.0,
+            score=3, quantity=500, ma20=10.8, ma20_prev=11.0,
+            trade_permissions=TestWaitNotificationVerdicts._blocked_permissions(),
+        )
+        params.update(overrides)
+        return params
+
+    def test_reclaim_support_wait_carries_verdict(self):
+        signal = IntradayTactics().evaluate(
+            **self._params(change_pct=0.5, broken_support=True)
+        )
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal.signal_type, IntradaySignalType.TRADE_WAIT)
+        self.assertIn("站回支撑待确认", signal.title)
+        self.assertIn("站回支撑仅记录为观察事实", signal.notification_body)
+
+    def test_reentry_wait_carries_verdict(self):
+        # 贴支撑回踩且未有效跌破 M20（否则先触发趋势转弱分支）。
+        signal = IntradayTactics().evaluate(
+            **self._params(ma20=10.1, ma20_prev=10.0)
+        )
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal.signal_type, IntradaySignalType.TRADE_WAIT)
+        self.assertIn("回踩接回待确认", signal.title)
+        self.assertIn("回踩只记录为观察事实，不执行接回", signal.notification_body)
+
+    def test_pullback_buy_wait_carries_verdict(self):
+        signal = IntradayTactics().evaluate(**self._params(quantity=0))
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal.signal_type, IntradaySignalType.TRADE_WAIT)
+        self.assertIn("回踩条件待确认", signal.title)
+        self.assertIn("回踩只记录为观察事实，不执行买入", signal.notification_body)
+
+    def test_complete_sentence_blocker_keeps_verdict_without_duplication(self):
+        """「大趋势向下」等自带结论的完整句不重复追加站点结论。"""
+        signal = IntradayTactics().evaluate(
+            **self._params(quantity=0, trend=SimpleNamespace(major_trend=MajorTrend.DOWN)),
+        )
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal.signal_type, IntradaySignalType.TRADE_WAIT)
+        self.assertEqual(
+            "大趋势向下，仅观察，不执行普通买入、接回或做T",
+            signal.notification_body,
+        )
 
 
 class TestNonHoldingNotificationPolicy(unittest.TestCase):

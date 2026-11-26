@@ -185,6 +185,82 @@ class IntradayTrendGateTests(unittest.TestCase):
         self.assertFalse(permissions.allow_reentry)
         self.assertFalse(permissions.allow_t)
 
+    # ── 大趋势向下的强反弹签名：只升级措辞，不动门控 ─────────────────────────
+
+    @staticmethod
+    def _strong_recent_trend():
+        return {
+            "change_5d_pct": 26.4,
+            "up_days_5d": 4,
+            "closes_above_ma20_5d": 5,
+            "volume_3d_vs_20d": 6.7,
+        }
+
+    @staticmethod
+    def _down_with_evidence(**evidence_kwargs):
+        return TrendAssessment(
+            short_trend=ShortTrend.EXTENDED,
+            major_trend=MajorTrend.DOWN,
+            conflict=TrendConflict.DOWN_MAJOR_REBOUND,
+            reasons=(),
+            missing_data=(),
+            evidence=TrendEvidence(**evidence_kwargs),
+            summary="",
+        )
+
+    def test_down_rebound_signature_upgrades_wording_without_loosening_gate(self):
+        signal = IntradayTactics().evaluate(
+            **intraday_params(support=9.9, quantity=0),
+            trade_permissions=risk_only(),
+            trend=self._down_with_evidence(five_day_no_new_low=True),
+            recent_trend=self._strong_recent_trend(),
+        )
+
+        self.assertIsNotNone(signal)
+        # 门控不变：仍是等待信号，不生成任何买卖动作
+        self.assertEqual(IntradaySignalType.TRADE_WAIT, signal.signal_type)
+        self.assertIn("下跌中的强反弹/反转候选观察", signal.notification_body)
+        self.assertIn("仅观察，不执行普通买入、接回或做T", signal.notification_body)
+        # 回踩观察位与证伪位随文案附带
+        self.assertIn("回踩看M20", signal.notification_body)
+        self.assertIn("反弹证伪", signal.notification_body)
+
+    def test_down_without_rebound_signature_keeps_static_wording(self):
+        weak_recent = {
+            "change_5d_pct": 1.0,
+            "up_days_5d": 1,
+            "closes_above_ma20_5d": 0,
+            "volume_3d_vs_20d": 0.5,
+        }
+        signal = IntradayTactics().evaluate(
+            **intraday_params(support=9.9, quantity=0),
+            trade_permissions=risk_only(),
+            trend=trend(MajorTrend.DOWN),
+            recent_trend=weak_recent,
+        )
+
+        self.assertIsNotNone(signal)
+        self.assertEqual(IntradaySignalType.TRADE_WAIT, signal.signal_type)
+        self.assertEqual(
+            "大趋势向下，仅观察，不执行普通买入、接回或做T",
+            signal.notification_body,
+        )
+
+    def test_down_rebound_signature_requires_no_new_low(self):
+        # 近5日仍在创新低：不命中签名，沿用静态文案（数据缺失同样不命中）
+        signal = IntradayTactics().evaluate(
+            **intraday_params(support=9.9, quantity=0),
+            trade_permissions=risk_only(),
+            trend=self._down_with_evidence(five_day_no_new_low=False),
+            recent_trend=self._strong_recent_trend(),
+        )
+
+        self.assertIsNotNone(signal)
+        self.assertEqual(
+            "大趋势向下，仅观察，不执行普通买入、接回或做T",
+            signal.notification_body,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

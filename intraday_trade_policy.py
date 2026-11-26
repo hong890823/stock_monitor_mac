@@ -9,6 +9,7 @@ from enum import Enum
 
 from intraday_bars import TimeframeEvidence
 from t_round_trip import approved_t_estimate
+from trend_assessment import action_blockers
 
 
 LOT = 100
@@ -97,7 +98,7 @@ def evaluate_trade_action(
             "do_t": _value(permissions, "allow_t", False),
         }.get(intent, False)
         if not allowed:
-            blockers = "；".join(_value(permissions, "blockers", ()) or ())
+            blockers = "；".join(action_blockers(permissions, intent))
             return _wait((blockers or "趋势或高位结构不允许该动作") + "，仅观察，不执行。")
 
     if intent in {"buy", "add", "reentry", "t_buy"}:

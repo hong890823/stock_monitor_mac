@@ -29,6 +29,7 @@ stock / start_menubar.sh
 - 2026-11-23 补充：盘中新增「大盘资金 × 个股资金」四象限建议。大盘聚合快照写入 `_capital_flow_cache.json::market`（只此一条，不存全市场逐股）；近 5/15 分钟窗口必须用 `FundFlowWindowTracker.observe` 的返回值（`context()` 不保留当日净占比）；四象限只对既有信号做降级/暂缓/文案，风险信号优先。低频切换通知状态在 `_flow_advice_state.json`，`history.kind="FLOW_ADVICE_OBSERVATION"` 走 `_notify` 早返回，不写同日计划。
 - 2026-11-24 补充：指数与持仓的高开低走统一走 `gap_fade_policy.py`（打开盘价/昨收/日高/现价，不用“当前涨幅阈值”代替回落事实）。指数由 `market_alert.py::MarketAlertEngine` 每只每日一次；持仓由 `intraday_tactics.py::IntradayTactics.evaluate` 产生 `高开低走` 风险提醒，文案包含“评估做T或减仓”，但 `_intraday_policy_intent` 固定返回 `hold`，不生成股数、不进入净收益门控。`evaluate/check_signal` 必须接受调用方 `market_context` 的全部键（含 `market_index_low_price`）；11-23 09:36 起该签名缺失导致整轮盘中信号被跳过，新增参数时需同步两端签名。
 - 2026-11-24 补充：回踩/补仓参考位分层（`pullback_anchor_policy.py`）。`stock_analysis.py` 结果带 `pullback_anchor`（S 强势锚上行 M20/前高平台、N 震荡锚 20 日低、W 弱势无锚）；**`support` 仍是 20 日最低，风险/破位口径不变**。S 态补仓窗口（`holding_opportunities.py::build_price_window`）与盘中回踩触发带（`intraday_tactics.py` PULLBACK/T_BUY）改锚，W 态不给回踩买入/接回；深度失效线 max(止损价, 20日低) 在窗口/盘中判定/通知三处共用同一线。规则详见 [分层回踩与分批进场执行策略](strategies/分层回踩与分批进场执行策略.md)。
+- 2026-11-26 补充：持仓分析、持仓日报、观察池报告与自选股报告新增筹码文案行（获利盘、压力位、近20日浮盈；个股分析第八节另附上方套牢密度）。数据来自 `chip_distribution.py` 的成交量加权估算（按高低区间分摊 + 线性换手衰减；当日 15:00 前不把当日 K 线计入分布，与完成K线口径一致），文案保留估算免责，不推断主力控盘；自选股行由 `StockMenuBar._chip_line_cache` 随观察池复核预热，miss 时省略不阻塞。
 
 ## 持仓设置、账本和分仓
 
@@ -73,6 +74,8 @@ UI入口为 `StockMenuBar.show_portfolio_allocation_update`。目标保存在独
 
 做T先以 ATR 回踩目标与支撑带上沿中较高价作为预计接回锚点；最终数量经过分仓、可卖量和同日计划剩余量收紧后，重新调用 `estimate_t_round_trip` 计算双边费用、滑点和净收益。估算明确不是实际盈利；没有真实成交价格、费用及未接回配对数量时，接回信号仅观察。
 
+2026-11-26 补充：`trend_assessment.build_trade_permissions` 的 `allow_*` 是证据能力快照，不再按构建期 intent 过滤机会权限（intent 仅保留 risk_exit 等风险快捷通道）。此前各构建点 intent 恒为 "buy"，`allow_t/allow_reentry/allow_probe` 恒为 False，「冲高做T」「回踩接回」候选在持仓扫描中永不触达、冲高只发「做T条件待确认」。动作意图改在请求时判定（`intraday_tactics._opportunity_blocker`、`intraday_trade_policy.evaluate_trade_action`）。拦截文案经 `trend_assessment.action_blockers` 按动作过滤：入场结构只挡普通买入/加仓，做T/接回只列趋势共振、高位安全、市场板块与15/30分钟条件（旧缓存无 `gate_blockers` 时退回完整 `blockers`）；「做T条件待确认」「站回支撑待确认」「回踩接回待确认」「回踩条件待确认」四个等待站点的推送正文统一自带结论句（`intraday_tactics._push_with_verdict`，与 body 同款结论；「大趋势向下/高位结构」等完整句不重复追加），不再只发条件列表。
+
 ## 同日建议与通知反馈
 
 入口：`stock_menubar.py::StockMenuBar._notify`；状态：`daily_advice.py::DailyAdviceStore`。非适用通知会走原交付路径，并非所有通知都生成股票操作计划。
@@ -89,6 +92,8 @@ UI入口为 `StockMenuBar.show_portfolio_allocation_update`。目标保存在独
 预计卖出盈亏入口 `daily_advice.py::sale_estimate` 使用参考成本和提醒报价，和 `t_round_trip.py::estimate_t_round_trip` 的往返价差收益不是同一个概念。通知历史 `alert_history.json` 用于追溯提示，不是交易账本。
 
 2026-11-19 补充：`_notify` 返回 False 时不得把盘中信号当作已提醒——调用方通过 `IntradayTactics.release_signal` 退还 `triggered/daily_count` 后重试；`IntradayTactics.reset_daily` 与 `_portfolio_signals` 在跨交易日时清理，避免第一天的每日上限永久压制后续交易日。
+
+2026-11-26 补充（投递口径）：`_notify` 与 `_deliver_notification` 之间插入 `alert_push_policy.classify_alert`，观察/评估类只写 `alert_history`（`channel="record"`、`delivery_status="record_only"`）并返回真值哨兵 `"record_only"`（不触发退款重试链）；仅记录类经 `IntradayTactics.release_signal_attempt` 退还推送预算（TRADE_WAIT 保持去重前退还口径）。选股「今日信号」由 `selection_menu.build_today_signal_rows` 聚合当日 alert_history 成员记录（首板观察/放量突破/回踩买点/点火，每 code 取最新）置顶展示。`_send_portfolio_notification` 转发 `intraday_signal` 一律仅记录（盘中管线是唯一推送源），组合状态只推 EXIT/REDUCE 且与盘中处置推送按日去重（`StockMenuBar._daily_disposal_pushed`）。首板回执 `last_first_board_alert.delivery_status` 新增 `record_only` 取值，去重谓词按 `{"sent","record_only"}` 抑制重复。点火分级双段见 `docs/strategies/个股盘中预警策略.md`「二点五」。
 
 定位建议：同时检查当日计划、提醒历史、持仓及行情日期，而不是只搜索一条旧通知；测试从 `tests/test_daily_advice_integration.py` 开始。
 
@@ -135,6 +140,8 @@ maybe_refresh_indicators（指标 / 513 / 趋势筛选）
 - `ObservationPool.candidate_alerts_allowed` 在同一观察池锁下为两类候选提醒共享开关及预算；已交付回执保存到 `screen_observation_state.json`。首板低点计时仅在内存，不跨重启、午休、行情断更续算。拿到观察池锁后重新读取时钟检查报价与提醒时段。发送后保存失败时保留内存去重并记录错误，后续检测通过 `flush_first_board_receipts` 独立重试落盘而不重发；重试成功前崩溃的去重无法保证，不能声称跨系统事务投递。
 
 2026-11-24 补充：日线 `ObservationPool._assess` 与盘中 `ObservationEntryTracker.evaluate` 在原有入场/时机门控之后调用 `acceleration_policy.entry_blocker`，加速末端只暂缓晋级与买点确认（不淘汰候选）；`LEADER`、`LIMIT_UP_CONTINUATION` 与 `PULLBACK_M20` 回踩确认豁免。`ENTRY_BLOCK_ENABLED=False` 只关闭这一层，不影响日报 `watch_label` 与 `intraday_tactics` 的文案证据。
+
+2026-11-26 补充：封板质量分 `limit_up_policy.seal_quality_score` 并入筹码维度，五维归一化到 0-100（各维权重见函数内 maximums）；无筹码数据时 `coverage_pct=80`，归一化分数与旧四维口径同值，`candidate_ranking_policy` 的 `reliable_seal`（70/80）阈值与 `LimitCandidatePolicy.eligible` 准入均不变。`parse_pools` 抓取时刻没有K线，按无筹码计分；`StockMenuBar._refresh_observation_pool` 拿到日线后在 `_candidate_evidence_payloads` 之前调 `_enhance_hits_with_chips` 重打分并覆写命中 `seal_quality_score/coverage`（需 `_observation_hits` 随 hit 携带封流/封成原始分量），重打分值经候选证据进排名并随命中落入观察记录 `chip_metrics/chip_line`。`rank_limit_up` 按 归一化分×coverage 排序（等价原始总分）；`rank_limit_down` 与涨跌停池行字段不受影响。
 
 ## 文件职责与读取顺序
 

@@ -5,6 +5,7 @@
 from datetime import datetime
 import math
 from capital_intent import infer as infer_capital_intent
+from chip_distribution import format_chip_line
 from portfolio_priority import decision_for_result, summary_for_results, sort_key, VERSION
 
 from deep_loss_policy import (
@@ -178,6 +179,7 @@ def evaluate_position(position, technical, live_data, portfolio, fundamental_hea
     position_pct = market_value / total_capital * 100 if total_capital > 0 else None
     support = technical["support"]
     resistance = technical["resistance"]
+    chip_line = format_chip_line(technical.get("chip") or {})
     score = technical["score"]
     volume_ratio = _effective_volume_ratio(technical) or 0
     change_pct = technical.get("price_change", 0)
@@ -422,6 +424,7 @@ def evaluate_position(position, technical, live_data, portfolio, fundamental_hea
         "situation_notes": situation,
         "support": support,
         "resistance": resistance,
+        "chip_line": chip_line,
         "pullback_anchor": technical.get("pullback_anchor"),
         "score": score,
         "volume_ratio": volume_ratio,
@@ -465,6 +468,8 @@ def evaluate_position(position, technical, live_data, portfolio, fundamental_hea
         "entry_invalid_rule": invalid_rule,
         "entry_can_buy": entry_can_buy,
         "trade_permissions": trade_permissions,
+        "support_valid": technical.get("support_valid"),
+        "support_validity": technical.get("support_validity"),
         "trend_weak": trend_weak,
         "ma5": technical.get("ma5"),
         "ma20": entry_info.get("ma20", technical.get("ma20")),
@@ -529,6 +534,8 @@ def format_portfolio_report(results, portfolio, analyzed_at=None):
             f"状态含义：{decision['reason']}",
             f"支撑 {result['support']:.2f}｜压力 {result['resistance']:.2f}｜量比 {result['volume_ratio']:.2f}",
         ])
+        if result.get("chip_line"):
+            lines.append(f"  {result['chip_line']}（估算）")
         entry_label = result.get("entry_label")
         if entry_label:
             lines.append(f"入场结构：{entry_label}")
