@@ -1668,6 +1668,52 @@ class ObservationPool:
         self.records = records
         self._save(records)
 
+    def record_entry_alert_review(self, code, *, status, reason, at, close=None):
+        """记录当日买点回执的尾盘复核结果（幂等：已有 review_status 则跳过）。
+
+        前置条件同复核范围：last_entry_alert 为当日、delivery_status=sent、
+        尚未复核；不满足返回 False。新字段为 review_status/review_at/
+        review_reason/review_close，与 evaluate 的同日去重字段（date/
+        delivery_status）互不干扰。
+        """
+        if self.load_error:
+            raise ValueError(self.load_error)
+        record = self.records.get(code)
+        receipt = (record or {}).get("last_entry_alert") or {}
+        today = str(at)[:10]
+        if (not record or receipt.get("date") != today
+                or receipt.get("delivery_status", "sent") != "sent"
+                or receipt.get("review_status")):
+            return False
+        records = deepcopy(self.records)
+        entry = records[code]["last_entry_alert"]
+        entry["review_status"] = status
+        entry["review_at"] = at
+        entry["review_reason"] = reason
+        if close is not None:
+            entry["review_close"] = close
+        self.records = records
+        self._save(records)
+        return True
+
+    def entry_review_statuses(self, at=None):
+        """当日已复核的买点回执状态映射 {code: review_status}。
+
+        范围：last_entry_alert.date == 当日、delivery_status=sent、已复核；
+        供「今日信号」的尾盘复核标注用。
+        """
+        if self.load_error:
+            return {}
+        today = (at or datetime.now()).strftime("%Y-%m-%d")
+        statuses = {}
+        for code, record in self.records.items():
+            receipt = record.get("last_entry_alert") or {}
+            if (receipt.get("date") == today
+                    and receipt.get("delivery_status", "sent") == "sent"
+                    and receipt.get("review_status")):
+                statuses[code] = receipt["review_status"]
+        return statuses
+
     def candidate_alerts_allowed(self, now):
         if self.load_error or not self.config.get('candidate_alerts_enabled', True):
             return False

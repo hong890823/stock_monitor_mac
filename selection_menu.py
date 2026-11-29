@@ -25,7 +25,12 @@ TODAY_SIGNAL_LABELS = {
     "回踩支撑": "回踩买点",
     "IGNITION": "点火观察",
     "IGNITION_OUTCOME": "点火结果",
+    "OBSERVATION_ENTRY": "买点确认",
 }
+
+# 买点语义的信号行：命中尾盘复核映射时追加「尾盘复核」标注（2026-11-30）
+BUY_POINT_KEYS = {"OBSERVATION_ENTRY", "回踩支撑", "放量突破"}
+_REVIEW_STATUS_LABELS = {"valid": "仍成立", "invalidated": "已失效"}
 
 
 @dataclass
@@ -125,10 +130,13 @@ def _today_signal_label(record, key_field):
     return TODAY_SIGNAL_LABELS.get(key_field, key_field or "信号")
 
 
-def build_today_signal_rows(records, at=None) -> tuple:
+def build_today_signal_rows(records, at=None, entry_reviews=None) -> tuple:
     """聚合当日提醒记录中的可操作观察信号，每只股票取最新一条。
 
     records：alert_history 记录列表（含 kind/signal_type/at 等字段）。
+    entry_reviews：当日买点回执的尾盘复核映射 {code: "valid"|"invalidated"}
+    （来自 ObservationPool.entry_review_statuses），买点语义行（BUY_POINT_KEYS）
+    命中时追加「尾盘复核：仍成立/已失效」标注；默认 None 保持旧行为。
     返回 (行文本列表, 去重后的股票数)；行文 `⚡ 名称(代码)｜标签｜HH:MM`。
     """
     today = (at or datetime.now()).date().isoformat()
@@ -161,6 +169,11 @@ def build_today_signal_rows(records, at=None) -> tuple:
         name = str(record.get("name") or code)
         hhmm = stamp[11:16] if len(stamp) >= 16 else ""
         label = _today_signal_label(record, key_field)
+        if key_field in BUY_POINT_KEYS:
+            review = (entry_reviews or {}).get(code)
+            review_label = _REVIEW_STATUS_LABELS.get(str(review or ""))
+            if review_label:
+                label = f"{label}｜尾盘复核：{review_label}"
         rows.append(f"⚡ {name}({code})｜{label}｜{hhmm}".rstrip("｜"))
     return rows, len(rows)
 

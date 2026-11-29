@@ -362,12 +362,8 @@ class PortfolioMutationRefreshTests(unittest.TestCase):
 
     def test_delete_refreshes_update_menu(self):
         app = self._app([position()])
-        app._window = mock.Mock(
-            side_effect=[
-                self._dialog("中国卫星"),
-                self._dialog("确认"),
-            ]
-        )
+        app._window = mock.Mock(return_value=self._dialog("中国卫星"))
+        app._confirm = mock.Mock(return_value=True)
         app._resolve_portfolio_stock = mock.Mock(
             return_value=("sh600118", "中国卫星")
         )
@@ -381,12 +377,8 @@ class PortfolioMutationRefreshTests(unittest.TestCase):
         original = position()
         app = self._app([original])
         app._save_portfolio.return_value = False
-        app._window = mock.Mock(
-            side_effect=[
-                self._dialog("中国卫星"),
-                self._dialog("确认"),
-            ]
-        )
+        app._window = mock.Mock(return_value=self._dialog("中国卫星"))
+        app._confirm = mock.Mock(return_value=True)
         app._resolve_portfolio_stock = mock.Mock(
             return_value=("sh600118", "中国卫星")
         )
@@ -396,6 +388,22 @@ class PortfolioMutationRefreshTests(unittest.TestCase):
         self.assertEqual(app.portfolio["positions"], [original])
         app._refresh_portfolio_update_menu.assert_not_called()
         self.assertIn("保存失败", app._alert.call_args.kwargs["message"])
+
+    def test_delete_cancel_confirm_keeps_position(self):
+        # 确认框点「取消」（2026-11-30 起确认为按钮点击，不再要求输入"确认"）
+        original = position()
+        app = self._app([original])
+        app._window = mock.Mock(return_value=self._dialog("中国卫星"))
+        app._confirm = mock.Mock(return_value=False)
+        app._resolve_portfolio_stock = mock.Mock(
+            return_value=("sh600118", "中国卫星")
+        )
+
+        app.show_portfolio_delete(None)
+
+        self.assertEqual(app.portfolio["positions"], [original])
+        app._save_portfolio.assert_not_called()
+        app._refresh_portfolio_update_menu.assert_not_called()
 
     def test_capital_save_failure_restores_old_value(self):
         app = self._app()

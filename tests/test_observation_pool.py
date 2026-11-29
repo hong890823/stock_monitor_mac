@@ -399,3 +399,61 @@ class ObservationPoolTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pool.review([_hit()], datetime(2026, 10, 14, 18))
             self.assertEqual(path.read_text(), '{"records":')
+
+
+class EntryAlertReviewReceiptTests(unittest.TestCase):
+    """买点回执尾盘复核字段（2026-11-30）：review_status 系列读写与幂等。"""
+
+    def _pool_with_receipt(self, path=None):
+        pool = ObservationPool(path)
+        pool.review([_hit()], datetime(2026, 10, 12, 18),
+                    histories={"sh600001": _bars("2026-10-12")},
+                    benchmark=_bars("2026-10-12"))
+        pool.review([], datetime(2026, 10, 13, 18),
+                    histories={"sh600001": _bars("2026-10-13")},
+                    benchmark=_bars("2026-10-13"))
+        record = pool.records["sh600001"]
+        pool.record_entry_alert({
+            "code": "sh600001", "name": "测试股份",
+            "first_observed_date": record["first_observed_date"],
+            "date": "2026-10-14", "at": "2026-10-14T10:05:00",
+            "stop_price": 10.5,
+        })
+        return pool
+
+    def test_record_entry_alert_review_writes_fields_and_is_idempotent(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            pool = self._pool_with_receipt(path)
+            saved = pool.record_entry_alert_review(
+                "sh600001", status="invalidated", reason="测试理由",
+                at="2026-10-14T15:10:00", close=10.4)
+            self.assertTrue(saved)
+            receipt = pool.records["sh600001"]["last_entry_alert"]
+            self.assertEqual(receipt["review_status"], "invalidated")
+            self.assertEqual(receipt["review_reason"], "测试理由")
+            self.assertAlmostEqual(receipt["review_close"], 10.4)
+            # 幂等：二次写入拒绝，原结果不变
+            self.assertFalse(pool.record_entry_alert_review(
+                "sh600001", status="valid", reason="x", at="2026-10-14T15:11:00"))
+            self.assertEqual(
+                pool.records["sh600001"]["last_entry_alert"]["review_status"],
+                "invalidated")
+            # 持久化后重载仍在
+            reloaded = ObservationPool(path)
+            self.assertEqual(
+                reloaded.records["sh600001"]["last_entry_alert"]["review_status"],
+                "invalidated")
+
+    def test_entry_review_statuses_only_today_sent_reviewed(self):
+        with TemporaryDirectory() as directory:
+            pool = self._pool_with_receipt(Path(directory) / "state.json")
+            self.assertEqual(pool.entry_review_statuses(datetime(2026, 10, 14)), {})
+            pool.record_entry_alert_review(
+                "sh600001", status="valid", reason="收盘守住关键线与失效参考位，趋势未转弱",
+                at="2026-10-14T15:10:00", close=11.28)
+            self.assertEqual(
+                pool.entry_review_statuses(datetime(2026, 10, 14)),
+                {"sh600001": "valid"})
+            # 非当日不进映射
+            self.assertEqual(pool.entry_review_statuses(datetime(2026, 10, 15)), {})

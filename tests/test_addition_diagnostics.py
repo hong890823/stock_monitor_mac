@@ -22,6 +22,10 @@ class AdditionDiagnosticsTests(unittest.TestCase):
             total_capital=200000, available_capital=50000, max_position_pct=20,
             daily_history=pd.DataFrame(rows),
             technical={"entry_can_buy": True, "entry_stop_price": 26.6,
+                       # 显式钉死周线失效位：本 fixture 周K算出的 MA20×0.98≈28.02，
+                       # 仅比 price=28 高 0.08%，公式微调就会让该值落进区间、
+                       # 收紧止损距离并翻转「风险预算不足一手」类断言。
+                       "weekly_stop_price": 26.4,
                        "technical_assessment": {"technical_score": 80,
                                                 "allows_add_position": True}},
             fundamental=FundamentalSnapshot(

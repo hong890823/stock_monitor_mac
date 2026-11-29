@@ -4,6 +4,7 @@ import unittest
 
 import pandas as pd
 
+from entry_structure import INVALID_BREAK_PCT
 from portfolio_addition import (
     LOSS_QUARTER_SENTINEL,
     AdditionRecommendation,
@@ -21,6 +22,8 @@ from portfolio_addition import (
     select_addition_candidate,
     snapshot_from_result,
     suggest_add_quantity,
+    trusted_stop_price,
+    weekly_stop_from_bars,
 )
 
 
@@ -550,3 +553,142 @@ class FundamentalsCaliberRegressionTests(unittest.TestCase):
         # roe 分量差异：(72 - 0.72)/3 × 0.25 = 5.94 分
         self.assertAlmostEqual(score_percent - score_decimal, 5.94, places=1)
         self.assertGreater(score_percent, score_decimal)
+
+
+class WeeklyStopFromBarsTests(unittest.TestCase):
+    """周线结构失效位 = 近20根完整周K收盘均值 × (1 - INVALID_BREAK_PCT)。"""
+
+    @staticmethod
+    def _bars(closes):
+        return tuple(
+            Bar(f"2026-01-{index + 1:02d}", 0.0, 0.0, 0.0, close, 1000.0)
+            for index, close in enumerate(closes)
+        )
+
+    def test_weekly_stop_is_completed_week_ma20_times_tolerance(self):
+        closes = [10.0 + index for index in range(20)]  # 10..29，均值 19.5
+        expected = sum(closes) / len(closes) * (1 - INVALID_BREAK_PCT)
+        self.assertAlmostEqual(weekly_stop_from_bars(self._bars(closes)), expected)
+
+    def test_weekly_stop_requires_twenty_completed_bars(self):
+        self.assertEqual(
+            weekly_stop_from_bars(self._bars([10.0] * 19)),
+            0.0,
+        )
+
+    def test_weekly_stop_ignores_unfinished_week(self):
+        rows = []
+        trading_days = pd.bdate_range("2026-01-05", periods=103)  # 20个完整周 + 当周3天
+        for index, date in enumerate(trading_days):
+            rows.append({
+                "date": date.strftime("%Y-%m-%d"),
+                "open": 10.0, "high": 10.2, "low": 9.8,
+                "close": 999.0 if index >= 100 else 10.0,
+                "volume": 1000.0,
+            })
+        now = trading_days[-1].to_pydatetime().replace(hour=15)
+        resampled = resample_ohlcv(pd.DataFrame(rows), "W", now)
+        # 未完成周的极端收盘价（999）只在 current 里，不进失效位计算
+        self.assertIsNotNone(resampled.current)
+        self.assertEqual(resampled.current.close, 999.0)
+        self.assertGreaterEqual(len(resampled.completed), 20)
+        self.assertAlmostEqual(
+            weekly_stop_from_bars(resampled.completed),
+            10.0 * (1 - INVALID_BREAK_PCT),
+        )
+
+
+class TrustedStopPriceTests(unittest.TestCase):
+    """日线失效位与周线结构失效位取更近现价（较大）且低于现价者。"""
+
+    def test_computed_weekly_stop_used_when_technical_key_absent(self):
+        self.assertAlmostEqual(
+            trusted_stop_price({"entry_stop_price": 20.0}, 25.0, computed_weekly_stop=22.0),
+            22.0,
+        )
+
+    def test_explicit_technical_weekly_stop_overrides_computed(self):
+        # 显式键 21.5 优先于更高的计算值 23.5
+        self.assertAlmostEqual(
+            trusted_stop_price(
+                {"entry_stop_price": 20.0, "weekly_stop_price": 21.5},
+                25.0,
+                computed_weekly_stop=23.5,
+            ),
+            21.5,
+        )
+
+    def test_weekly_stop_at_or_above_price_is_ignored(self):
+        self.assertAlmostEqual(
+            trusted_stop_price({"entry_stop_price": 20.0}, 25.0, computed_weekly_stop=25.0),
+            20.0,
+        )
+        self.assertAlmostEqual(
+            trusted_stop_price({"entry_stop_price": 20.0}, 25.0, computed_weekly_stop=26.0),
+            20.0,
+        )
+
+    def test_trusted_stop_zero_when_nothing_valid(self):
+        self.assertEqual(trusted_stop_price({}, 25.0), 0.0)
+        self.assertEqual(trusted_stop_price({}, 25.0, computed_weekly_stop=26.0), 0.0)
+
+
+class WeeklyStopAssessHoldingTests(unittest.TestCase):
+    """计算出的周线失效位融入 assess_holding 的可信止损位。"""
+
+    @staticmethod
+    def _flat_history(days=1250):
+        return pd.DataFrame([{
+            "date": date.strftime("%Y-%m-%d"),
+            "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "volume": 1000.0,
+        } for date in pd.bdate_range("2020-01-01", periods=days)])
+
+    @staticmethod
+    def _fundamental():
+        return FundamentalSnapshot(
+            analyzed_at="2026-10-15", score=90, health_level="SOUND",
+            revenue_yoy=15, profit_yoy=20, deduct_ratio=0.95,
+            gross_margin=35, net_margin=18, ocf_to_profit=1.1, roe=15,
+            current_pe=15, current_pb=2, pe_percentile=25,
+            pb_percentile=25, fair_low=8, fair_high=12,
+        )
+
+    def _item(self, history, technical):
+        return HoldingAssessmentInput(
+            code="sh600001", name="甲", quantity=1000, cost=10, price=10.5,
+            total_capital=100000, available_capital=50000, max_position_pct=20,
+            daily_history=history, technical=technical, fundamental=self._fundamental(),
+        )
+
+    def test_assess_holding_applies_computed_weekly_stop_when_key_absent(self):
+        # 平盘 history：周线MA20 = 10.0 → 周线失效位 9.8，落在 (entry 9.0, price 10.5) 之间
+        item = self._item(self._flat_history(), {
+            "score": 6,
+            "entry_can_buy": True,
+            "trend_weak": False,
+            "entry_stop_price": 9.0,
+        })
+        result = assess_holding(item, datetime(2026, 10, 15, 15))
+        self.assertAlmostEqual(result.stop_price, 10.0 * (1 - INVALID_BREAK_PCT))
+
+    def test_assess_holding_short_weekly_history_falls_back_to_entry_stop(self):
+        # 60个日线 ≈ 12根完整周K < 20：周线侧不可用，退回日线失效位
+        item = self._item(self._flat_history(days=60), {
+            "score": 6,
+            "entry_can_buy": True,
+            "trend_weak": False,
+            "entry_stop_price": 9.0,
+        })
+        result = assess_holding(item, datetime(2026, 10, 15, 15))
+        self.assertAlmostEqual(result.stop_price, 9.0)
+
+    def test_assess_holding_explicit_weekly_key_wins_over_bars(self):
+        item = self._item(self._flat_history(), {
+            "score": 6,
+            "entry_can_buy": True,
+            "trend_weak": False,
+            "entry_stop_price": 9.0,
+            "weekly_stop_price": 9.9,
+        })
+        result = assess_holding(item, datetime(2026, 10, 15, 15))
+        self.assertAlmostEqual(result.stop_price, 9.9)

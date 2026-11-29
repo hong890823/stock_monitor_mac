@@ -4,6 +4,33 @@
 > `CHANGES_2026-11-24.md`、`CHANGES_2026-11-23.md`、`CHANGES_2026-10-26.md`、`CHANGES_2026-10-23.md`、`CHANGES_2026-10-22.md`、`CHANGES_2026-10-21.md`、`CHANGES_2026-10-20.md`、`CHANGES_2026-10-19.md`、`CHANGES_2026-10-15.md`、`CHANGES_2026-10-13.md`、
 > `CHANGES_2026-10-12.md`、`CHANGES_2026-10-10.md`、`CHANGES_2026-10-09.md`、`CHANGES_2026-10-08.md`、`CHANGES_2026-09-30.md`、`CHANGES_2026-09-29.md`、`CHANGES_2026-09-28.md`
 
+## [2026-11-30] - 买点提醒改进：窗口新鲜度标注 + 尾盘失效复核
+
+- **问题**：观察池买点确认提醒到手时多已是买点窗口末期（层层 AND 门控的结构性代价）；且盘中看可买、尾盘复核翻转后无任何告知（盘中态是未完成K线上的临时态）。用户拍板 B+C（A 预备买点层暂不做）。
+- **策略层**：B 窗口新鲜度——提醒正文/弹框附「现价较回踩支撑 ±X%（锚点带±2.5%）」，超 `PULLBACK_NEAR_PCT` 明示「属确认末期，不追」，evidence 记 `support_distance_pct`。C 尾盘失效复核——当日已送达买点回执在收盘（≥15:05）按三判据复核：收盘跌回关键线（0.5% 容差，与盘中守线同源）、跌破 stop_price、或 trend_weak（entry_structure 口径）→ 失效；仅失效补发「⚠️ 买点失效复核」（info 级），仍成立只标注不推送；资金转弱一腿不复核。
+- **接入**：`observation_alerts.py` 距离标注 + 纯函数 `review_entry_close`；`observation_pool.py` `record_entry_alert_review`/`entry_review_statuses`（review_status 幂等锚，先落盘再通知）；`alert_push_policy.py` `OBSERVATION_ENTRY_REVIEW`→PUSH、`TODAY_SIGNAL_KINDS` 加 `OBSERVATION_ENTRY`、新增 `AFTER_HOURS_PUSH_KINDS` 盘后放行；`stock_menubar.py` `_notify` 按 kind 放行双市场门、`_run_entry_alert_close_review` 挂 `_refresh_observation_pool`（当日K线未出→15 分钟重试而非等明天）、买点 history 补 name；`selection_menu.py` 今日信号「买点确认」行 + 「尾盘复核：仍成立/已失效」后缀。
+- **行为变化**：「今日信号」组纳入观察池买点确认行（原为降级信号回看，现为当日信号汇总）。
+- **验证**：新增 23 项（距离标注 3、复核纯函数 7、回执读写 2、今日信号 4、投递分类 2、集成 5，含盘后放行与幂等重跑回归）；`tests/` 全量 2098 项通过（1 项跳过）；未启动应用、未触发真实通知。弹框与系统通知实际送达属人工验证范围。
+
+## [2026-11-30] - 危险操作确认改为按钮确认框（不再输入"确认"）
+
+- **问题**：「持仓设置」的删除监控股票（`show_portfolio_delete`）和移出监控（`show_portfolio_unmonitor`）在输入股票名后弹的是**输入框**，要求手打"确认"才能执行，交互别扭。
+- **接入**：`stock_menubar.py` 新增 `_confirm(title, message, ok, cancel, danger)`——NSAlert 两按钮确认框（无输入框），点 ok 即执行，danger=True 用警告样式；两个流程的确认环节从「打字确认」换成 `_confirm`（删除用警告样式，移出监控用信息样式）。底层删除/账本逻辑不变。
+- **验证**：`tests/test_portfolio_update_menu.py` 等 3 个测试文件的对话框假件同步（去掉"确认"打字假件，改 `_confirm` 返回 True/False），新增 `test_delete_cancel_confirm_keeps_position`（点取消保留持仓）；`tests/` 全量 2075 项通过（1 项跳过）；未启动应用。NSAlert 弹窗交互属人工验证范围。
+
+## [2026-11-30] - 监控菜单删除股票：范围与序号输入修复
+
+- **问题**：「监控」下拉菜单的「➖ 删除股票」对话框只把 `show_in_bar`（顶部栏显示）的个股列为候选，监控列表里未上顶部栏的个股搜不到、删不了；列表展示序号（"1. 名称 (代码)"）但输入解析不认数字序号，输入 "3" 直接"未找到"；文案承诺"拼音首字母"但匹配逻辑未实现拼音。
+- **接入**：`stock_menubar.py` 新增纯函数 `watchlist_deletable_stocks`（候选=监控列表全部个股，排除指数 sh000/sz399，不按 show_in_bar 过滤）与 `parse_watchlist_delete_keyword`（序号/代码/名称子串解析；纯数字序号越界时退回子串匹配，如 600522 仍可按代码命中）；`StockMenuBar.delete_stock_dialog` 重写输入处理：序号直接删除、单命中直接删除、多命中二次选择框同样支持序号、无命中时经 `search_stock`（新浪联想，支持拼音）与监控列表求交。底层 `_delete_stock_by_code` 不变（本就能删任意 watchlist 个股）。
+- **验证**：新增 `tests/test_delete_stock_dialog.py` 12 项（纯函数层 + 假窗口驱动全流程，含「序号删除未上顶部栏个股」回归）；`tests/` 全量 2074 项通过（1 项跳过）；未启动应用、未触发真实通知。对话框实际弹窗交互（rumps/NSTextField）属人工验证范围。
+
+## [2026-11-30] - 加仓评估周线失效位补全（trusted_stop_price 断头路修复）
+
+- **问题**：`portfolio_addition.py::trusted_stop_price` 按策略文档应取「日线失效位与周线结构失效位中更近者」，但 `weekly_stop_price` 全仓库只有消费方没有生产方（仅测试 fixture 出现），中线周线破位止损实际不生效，只用日线入场失效位（短线口径）。
+- **策略层**：周线结构失效位 = 近 20 根完整周K收盘均值（周线MA20）× (1 − 2%)，容差与日线「有效跌破 M20」共用 `entry_structure.INVALID_BREAK_PCT`（口径对称，用户拍板）；只用已收盘周；完整周K不足 20 根该侧不可用；显式 `weekly_stop_price` 优先于计算值。已定义在 `docs/strategies/持仓多周期加仓评估.md`「买入数量」段。
+- **接入**：`portfolio_addition.py` 新增纯函数 `weekly_stop_from_bars`；`trusted_stop_price` 扩可选参数 `computed_weekly_stop`（零破坏，仅 1 个调用点）；`assess_holding` 复用已有 `resampled["W"].completed` 喂入（不二次重采样，保持 `fake_resample` patch 语义）。仅加仓链路，不动报告展示。
+- **验证**：`tests/test_portfolio_addition.py` 新增 10 项（helper/trusted/assess_holding 三层）；`tests/test_addition_diagnostics.py` fixture 显式钉死 `weekly_stop_price`（其周K算值 28.02 仅比现价高 0.08%，防公式微调翻转断言）；`tests/` 全量 2062 项通过（1 项跳过），加仓相关 6 个模块 87 项通过；未启动应用、未触发真实通知。周线失效位对实盘补仓建议的影响待观察。
+
 ## [2026-11-24] - 分层回踩锚点与追高劝阻（强势股回踩价修复）
 
 - **问题**：回踩/补仓建议统一锚「近 20 日最低」（`stock_analysis.py`），强势上涨股的锚点比现价低 20%+（海立股份案例：现价 15.07 / 参考支撑 11.04），等不到加仓位；真跌到那里趋势已坏，反而不该买。

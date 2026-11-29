@@ -49,6 +49,7 @@ rg -n 'reconcile_position|sale_estimate' daily_advice.py tests/test_daily_advice
 | 筹码分布与封板质量筹码维度 | `python3 -m unittest tests.test_chip_distribution tests.test_seal_quality_chip tests.test_limit_up_policy tests.test_candidate_ranking_policy tests.test_observation_pool_v3 -q` |
 | 选股防追高、首板观察与独立刷新 | `/usr/bin/python3 -B -m unittest tests.test_selection_entry_timing tests.test_first_board_reclaim tests.test_selection_timing_integration -q` |
 | 投递分类（推送/仅记录）、支撑有效性、今日信号、点火分级 | `/usr/bin/python3 -B -m unittest tests.test_alert_push_policy tests.test_support_validity tests.test_record_only_delivery tests.test_today_signal_rows tests.test_ignition_quality tests.test_intraday_notification tests.test_intraday_ignition -q` |
+| 观察池买点提醒、尾盘失效复核与今日信号标注 | `python3 -m unittest tests.test_observation_alerts tests.test_observation_alert_integration tests.test_observation_pool tests.test_today_signal_rows tests.test_alert_push_policy tests.test_selection_menu -q` |
 | 程序AI问答与文档检索 | `python3 -m unittest tests.test_ai_analysis -q` |
 | 菜单层级、替代窗口和更新协调 | `python3 -m unittest tests.test_menu_bar_integration tests.test_menu_bar_fallback tests.test_menu_update_coordinator -q` |
 

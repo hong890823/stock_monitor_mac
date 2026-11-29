@@ -7,7 +7,7 @@ import math
 from capital_flow import flow_direction, is_fresh
 from continuation_hold_policy import format_continuation_hold_info
 from entry_review import STRATEGY_VERSION
-from entry_structure import compute_entry_input, evaluate
+from entry_structure import PULLBACK_NEAR_PCT, compute_entry_input, evaluate
 from intraday_divergence_policy import BREACH_TOLERANCE
 from intraday_tactics import limit_pct_for_board
 from observation_pool import completed_bars
@@ -208,10 +208,33 @@ class ObservationEntryTracker:
         divergence_line = (
             f"盘中分歧：正常分歧，关键线{support_kind}（{support_price:.2f}）"
         )
+        # 窗口新鲜度（2026-11-30）：现价距回踩支撑的带符号距离；超出锚点带
+        # 容差（PULLBACK_NEAR_PCT）说明确认已到买点窗口末期，不再追入。
+        dist_pct = (live["price"] / support_price - 1) * 100
+        anchor_pct = PULLBACK_NEAR_PCT * 100
+        beyond_band = dist_pct > anchor_pct
+        if beyond_band:
+            body_distance_line = (
+                f"现价较回踩支撑{support_kind}（{support_price:.2f}）{dist_pct:+.1f}%，"
+                "已超出锚点带外沿，属确认末期，不追"
+            )
+            popup_distance_line = (
+                f"现价距回踩支撑{support_kind} {dist_pct:+.1f}%，"
+                "已超出锚点带外沿，属确认末期，不追"
+            )
+        else:
+            body_distance_line = (
+                f"现价较回踩支撑{support_kind}（{support_price:.2f}）{dist_pct:+.1f}%"
+                f"（锚点带±{anchor_pct:.1f}%）"
+            )
+            popup_distance_line = (
+                f"现价距回踩支撑{support_kind} {dist_pct:+.1f}%（锚点带±{anchor_pct:.1f}%）"
+            )
         body = (
             f"{trend_line}\n{high_line}\n"
             + (f"{hold_line}\n" if hold_line else "")
             + f"{divergence_line}\n"
+            + f"{body_distance_line}\n"
             +
             f"已观察{record['observation_days']}个完整交易日；盘中买点已确认，回踩{support_kind}（{support_price:.2f}）后站稳，"
             f"连续{len(samples)}次、跨{int(span // 60)}分钟观察未继续走低。\n"
@@ -221,6 +244,7 @@ class ObservationEntryTracker:
         popup_body = (f"{trend_line}\n{high_line}\n"
                       + (f"{hold_line}\n" if hold_line else "")
                       + f"{divergence_line}\n"
+                      + f"{popup_distance_line}\n"
                       +
                       f"买点确认：回踩{support_kind} {support_price:.2f} 后站稳，{len(samples)}次/{int(span // 60)}分钟确认\n"
                       f"资金连续净流入，最新{flow.net_yi:.3f}亿，出现承接迹象\n"
@@ -247,6 +271,8 @@ class ObservationEntryTracker:
                     "divergence_state": divergence_state,
                     "divergence_support_kind": support_kind,
                     "divergence_support_price": support_price,
+                    "support_distance_pct": dist_pct,
+                    "anchor_band_pct": anchor_pct,
                     "confirmation_state": "BUY_POINT_CONFIRMED",
                 },
                 "first_observed_date": record["first_observed_date"], "price": live["price"],
@@ -254,3 +280,100 @@ class ObservationEntryTracker:
                 "subtitle": f"{record.get('name') or '该股票'} 现价{live['price']:.2f}",
                 "body": body, "popup_body": popup_body, "stop_price": entry.stop_price,
                 "flow_at": flow.as_of.isoformat(timespec="seconds")}
+
+
+def review_entry_close(*, record, bars, now):
+    """尾盘失效复核（2026-11-30）：当日买点确认回执的收盘复核。
+
+    失效 ⇔ 收盘 < 盘中关键线 × (1 − BREACH_TOLERANCE)   跌回关键线下方
+         （与盘中守线判定同容差，语义对称：当时守住、收盘跌回才算翻转）
+         ∨ 收盘 < stop_price                          跌破买点提醒承诺的失效参考位
+         ∨ trend_weak                                 entry_structure 口径
+                                                     （单日有效跌破M20或连续收于下方）
+
+    返回 None = 不适用（无当日已送达且未复核的回执）或当日完整K线未出
+    （调用方稍后重试）；返回 dict = 已复核结果，由调用方落盘并按
+    review_status 决定是否推送（"仍成立"只标注不推送）。资金转弱一腿不复核
+    （收盘无盘中资金语义）。
+    """
+    receipt = record.get("last_entry_alert") or {}
+    today = now.strftime("%Y-%m-%d")
+    if (receipt.get("date") != today
+            or receipt.get("delivery_status", "sent") != "sent"
+            or receipt.get("review_status")):
+        return None
+    history = completed_bars(bars, now)
+    if not history or history[-1].get("date") != today:
+        return None
+    closes = [float(bar["close"]) for bar in history]
+    highs = [float(bar["high"]) for bar in history]
+    lows = [float(bar["low"]) for bar in history]
+    volumes = [float(bar["volume"]) for bar in history]
+    close = closes[-1]
+    evidence = receipt.get("evidence") or {}
+    support_kind = str(evidence.get("divergence_support_kind") or "")
+    try:
+        support_price = float(evidence.get("divergence_support_price"))
+    except (TypeError, ValueError):
+        support_price = 0.0
+    if not math.isfinite(support_price) or support_price <= 0:
+        support_price = 0.0
+    try:
+        stop_price = float(receipt.get("stop_price") or 0)
+    except (TypeError, ValueError):
+        stop_price = 0.0
+    if not math.isfinite(stop_price) or stop_price <= 0:
+        stop_price = 0.0
+
+    reasons = []
+    if support_price > 0 and close < support_price * (1 - BREACH_TOLERANCE):
+        reasons.append(
+            f"收盘{close:.2f}，跌回盘中关键线{support_kind}（{support_price:.2f}）下方"
+        )
+    if stop_price > 0 and close < stop_price:
+        reasons.append(f"收盘{close:.2f}，跌破失效参考{stop_price:.2f}")
+
+    ma20 = None
+    trend_weak = False
+    try:
+        entry_input = compute_entry_input(closes, highs, lows, volumes)
+        ma20 = getattr(entry_input, "ma20", None)
+        trend_weak = bool(evaluate(entry_input).trend_weak)
+    except (TypeError, ValueError, AttributeError, ZeroDivisionError):
+        pass
+    if trend_weak:
+        if ma20:
+            reasons.append(f"收盘有效跌破M20（{ma20:.2f}），趋势转弱")
+        else:
+            reasons.append("收盘趋势转弱（有效跌破M20）")
+
+    status = "invalidated" if reasons else "valid"
+    reason = "；".join(reasons) if reasons else "收盘守住关键线与失效参考位，趋势未转弱"
+    result = {
+        "code": record.get("code"),
+        "date": today,
+        "name": record.get("name"),
+        "review_status": status,
+        "review_at": now.isoformat(timespec="seconds"),
+        "review_reason": reason,
+        "review_close": close,
+        "support_kind": support_kind,
+        "support_price": support_price,
+        "stop_price": stop_price,
+        "ma20": ma20,
+    }
+    if status == "invalidated":
+        result.update({
+            "title": f"⚠️ 观察池·{record.get('name')}买点失效复核",
+            "subtitle": f"{record.get('name') or '该股票'} 收盘{close:.2f}",
+            "body": (
+                "盘中买点确认后尾盘复核结论：已失效。\n"
+                f"{reason}。\n"
+                f"盘中失效参考{stop_price:.2f}，回踩支撑{support_kind}（{support_price:.2f}）。\n"
+                "今日信号已标注「尾盘复核：已失效」；此前买点提醒不再作为买入依据。"
+            ),
+            "popup_body": (
+                f"尾盘复核：已失效\n{reason}\n此前买点提醒不再作为买入依据"
+            ),
+        })
+    return result

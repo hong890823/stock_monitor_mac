@@ -92,8 +92,8 @@ class PortfolioMutationSyncTest(unittest.TestCase):
         )
         app._window = Mock(side_effect=[
             SimpleNamespace(run=lambda: SimpleNamespace(clicked=True, text="北方铜业")),
-            SimpleNamespace(run=lambda: SimpleNamespace(clicked=True, text="确认")),
         ])
+        app._confirm = Mock(return_value=True)
         app._alert = Mock()
 
         app.show_portfolio_unmonitor(None)

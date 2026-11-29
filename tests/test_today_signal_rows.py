@@ -39,6 +39,38 @@ class TodaySignalRowsTests(unittest.TestCase):
         for absent in ("资金", "封板", "PORTFOLIO", "待确认"):
             self.assertNotIn(absent, joined)
 
+
+class EntryReviewSuffixTests(unittest.TestCase):
+    """尾盘复核标注（2026-11-30）：买点语义行追加复核结论。"""
+
+    def test_observation_entry_kind_included_with_buy_confirm_label(self):
+        records = [record(f"{TODAY} 10:30:00", "OBSERVATION_ENTRY", code="a", name="甲")]
+        rows, count = build_today_signal_rows(records, at=AT)
+        self.assertEqual(count, 1)
+        self.assertIn("买点确认", rows[0])
+        self.assertIn("甲(a)", rows[0])
+
+    def test_entry_review_suffix_on_buy_point_rows(self):
+        entry = [record(f"{TODAY} 10:30:00", "OBSERVATION_ENTRY", code="a", name="甲")]
+        rows, _ = build_today_signal_rows(entry, at=AT, entry_reviews={"a": "invalidated"})
+        self.assertIn("买点确认｜尾盘复核：已失效", rows[0])
+        rows, _ = build_today_signal_rows(entry, at=AT, entry_reviews={"a": "valid"})
+        self.assertIn("买点确认｜尾盘复核：仍成立", rows[0])
+        pullback = [record(f"{TODAY} 10:30:00", "INTRADAY_SIGNAL", code="a",
+                           signal_type="回踩支撑")]
+        rows, _ = build_today_signal_rows(pullback, at=AT, entry_reviews={"a": "invalidated"})
+        self.assertIn("回踩买点｜尾盘复核：已失效", rows[0])
+
+    def test_review_suffix_absent_for_non_buy_point_rows(self):
+        records = [record(f"{TODAY} 10:30:00", "IGNITION", code="a", name="甲")]
+        rows, _ = build_today_signal_rows(records, at=AT, entry_reviews={"a": "invalidated"})
+        self.assertNotIn("尾盘复核", rows[0])
+
+    def test_entry_reviews_default_empty_keeps_old_behavior(self):
+        records = [record(f"{TODAY} 10:30:00", "OBSERVATION_ENTRY", code="a", name="甲")]
+        rows, _ = build_today_signal_rows(records, at=AT)
+        self.assertNotIn("尾盘复核", rows[0])
+
     def test_per_code_dedup_keeps_latest(self):
         records = [
             record(f"{TODAY} 09:40:00", "IGNITION", code="a"),

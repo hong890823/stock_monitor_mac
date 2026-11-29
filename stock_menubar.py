@@ -64,7 +64,7 @@ from intraday_ignition import (
     is_ignition_detection_time,
     session_elapsed_seconds,
 )
-from alert_push_policy import classify_alert
+from alert_push_policy import AFTER_HOURS_PUSH_KINDS, classify_alert
 from alert_repeat_guard import AlertRepeatGuard
 from alert_history import AlertHistoryStore
 from t_round_trip import estimate_t_round_trip
@@ -163,7 +163,7 @@ from signal_confidence import SignalConfidence
 from trade_ledger import TradeLedger, parse_trade_text
 from market_levels import compute_levels, merge_live_bar
 from observation_pool import ObservationPool, completed_bars
-from observation_alerts import ObservationEntryTracker, is_entry_session
+from observation_alerts import ObservationEntryTracker, is_entry_session, review_entry_close
 from candidate_evidence import build_candidate_evidence, build_sector_strength_day
 from sector_strength_history import SectorStrengthHistoryStore
 from quote_clock import parse_quote_clock
@@ -320,6 +320,50 @@ def calc_kdj(high, low, close, n=9, m1=3, m2=3):
     d = k.ewm(alpha=1/m2, adjust=False).mean()
     j = 3 * k - 2 * d
     return k, d, j
+
+
+# 指数代码前缀：删除对话框只允许删个股，指数（上证/深证系列）跳过。
+_WATCH_INDEX_PREFIXES = ("sh000", "sz399")
+
+
+def watchlist_deletable_stocks(watchlist):
+    """监控列表中可删除的个股（排除指数），保持原列表顺序。
+
+    覆盖整个监控列表，不只顶部栏（show_in_bar）显示的那些。
+    """
+    return [
+        item for item in watchlist
+        if not str(item.get("code", "")).startswith(_WATCH_INDEX_PREFIXES)
+    ]
+
+
+def parse_watchlist_delete_keyword(candidates, keyword):
+    """解析删除对话框输入，返回 (kind, payload)。
+
+    - ("index", item)     纯数字序号（1 起）命中候选列表；
+    - ("code", code)      sh/sz/bj + 6 位代码；
+    - ("matches", [...])  名称或代码子串命中（可能多只）；
+    - ("none", None)      无命中。
+
+    纯数字但序号越界时退回子串匹配（如输入 600522 可按代码子串命中），
+    避免序号解析抢走原本可用的代码子串查询。
+    """
+    keyword = str(keyword or "").strip()
+    if not keyword:
+        return ("none", None)
+    if keyword.isdigit():
+        index = int(keyword)
+        if 1 <= index <= len(candidates):
+            return ("index", candidates[index - 1])
+    lowered = keyword.lower()
+    if re.match(r"^(sh|sz|bj)\d{6}$", lowered):
+        return ("code", lowered)
+    matched = [
+        item for item in candidates
+        if keyword in str(item.get("name", ""))
+        or lowered in str(item.get("code", "")).lower()
+    ]
+    return ("matches", matched) if matched else ("none", None)
 
 
 class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
@@ -941,6 +985,26 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
         """输入窗口（自动聚焦）"""
         self._focus_app()
         return rumps.Window(**kwargs)
+
+    def _confirm(self, title, message, ok="确定", cancel="取消", danger=False):
+        """两按钮确认框（无输入框），点 ok 返回 True。
+
+        取代旧「输入'确认'后执行」的打字确认（2026-11-30）：危险操作直接
+        弹确认框点按钮即可。与 _window 同为主线程弹出（菜单回调都在主线程）。
+        danger=True 用警告样式（删除类不可逆操作）。
+        """
+        import AppKit
+
+        self._focus_app()
+        alert = AppKit.NSAlert.alloc().init()
+        alert.setMessageText_(str(title))
+        alert.setInformativeText_(self._clip_alert_message(message))
+        alert.setAlertStyle_(
+            AppKit.NSAlertStyleWarning if danger else AppKit.NSAlertStyleInformational
+        )
+        alert.addButtonWithTitle_(str(ok))
+        alert.addButtonWithTitle_(str(cancel))
+        return alert.runModal() == AppKit.NSAlertFirstButtonReturn
 
     @staticmethod
     def _rotate_log_file(path, max_bytes=5 * 1024 * 1024):
@@ -3446,8 +3510,15 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
         observation_pool = getattr(self, "observation_pool", None)
         records = getattr(observation_pool, "records", {}) if observation_pool else {}
         store = getattr(self, "_alert_history_store", None)
+        entry_reviews = (
+            observation_pool.entry_review_statuses(datetime.now())
+            if observation_pool is not None
+            and hasattr(observation_pool, "entry_review_statuses")
+            else {}
+        )
         history_rows, today_count = build_today_signal_rows(
             store.load() if store is not None else [], datetime.now(),
+            entry_reviews=entry_reviews,
         )
         return build_selection_page(
             records,
@@ -4878,12 +4949,16 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                 self._observation_entry_histories = histories
                 self._observation_entry_benchmark = benchmark
                 self._observation_entry_context_date = at.strftime("%Y-%m-%d")
+                pending_reviews = self._run_entry_alert_close_review(at, histories)
                 pending = [record for record in self.observation_pool.active_records()
                            if record["data_status"].startswith("待复核")]
                 if pending:
                     errors.append(f"{len(pending)}只等待有效日线复核")
                 self._observation_last_error = "；".join(errors[:3]) or None
-                if not errors:
+                if pending_reviews:
+                    # 当日K线未出导致尾盘复核未完成：15分钟后重试，不等明天
+                    self._observation_next_refresh_at = at + timedelta(minutes=15)
+                elif not errors:
                     next_review = at.replace(hour=15, minute=10, second=0, microsecond=0)
                     if next_review <= at:
                         next_review += timedelta(days=1)
@@ -4895,6 +4970,75 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             except Exception as error:
                 self._observation_last_error = str(error)
                 self.log(f"观察池复核失败：{error}", "WARNING")
+
+    def _run_entry_alert_close_review(self, at, histories):
+        """尾盘失效复核（2026-11-30）：当日买点确认回执的收盘复核。
+
+        对 last_entry_alert 当日已送达且未复核的记录跑 review_entry_close；
+        先落盘复核结果（幂等锚先行，崩溃最多少一条通知、绝不重复轰炸），
+        仅 invalidated 补发「买点失效复核」通知（kind 走 AFTER_HOURS_PUSH_KINDS
+        盘后放行）；valid 只写日志、在今日信号标注。返回未完成数（>0 时
+        调用方短周期重试）。
+        """
+        try:
+            if at.hour * 60 + at.minute < 15 * 60 + 5:
+                return 0
+        except AttributeError:
+            return 0
+        today = at.strftime("%Y-%m-%d")
+        pending = 0
+        for code, record in list(self.observation_pool.records.items()):
+            receipt = record.get("last_entry_alert") or {}
+            if (receipt.get("date") != today
+                    or receipt.get("delivery_status", "sent") != "sent"
+                    or receipt.get("review_status")):
+                continue
+            bars = (histories or {}).get(code)
+            if bars is None:
+                try:
+                    bars = self.get_stock_analysis_history(code, data_length=320)
+                except Exception as error:
+                    self.log(f"{code} 尾盘复核取日线失败，稍后重试：{error}", "WARNING")
+                    pending += 1
+                    continue
+            try:
+                result = review_entry_close(record=record, bars=bars, now=at)
+            except Exception as error:
+                self.log(f"{code} 尾盘复核异常，稍后重试：{error}", "WARNING")
+                pending += 1
+                continue
+            if result is None:
+                pending += 1
+                continue
+            saved = self.observation_pool.record_entry_alert_review(
+                code,
+                status=result["review_status"],
+                reason=result["review_reason"],
+                at=result["review_at"],
+                close=result["review_close"],
+            )
+            if not saved:
+                continue
+            if result["review_status"] != "invalidated":
+                self.log(f"{code} 尾盘复核：仍成立（{result['review_reason']}）", "INFO")
+                continue
+            try:
+                self._notify(
+                    result["title"], result["subtitle"], result["body"],
+                    level="info", sound=True,
+                    popup_body=result["popup_body"],
+                    history={
+                        "kind": "OBSERVATION_ENTRY_REVIEW",
+                        "code": code,
+                        "name": result.get("name") or code,
+                        "price": result.get("review_close"),
+                        "category": "买点失效复核",
+                    },
+                    at=at,
+                )
+            except Exception as error:
+                self.log(f"{code} 买点失效复核通知失败：{error}", "WARNING")
+        return pending
 
     def maybe_refresh_observation_pool(self, now=None):
         now = now or datetime.now()
@@ -5081,6 +5225,8 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                                             history={
                                                 "kind": "OBSERVATION_ENTRY",
                                                 "code": code,
+                                                "name": alert.get("name") or code,
+                                                "price": alert.get("price"),
                                                 "category": "买点确认",
                                             },
                                         )
@@ -7916,17 +8062,14 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             return
 
         names = [item.get("name", item.get("code")) for item in positions if item.get("code", "").lower() in target_codes]
-        confirm = self._window(
+        if not self._confirm(
             title="确认删除",
             message=(
                 f"将删除：{'、'.join(names)}\n"
-                "删除等价于按生效日期卖出全部数量；当日买入仍受A股T+1限制。\n"
-                "输入“确认”后执行："
+                "删除等价于按生效日期卖出全部数量；当日买入仍受A股T+1限制。"
             ),
-            default_text="",
-            ok="删除", cancel="取消", dimensions=(300, 60),
-        ).run()
-        if not confirm.clicked or confirm.text.strip() not in ("确认", "删除"):
+            ok="删除", cancel="取消", danger=True,
+        ):
             return
         original_positions = list(positions)
         if not hasattr(self, "_trade_ledger"):
@@ -8006,17 +8149,14 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             for item in positions
             if str(item.get("code") or "").lower() in target_codes
         ]
-        confirm = self._window(
+        if not self._confirm(
             title="确认移出监控",
             message=(
                 f"将停止监控：{'、'.join(names)}\n"
-                "交易账本、持仓数量和T+1批次保持不变。\n"
-                "输入“确认”后执行："
+                "交易账本、持仓数量和T+1批次保持不变。"
             ),
-            default_text="",
-            ok="移出", cancel="取消", dimensions=(340, 90),
-        ).run()
-        if not confirm.clicked or confirm.text.strip() not in ("确认", "移出"):
+            ok="移出", cancel="取消",
+        ):
             return
         original_positions = list(positions)
         self.portfolio["positions"] = [
@@ -8419,6 +8559,12 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                 return text
             return f"{text}\n{context_note}" if text else context_note
 
+        metadata = dict(history or {})
+        # 盘后放行（2026-11-30）：尾盘复核类 kind 置 allow_after_hours 并带进
+        # delivery，使 _notify 与 _deliver_notification 两道 _is_market_open 门
+        # 同时放行。allow_after_hours 参数本身仍为测试通知专用，调用方不传。
+        if metadata.get("kind") in AFTER_HOURS_PUSH_KINDS:
+            allow_after_hours = True
         delivery = dict(
             title=title, subtitle=subtitle, body=_final(body), sound=sound, level=level,
             force_popup=force_popup,
@@ -8431,7 +8577,6 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             return self._deliver_notification(**delivery)
         if not allow_after_hours and not self._is_market_open(at):
             return False
-        metadata = dict(history or {})
         # ── 投递分类（alert_push_policy）：观察/评估类只留痕不推送 ──
         decision = classify_alert(
             kind=metadata.get("kind"),
@@ -8627,8 +8772,9 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
         自己在验哪一层。body 归系统通知，popup_body 归屏幕打断。
 
         盘中提醒只在 A 股交易时段送达。收盘后重算持仓或补生成定稿时仍会
-        计算信号，但不会补发已经失去时效的系统通知；只有用户主动点击
-        「测试通知」时才用 allow_after_hours=True 绕过。
+        计算信号，但不会补发已经失去时效的系统通知；绕过本门的只有两类：
+        用户主动点击「测试通知」（allow_after_hours=True 参数），以及
+        AFTER_HOURS_PUSH_KINDS 的尾盘复核类 kind（_notify 内置放行，2026-11-30）。
         """
         if not allow_after_hours and not self._is_market_open(at):
             if hasattr(self, "log"):
@@ -12102,33 +12248,28 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
         )
 
     def delete_stock_dialog(self, _):
-        """删除股票对话框（支持代码、名称、拼音）"""
-        # 获取当前显示的个股列表
-        stocks_to_delete = []
-        for item in self.watchlist:
-            if item.get('show_in_bar', False):
-                # 检查是否是个股（不是指数）
-                if not (item['code'].startswith('sh000') or item['code'].startswith('sz399')):
-                    stocks_to_delete.append(item)
+        """删除监控股票对话框（序号/代码/名称/拼音，覆盖监控列表全部个股）"""
+        stocks_to_delete = watchlist_deletable_stocks(self.watchlist)
 
         if not stocks_to_delete:
             self._alert(
                 title="没有可删除的股票",
-                message="当前没有显示在通知栏的个股！\n\n"
+                message="当前监控列表中没有可删除的个股！\n\n"
                         "指数无法删除，只能删除个股。"
             )
             return
 
-        # 构建股票列表字符串
+        # 构建股票列表字符串（序号即删除入口，标注未上顶部栏的）
         stock_list = ""
         for i, item in enumerate(stocks_to_delete, 1):
-            stock_list += f"{i}. {item['name']} ({item['code']})\n"
+            bar_tag = "" if item.get("show_in_bar") else "（未上顶部栏）"
+            stock_list += f"{i}. {item['name']} ({item['code']}){bar_tag}\n"
 
         # 创建输入窗口
         window = self._window(
             title="删除股票",
-            message=f"当前显示的个股:\n\n{stock_list}\n"
-                    "请输入股票代码、名称或拼音首字母:",
+            message=f"当前监控股票中的个股:\n\n{stock_list}\n"
+                    "请输入序号、股票代码或名称（支持拼音首字母）:",
             default_text="",
             ok="搜索",
             cancel="取消",
@@ -12143,58 +12284,70 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             if not keyword:
                 return
 
-            # 判断输入类型
-            if re.match(r'^(sh|sz|bj)\d{6}$', keyword.lower()):
-                # 直接输入了股票代码
-                code = keyword.lower()
-                self._delete_stock_by_code(code)
-            else:
-                # 输入了名称或拼音，从当前通知栏个股中筛选
+            # 序号 / 代码 / 名称子串解析（纯函数，见 parse_watchlist_delete_keyword）
+            kind, payload = parse_watchlist_delete_keyword(stocks_to_delete, keyword)
+            if kind == "none":
+                # 拼音首字母等：经新浪搜索联想后与监控列表求交
+                results = self.search_stock(keyword) or []
+                hit_codes = {hit.get("code") for hit in results}
                 matched = [
                     item for item in stocks_to_delete
-                    if keyword in item['name'] or keyword.lower() in item['code'].lower()
+                    if item.get("code") in hit_codes
                 ]
+                kind, payload = ("matches", matched) if matched else ("none", None)
 
-                if not matched:
-                    self._alert(
-                        title="未找到",
-                        message=f"通知栏中未找到与 \"{keyword}\" 相关的股票！\n\n"
-                                "请尝试其他关键词。"
-                    )
+            if kind == "index":
+                self._delete_stock_by_code(payload["code"])
+                return
+            if kind == "code":
+                self._delete_stock_by_code(payload)
+                return
+            if kind == "matches" and len(payload) == 1:
+                # 只匹配到一只，直接删除
+                self._delete_stock_by_code(payload[0]["code"])
+                return
+            if kind == "matches":
+                # 匹配到多只，让用户选择（序号或代码均可）
+                result_text = f"匹配 \"{keyword}\" 的股票:\n\n"
+                for i, item in enumerate(payload, 1):
+                    result_text += f"{i}. {item['name']} ({item['code']})\n"
+
+                result_text += "\n请输入序号或股票代码删除（如 1 或 sh600522）:"
+
+                window2 = self._window(
+                    title="选择股票",
+                    message=result_text,
+                    default_text=payload[0]['code'],
+                    ok="删除",
+                    cancel="取消",
+                    dimensions=(200, 24)
+                )
+
+                response2 = window2.run()
+                if not response2.clicked:
                     return
 
-                if len(matched) == 1:
-                    # 只匹配到一只，直接删除
-                    self._delete_stock_by_code(matched[0]['code'])
+                text2 = response2.text.strip()
+                kind2, payload2 = parse_watchlist_delete_keyword(payload, text2)
+                if kind2 == "index":
+                    self._delete_stock_by_code(payload2["code"])
+                elif kind2 == "code":
+                    self._delete_stock_by_code(payload2)
+                elif kind2 == "matches" and len(payload2) == 1:
+                    self._delete_stock_by_code(payload2[0]["code"])
                 else:
-                    # 匹配到多只，让用户选择
-                    result_text = f"匹配 \"{keyword}\" 的股票:\n\n"
-                    for i, item in enumerate(matched, 1):
-                        result_text += f"{i}. {item['name']} ({item['code']})\n"
-
-                    result_text += "\n请输入股票代码删除（如 sh600522）:"
-
-                    window2 = self._window(
-                        title="选择股票",
-                        message=result_text,
-                        default_text=matched[0]['code'],
-                        ok="删除",
-                        cancel="取消",
-                        dimensions=(200, 24)
+                    self._alert(
+                        title="格式错误",
+                        message="请输入列表中的序号或股票代码！\n\n"
+                                "示例：1 或 sh600522"
                     )
+                return
 
-                    response2 = window2.run()
-
-                    if response2.clicked:
-                        code = response2.text.strip().lower()
-                        if re.match(r'^(sh|sz|bj)\d{6}$', code):
-                            self._delete_stock_by_code(code)
-                        else:
-                            self._alert(
-                                title="格式错误",
-                                message="请输入正确的股票代码格式！\n\n"
-                                        "示例：sh600522 或 sz000858"
-                            )
+            self._alert(
+                title="未找到",
+                message=f"监控列表中未找到与 \"{keyword}\" 相关的股票！\n\n"
+                        "请尝试其他关键词。"
+            )
 
     def _delete_stock_by_code(self, code):
         """根据代码删除股票"""

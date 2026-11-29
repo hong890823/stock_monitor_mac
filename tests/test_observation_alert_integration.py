@@ -12,7 +12,7 @@ import pandas as pd
 
 from observation_alerts import ObservationEntryTracker
 from stock_menubar import StockMenuBar
-from tests.test_observation_alerts import observed_pool, quote, flow
+from tests.test_observation_alerts import _review_bars, flow, observed_pool, quote
 from tests.test_observation_pool import _bars
 from tests.test_intraday_divergence_policy import bar, rising_bars
 
@@ -361,3 +361,110 @@ class ObservationAlertIntegrationTests(unittest.TestCase):
         self.assertEqual(self.notifications, [])
         self.run_round(3)
         self.assertEqual(len(self.notifications), 1)
+
+
+class TailEntryReviewTests(unittest.TestCase):
+    """C（2026-11-30）：尾盘失效复核的通知、幂等与盘后放行。"""
+
+    def setUp(self):
+        # 借用主装配（只取 setUp 的手工装配，不重跑父类用例）
+        self.base = ObservationAlertIntegrationTests(
+            methodName="test_divergence_evidence_fetches_15_30_60_and_uses_daily_position")
+        self.base.setUp()
+        self.addCleanup(self.base.directory.cleanup)
+        self.app = self.base.app
+        self.at = datetime(2026, 10, 14, 15, 10)
+
+    def _fire_alert(self):
+        self.base.run_round(0)
+        self.base.run_round(1)
+        self.base.run_round(2)
+        receipt = self.app.observation_pool.records["sh600001"].get("last_entry_alert") or {}
+        self.assertEqual(receipt.get("delivery_status"), "sent")
+
+    def _run_review(self, bars):
+        notifications = []
+
+        def notify(*args, **kwargs):
+            notifications.append((args, kwargs))
+            return True
+
+        with patch.object(self.app, "_notify", side_effect=notify):
+            pending = self.app._run_entry_alert_close_review(self.at, {"sh600001": bars})
+        return pending, notifications
+
+    def test_tail_review_after_close_marks_receipt_and_notifies_invalidation(self):
+        self._fire_alert()
+        pending, notifications = self._run_review(_review_bars(close=10.4))
+        self.assertEqual(pending, 0)
+        receipt = self.app.observation_pool.records["sh600001"]["last_entry_alert"]
+        self.assertEqual(receipt["review_status"], "invalidated")
+        self.assertEqual(len(notifications), 1)
+        args, kwargs = notifications[0]
+        self.assertIn("买点失效复核", args[0])
+        self.assertEqual(kwargs["history"]["kind"], "OBSERVATION_ENTRY_REVIEW")
+        self.assertEqual(kwargs["level"], "info")
+
+    def test_tail_review_valid_marks_receipt_without_notification(self):
+        self._fire_alert()
+        pending, notifications = self._run_review(_review_bars())
+        self.assertEqual(pending, 0)
+        receipt = self.app.observation_pool.records["sh600001"]["last_entry_alert"]
+        self.assertEqual(receipt["review_status"], "valid")
+        self.assertEqual(notifications, [])
+
+    def test_tail_review_rerun_is_idempotent_no_duplicate_notification(self):
+        self._fire_alert()
+        calls = []
+        with patch.object(self.app, "_notify", side_effect=lambda *a, **k: calls.append(1) or True):
+            self.app._run_entry_alert_close_review(self.at, {"sh600001": _review_bars(close=10.4)})
+            first = dict(self.app.observation_pool.records["sh600001"]["last_entry_alert"])
+            pending = self.app._run_entry_alert_close_review(
+                self.at, {"sh600001": _review_bars(close=10.4)})
+        self.assertEqual(len(calls), 1)  # 两次复核只通知一次
+        self.assertEqual(pending, 0)
+        self.assertEqual(
+            self.app.observation_pool.records["sh600001"]["last_entry_alert"], first)
+
+    def test_review_notification_bypasses_after_hours_gate(self):
+        delivered = []
+        with patch.object(self.app, "_is_market_open", return_value=False), \
+             patch.object(self.app, "_deliver_notification",
+                          side_effect=lambda **kwargs: delivered.append(kwargs) or True):
+            result = self.app._notify(
+                "⚠️ 观察池·测试股份买点失效复核", "测试股份 收盘10.40", "尾盘复核：已失效",
+                history={"kind": "OBSERVATION_ENTRY_REVIEW", "code": "sh600001",
+                         "name": "测试股份", "price": 10.4, "category": "买点失效复核"},
+                at=self.at,
+            )
+        self.assertTrue(result)
+        self.assertEqual(len(delivered), 1)
+        self.assertTrue(delivered[0]["allow_after_hours"])
+        # 对照：普通 kind 盘后被市场门拒绝
+        with patch.object(self.app, "_is_market_open", return_value=False):
+            self.assertFalse(self.app._notify(
+                "普通提醒", "s", "b",
+                history={"kind": "INTRADAY_SIGNAL", "code": "sh600001"},
+                at=self.at,
+            ))
+
+    def test_missing_close_bar_defers_review_and_keeps_short_retry_timer(self):
+        self._fire_alert()
+        stale = _bars("2026-10-13")  # 当日K线未出
+        pending, notifications = self._run_review(stale)
+        self.assertEqual(pending, 1)
+        receipt = self.app.observation_pool.records["sh600001"]["last_entry_alert"]
+        self.assertNotIn("review_status", receipt)
+        self.assertEqual(notifications, [])
+        # 调度分支：pending_reviews>0 → 下次刷新 = at+15min（跑真实刷新流验证）
+        frame = pd.DataFrame(stale)
+        with patch.object(self.app, "get_stock_analysis_history", return_value=frame), \
+             patch.object(self.app, "get_stock_data", return_value=quote(self.at)), \
+             patch("stock_menubar.fetch_stock_flow_snapshot", return_value=None), \
+             patch.object(self.app, "_enhance_hits_with_chips", create=True), \
+             patch.object(self.app, "_candidate_evidence_payloads",
+                          create=True, return_value={}), \
+             patch.object(self.app, "_notify", return_value=True):
+            self.app._refresh_observation_pool((), self.at)
+        self.assertEqual(
+            self.app._observation_next_refresh_at, self.at + timedelta(minutes=15))

@@ -160,5 +160,20 @@ class AlertPushPolicyTests(unittest.TestCase):
         self.assertPush(classify_alert(kind="INTRADAY_SIGNAL", signal_type="未来信号"))
 
 
+class EntryReviewClassificationTests(unittest.TestCase):
+    """尾盘失效复核（2026-11-30）的投递分类与盘后放行成员。"""
+
+    def test_observation_entry_review_is_push(self):
+        decision = classify_alert(kind="OBSERVATION_ENTRY_REVIEW")
+        self.assertTrue(decision.is_push)
+        self.assertIn("买点失效复核", decision.reason)
+
+    def test_after_hours_push_kinds_contains_entry_review(self):
+        from alert_push_policy import AFTER_HOURS_PUSH_KINDS, TODAY_SIGNAL_KINDS
+        self.assertIn("OBSERVATION_ENTRY_REVIEW", AFTER_HOURS_PUSH_KINDS)
+        # 买点确认进今日信号（2026-11-30 行为变化）
+        self.assertIn("OBSERVATION_ENTRY", TODAY_SIGNAL_KINDS)
+
+
 if __name__ == "__main__":
     unittest.main()

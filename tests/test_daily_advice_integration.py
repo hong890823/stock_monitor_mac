@@ -191,9 +191,9 @@ class DailyAdviceIntegrationTests(unittest.TestCase):
     def test_unmonitor_does_not_report_a_sale(self):
         self.notify()
         saved_position = dict(self.app.portfolio['positions'][0])
-        dialogs = [SimpleNamespace(run=lambda: SimpleNamespace(clicked=True, text='东方电气')),
-                   SimpleNamespace(run=lambda: SimpleNamespace(clicked=True, text='确认'))]
+        dialogs = [SimpleNamespace(run=lambda: SimpleNamespace(clicked=True, text='东方电气'))]
         self.app._window = Mock(side_effect=dialogs)
+        self.app._confirm = Mock(return_value=True)
         self.app._resolve_portfolio_stock = Mock(return_value=('sh600875', '东方电气'))
         self.app._alert = Mock()
         self.app.show_portfolio_unmonitor(None)

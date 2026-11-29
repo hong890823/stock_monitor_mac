@@ -33,8 +33,15 @@ OBSERVATION_SIGNAL_TYPES = {
     "趋势转弱观察", "交易条件观察", "高开低走", "放量突破",
 }
 # 选股「今日信号」成员：被降级但有操作价值的信号（按 kind + signal_type 判定）
-TODAY_SIGNAL_KINDS = {"FIRST_BOARD_RECLAIM_OBSERVATION", "IGNITION", "IGNITION_OUTCOME"}
+# OBSERVATION_ENTRY（观察池买点确认，2026-11-30）：用户抱怨的"盘中可买"正是
+# 买点确认事件，纳入今日信号以便承载尾盘复核标注。
+TODAY_SIGNAL_KINDS = {"FIRST_BOARD_RECLAIM_OBSERVATION", "IGNITION", "IGNITION_OUTCOME", "OBSERVATION_ENTRY"}
 TODAY_SIGNAL_SIGNAL_TYPES = {"放量突破", "回踩支撑"}
+
+# 允许盘后推送的 kind（2026-11-30）：尾盘失效复核在 15:10 后触发，需绕过
+# _notify / _deliver_notification 的 _is_market_open 双门。仅限收盘复核类，
+# 不改变 _notify 的 allow_after_hours 参数语义（仍为测试通知专用）。
+AFTER_HOURS_PUSH_KINDS = {"OBSERVATION_ENTRY_REVIEW"}
 
 ACTIONABLE_GUARD_LEVELS = {"actionable", "next_day"}
 
@@ -78,6 +85,8 @@ def classify_alert(
 
     if kind == "OBSERVATION_ENTRY":
         return PushDecision(PUSH, "买点确认保留推送")
+    if kind == "OBSERVATION_ENTRY_REVIEW":
+        return PushDecision(PUSH, "买点失效复核保留推送")
     if kind == "SEAL_EVENT":
         seal = str(seal_kind or "").strip()
         if seal == "炸板":

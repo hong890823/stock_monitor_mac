@@ -7,7 +7,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from capital_flow import CapitalFlowSnapshot
-from observation_alerts import ObservationEntryTracker, format_strong_risk, is_entry_session
+from observation_alerts import (
+    ObservationEntryTracker,
+    format_strong_risk,
+    is_entry_session,
+    review_entry_close,
+)
 from observation_pool import ObservationPool
 from tests.test_observation_pool import _bars, _hit
 
@@ -362,3 +367,146 @@ class StrongRiskTextTests(unittest.TestCase):
         })
         self.assertIn("风险解除", text)
         self.assertIn("重新站回", text)
+
+
+class WindowFreshnessTests(unittest.TestCase):
+    """B（2026-11-30）：买点确认通知的窗口新鲜度标注。"""
+
+    def setUp(self):
+        self.pool = observed_pool()
+        self.tracker = ObservationEntryTracker()
+        self.now = datetime(2026, 10, 14, 10)
+        self.bars = _bars("2026-10-13")
+
+    def _alert(self, price=11.16):
+        alert = None
+        for minute in range(3):
+            at = self.now + timedelta(minutes=minute)
+            tick = price + minute * 0.005
+            alert = self.tracker.evaluate(
+                record=self.pool.records["sh600001"], bars=self.bars,
+                quote=quote(at, tick), benchmark_bars=self.bars,
+                benchmark_quote=quote(at, 11.3), flow=flow(at), now=at,
+                divergence_evidence=SimpleNamespace(
+                    complete=True,
+                    divergence_state="NORMAL_DIVERGENCE",
+                    divergence_confidence="HIGH",
+                    divergence_support_kind="MA20",
+                    divergence_support_price=11.0,
+                    divergence_reasons=("价格守住MA20",),
+                ))
+        return alert
+
+    def test_body_and_popup_show_signed_distance_to_support(self):
+        alert = self._alert()
+        self.assertIsNotNone(alert)
+        self.assertIn("现价较回踩支撑MA20（11.00）", alert["body"])
+        self.assertIn("（锚点带±2.5%）", alert["body"])
+        self.assertIn("现价距回踩支撑MA20", alert["popup_body"])
+        self.assertNotIn("属确认末期", alert["body"])
+
+    def test_distance_beyond_anchor_band_appends_late_stage_no_chase(self):
+        # 现价 11.31 / 支撑 11.00 ≈ +2.8% > 锚点带 2.5%
+        with patch("observation_alerts.evaluate", return_value=SimpleNamespace(
+                can_buy=True, trend_weak=False, stop_price=10)):
+            alert = self._alert(price=11.31)
+        self.assertIsNotNone(alert)
+        self.assertIn("已超出锚点带外沿，属确认末期，不追", alert["body"])
+        self.assertIn("已超出锚点带外沿，属确认末期，不追", alert["popup_body"])
+
+    def test_evidence_records_support_distance_pct(self):
+        alert = self._alert()
+        self.assertIsNotNone(alert)
+        self.assertAlmostEqual(
+            alert["evidence"]["support_distance_pct"],
+            (alert["price"] / 11.0 - 1) * 100,
+        )
+        self.assertAlmostEqual(alert["evidence"]["anchor_band_pct"], 2.5)
+
+
+def _review_record(**receipt_overrides):
+    receipt = {
+        "date": "2026-10-14", "at": "2026-10-14T10:05:00",
+        "code": "sh600001", "name": "测试股份",
+        "delivery_status": "sent", "stop_price": 10.5, "price": 11.16,
+        "evidence": {"divergence_support_kind": "MA20",
+                     "divergence_support_price": 11.0},
+    }
+    receipt.update(receipt_overrides)
+    return {"code": "sh600001", "name": "测试股份", "last_entry_alert": receipt}
+
+
+def _review_bars(close=None, end="2026-10-14"):
+    bars = [dict(bar) for bar in _bars(end)]
+    if close is not None:
+        bars[-1].update(close=close, open=close, high=close + 0.3, low=close - 0.3)
+    return bars
+
+
+class EntryCloseReviewTests(unittest.TestCase):
+    """C（2026-11-30）：当日买点确认回执的尾盘失效复核。"""
+
+    def setUp(self):
+        self.now = datetime(2026, 10, 14, 15, 10)
+
+    def test_review_returns_none_without_sent_receipt_or_before_close_bar(self):
+        self.assertIsNone(review_entry_close(
+            record={"code": "sh600001"}, bars=_review_bars(), now=self.now))
+        self.assertIsNone(review_entry_close(
+            record=_review_record(delivery_status="pending"),
+            bars=_review_bars(), now=self.now))
+        self.assertIsNone(review_entry_close(
+            record=_review_record(review_status="valid"),
+            bars=_review_bars(), now=self.now))
+        # 当日K线未出（数据只到昨天）→ None，调用方稍后重试
+        self.assertIsNone(review_entry_close(
+            record=_review_record(), bars=_review_bars(end="2026-10-13"), now=self.now))
+
+    def test_review_valid_when_close_holds_support_and_stop(self):
+        result = review_entry_close(
+            record=_review_record(), bars=_review_bars(), now=self.now)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["review_status"], "valid")
+        self.assertEqual(result["date"], "2026-10-14")
+        self.assertAlmostEqual(result["review_close"], 11.28)
+
+    def test_review_invalidates_when_close_breaks_support_beyond_tolerance(self):
+        # 支撑 11.00，容差 0.5% → 失效线 10.945；10.93 跌破，10.95 守住
+        broken = review_entry_close(
+            record=_review_record(), bars=_review_bars(close=10.93), now=self.now)
+        self.assertEqual(broken["review_status"], "invalidated")
+        self.assertIn("跌回盘中关键线MA20（11.00）下方", broken["review_reason"])
+        held = review_entry_close(
+            record=_review_record(), bars=_review_bars(close=10.95), now=self.now)
+        self.assertEqual(held["review_status"], "valid")
+
+    def test_review_invalidates_when_close_breaks_stop_price(self):
+        result = review_entry_close(
+            record=_review_record(), bars=_review_bars(close=10.4), now=self.now)
+        self.assertEqual(result["review_status"], "invalidated")
+        self.assertIn("跌破失效参考10.50", result["review_reason"])
+
+    def test_review_invalidates_on_trend_weak_even_if_support_held(self):
+        # 收盘守住关键线与失效参考，但趋势转弱（patch evaluate 口径）
+        with patch("observation_alerts.evaluate",
+                   return_value=SimpleNamespace(trend_weak=True)):
+            result = review_entry_close(
+                record=_review_record(), bars=_review_bars(), now=self.now)
+        self.assertEqual(result["review_status"], "invalidated")
+        self.assertIn("趋势转弱", result["review_reason"])
+        self.assertNotIn("跌回盘中关键线", result["review_reason"])
+
+    def test_review_skips_already_reviewed_receipt(self):
+        self.assertIsNone(review_entry_close(
+            record=_review_record(review_status="valid", review_at="2026-10-14T15:10:00"),
+            bars=_review_bars(), now=self.now))
+
+    def test_review_reason_lists_all_hit_breaches(self):
+        result = review_entry_close(
+            record=_review_record(), bars=_review_bars(close=10.4), now=self.now)
+        self.assertIn("跌回盘中关键线", result["review_reason"])
+        self.assertIn("跌破失效参考", result["review_reason"])
+        # 失效通知文本随结果携带
+        self.assertIn("买点失效复核", result["title"])
+        self.assertIn("不再作为买入依据", result["body"])
+        self.assertIn("尾盘复核：已失效", result["popup_body"])

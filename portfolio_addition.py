@@ -8,6 +8,7 @@ from typing import Any, Literal, Mapping, Optional, Tuple
 
 import pandas as pd
 
+from entry_structure import INVALID_BREAK_PCT
 from sector_leaders import effective_limit_pct, limit_up_price as compute_limit_up_price
 
 
@@ -392,10 +393,32 @@ def score_fundamental(
     return clamp(financial + quality + valuation + governance)
 
 
-def trusted_stop_price(technical, price) -> float:
+def weekly_stop_from_bars(completed_bars) -> float:
+    """周线结构失效位：近 20 根完整周K收盘均值 × (1 - INVALID_BREAK_PCT)。
+
+    与日线「有效跌破 M20（容差 INVALID_BREAK_PCT）」的失效口径对称；
+    只用已收盘周（resample_ohlcv(...).completed），避免未完成周让止损位
+    随盘中波动抖动。完整周K不足 20 根时该侧不可用，返回 0.0。
+    """
+    closes = [float(bar.close) for bar in tuple(completed_bars or ())[-20:]]
+    if len(closes) < 20:
+        return 0.0
+    value = mean(closes) * (1 - INVALID_BREAK_PCT)
+    return value if math.isfinite(value) and value > 0 else 0.0
+
+
+def trusted_stop_price(technical, price, computed_weekly_stop: float = 0.0) -> float:
+    """可信止损位：日线失效位与周线结构失效位中更近现价（较大）且低于现价者。
+
+    周线侧取值优先级：technical 显式给出 weekly_stop_price 且为正 → 优先
+    （显式覆盖，兼容旧契约）；否则用 computed_weekly_stop（由周K计算）。
+    """
+    weekly = float(technical.get("weekly_stop_price") or 0)
+    if not (math.isfinite(weekly) and weekly > 0):
+        weekly = float(computed_weekly_stop or 0)
     values = [
         float(technical.get("entry_stop_price") or 0),
-        float(technical.get("weekly_stop_price") or 0),
+        weekly,
     ]
     values = [
         value for value in values
@@ -614,7 +637,11 @@ def assess_holding(item: HoldingAssessmentInput, now: datetime) -> AdditionRecom
             blockers = [freshness_text]
             data_issues.append(freshness_text)
 
-        stop_price = trusted_stop_price(item.technical, item.price)
+        stop_price = trusted_stop_price(
+            item.technical,
+            item.price,
+            weekly_stop_from_bars(resampled["W"].completed),
+        )
         if stop_price <= 0:
             blockers.append("可信止损位缺失")
             data_issues.append("可信止损位缺失")
