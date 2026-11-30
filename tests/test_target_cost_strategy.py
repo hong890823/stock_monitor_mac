@@ -474,6 +474,31 @@ class TargetCostStrategyTests(unittest.TestCase):
                 technical=_technical(),
             )
 
+    def test_report_marks_estimate_price_note(self):
+        result = plan_target_cost(
+            holding_shares=1000,
+            average_cost=18.2,
+            target_cost=17.0,
+            current_price=16.5,
+            technical=_technical(),
+        )
+        report = format_target_cost_report(result, "样例", price_note="昨收18.64")
+        self.assertIn("现价口径：昨收18.64", report)
+        self.assertIn("当前价格：16.50元（昨收18.64）", report)
+        self.assertIn("本报告仅供估算", report)
+
+    def test_report_without_price_note_has_no_estimate_warning(self):
+        result = plan_target_cost(
+            holding_shares=1000,
+            average_cost=18.2,
+            target_cost=17.0,
+            current_price=16.5,
+            technical=_technical(),
+        )
+        report = format_target_cost_report(result, "样例")
+        self.assertNotIn("现价口径", report)
+        self.assertIn("当前价格：16.50元｜", report)
+
 
 if __name__ == "__main__":
     unittest.main()

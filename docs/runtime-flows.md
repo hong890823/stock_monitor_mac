@@ -30,6 +30,7 @@ stock / start_menubar.sh
 - 2026-11-24 补充：指数与持仓的高开低走统一走 `gap_fade_policy.py`（打开盘价/昨收/日高/现价，不用“当前涨幅阈值”代替回落事实）。指数由 `market_alert.py::MarketAlertEngine` 每只每日一次；持仓由 `intraday_tactics.py::IntradayTactics.evaluate` 产生 `高开低走` 风险提醒，文案包含“评估做T或减仓”，但 `_intraday_policy_intent` 固定返回 `hold`，不生成股数、不进入净收益门控。`evaluate/check_signal` 必须接受调用方 `market_context` 的全部键（含 `market_index_low_price`）；11-23 09:36 起该签名缺失导致整轮盘中信号被跳过，新增参数时需同步两端签名。
 - 2026-11-24 补充：回踩/补仓参考位分层（`pullback_anchor_policy.py`）。`stock_analysis.py` 结果带 `pullback_anchor`（S 强势锚上行 M20/前高平台、N 震荡锚 20 日低、W 弱势无锚）；**`support` 仍是 20 日最低，风险/破位口径不变**。S 态补仓窗口（`holding_opportunities.py::build_price_window`）与盘中回踩触发带（`intraday_tactics.py` PULLBACK/T_BUY）改锚，W 态不给回踩买入/接回；深度失效线 max(止损价, 20日低) 在窗口/盘中判定/通知三处共用同一线。规则详见 [分层回踩与分批进场执行策略](strategies/分层回踩与分批进场执行策略.md)。
 - 2026-11-26 补充：持仓分析、持仓日报、观察池报告与自选股报告新增筹码文案行（获利盘、压力位、近20日浮盈；个股分析第八节另附上方套牢密度）。数据来自 `chip_distribution.py` 的成交量加权估算（按高低区间分摊 + 线性换手衰减；当日 15:00 前不把当日 K 线计入分布，与完成K线口径一致），文案保留估算免责，不推断主力控盘；自选股行由 `StockMenuBar._chip_line_cache` 随观察池复核预热，miss 时省略不阻塞。
+- 2026-11-30 补充：盘前/集合竞价期（约 09:00–09:25）新浪报文价格清零，`get_stock_data` 按无效报价拒绝是刻意护栏；买卖成本计算、目标成本策略改走 `stock_menubar.py::StockMenuBar.get_stock_data_for_estimate` 估算降级（有效实时价→缓存价→报文昨收），返回值带 `estimate_note`，报告必须标注"现价为估算口径、非今日实时价"，不得把旧价当今日行情。告警/动作链路仍走 `get_stock_data` 严格校验，不受降级影响。目标成本策略的做T可卖量只在行情日期=今天时才查 `trade_ledger.position_summary`，旧日期视为未核验（不冒充当日已核验）。
 
 ## 持仓设置、账本和分仓
 

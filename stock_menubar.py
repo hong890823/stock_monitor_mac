@@ -1131,56 +1131,105 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
         self.log(f"未捕获的异常: {exc_value}", "ERROR")
         self.log(error_msg, "ERROR")
 
+    def _fetch_sina_quote(self, code):
+        """拉取并解析新浪行情报文；不做有效性判断，price 可能为 0（盘前清零）。"""
+        url = f"https://hq.sinajs.cn/list={code}"
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+            'Referer': 'https://finance.sina.com.cn'
+        }
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as response:
+            data = response.read().decode('gbk')
+            match = re.search(r'"([^"]+)"', data)
+            if match:
+                parts = match.group(1).split(',')
+                if len(parts) >= 32:
+                    price = float(parts[3])
+                    prev_close = float(parts[2])
+                    change_pct = ((price - prev_close) / prev_close * 100) if prev_close else 0
+                    open_price = float(parts[1]) if parts[1] else price
+                    high_price = float(parts[4]) if parts[4] else price
+                    low_price = float(parts[5]) if parts[5] else price
+                    volume = float(parts[8]) if parts[8] else 0    # 成交量（股）
+                    turnover = float(parts[9]) if parts[9] else 0  # 成交额（元）
+                    return {
+                        'name': parts[0],
+                        'price': price,
+                        'change_pct': change_pct,
+                        'open': open_price,
+                        'prev_close': prev_close,
+                        'high': high_price,
+                        'low': low_price,
+                        'volume': volume,
+                        'turnover': turnover,
+                        # 盘口：封死涨停看卖一是否为空（报文里本来就有，只是没解析）
+                        'ask1_price': float(parts[7]) if parts[7] else 0.0,
+                        'ask1_vol': float(parts[20]) if len(parts) > 20 and parts[20] else 0.0,
+                        'bid1_price': float(parts[11]) if len(parts) > 11 and parts[11] else 0.0,
+                        'bid1_vol': float(parts[10]) if len(parts) > 10 and parts[10] else 0.0,
+                        'date': parts[30] if len(parts) > 30 else '',
+                        'time': parts[31] if len(parts) > 31 else '',
+                    }
+        return None
+
     def get_stock_data(self, code):
-        """获取股票数据"""
+        """获取股票数据（严格口径：报价无效返回 None，供告警/动作链路使用）"""
         try:
-            url = f"https://hq.sinajs.cn/list={code}"
-            headers = {
-                'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
-                'Referer': 'https://finance.sina.com.cn'
-            }
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=10) as response:
-                data = response.read().decode('gbk')
-                match = re.search(r'"([^"]+)"', data)
-                if match:
-                    parts = match.group(1).split(',')
-                    if len(parts) >= 32:
-                        price = float(parts[3])
-                        prev_close = float(parts[2])
-                        change_pct = ((price - prev_close) / prev_close * 100) if prev_close else 0
-                        open_price = float(parts[1]) if parts[1] else price
-                        high_price = float(parts[4]) if parts[4] else price
-                        low_price = float(parts[5]) if parts[5] else price
-                        volume = float(parts[8]) if parts[8] else 0    # 成交量（股）
-                        turnover = float(parts[9]) if parts[9] else 0  # 成交额（元）
-                        if price <= 0 or prev_close <= 0:
-                            # 停牌/异常报文不能按 0 元展示成 -100%；宁可显示等待行情。
-                            self.log(
-                                f"{code} 报价无效（price={price}, prev_close={prev_close}），跳过",
-                                "WARNING",
-                            )
-                            return None
-                        return {
-                            'name': parts[0],
-                            'price': price,
-                            'change_pct': change_pct,
-                            'open': open_price,
-                            'prev_close': prev_close,
-                            'high': high_price,
-                            'low': low_price,
-                            'volume': volume,
-                            'turnover': turnover,
-                            # 盘口：封死涨停看卖一是否为空（报文里本来就有，只是没解析）
-                            'ask1_price': float(parts[7]) if parts[7] else 0.0,
-                            'ask1_vol': float(parts[20]) if len(parts) > 20 and parts[20] else 0.0,
-                            'bid1_price': float(parts[11]) if len(parts) > 11 and parts[11] else 0.0,
-                            'bid1_vol': float(parts[10]) if len(parts) > 10 and parts[10] else 0.0,
-                            'date': parts[30] if len(parts) > 30 else '',
-                            'time': parts[31] if len(parts) > 31 else '',
-                        }
+            quote = self._fetch_sina_quote(code)
         except Exception as e:
             self.log(f"获取 {code} 失败: {e}", "ERROR")
+            return None
+        if quote is None:
+            return None
+        price = quote["price"]
+        prev_close = quote["prev_close"]
+        if price <= 0 or prev_close <= 0:
+            # 停牌/异常报文不能按 0 元展示成 -100%；宁可显示等待行情。
+            self.log(
+                f"{code} 报价无效（price={price}, prev_close={prev_close}），跳过",
+                "WARNING",
+            )
+            return None
+        return quote
+
+    def get_stock_data_for_estimate(self, code):
+        """估算口径取价：实时价有效直接用；否则退化为缓存价/昨收，并带 estimate_note。
+
+        只给买卖成本计算、目标成本策略这类"计算参考"工具用，让盘前/集合竞价
+        报价清零期也能算出量级；报告必须标注估算口径，不能把旧价当今日实时价。
+        告警/动作链路仍走 get_stock_data 的严格校验，不受此退化影响。
+        """
+        today = datetime.now().strftime("%Y-%m-%d")
+        try:
+            quote = self.get_stock_data(code)
+        except Exception:
+            quote = None
+        if quote and self._safe_float(quote.get("price"), 0.0) > 0:
+            quote = dict(quote)
+            quote_date = str(quote.get("date") or "")[:10]
+            if quote_date and quote_date != today:
+                quote["estimate_note"] = f"行情日期{quote_date}的快照价"
+            return quote
+        cached = (getattr(self, "stock_data", None) or {}).get(code) or {}
+        cached_price = self._safe_float(cached.get("price"), 0.0)
+        if cached_price > 0:
+            quote = dict(cached)
+            quote_date = str(quote.get("date") or "")[:10] or "未知日期"
+            quote["estimate_note"] = f"缓存价，行情日期{quote_date}"
+            return quote
+        try:
+            raw = self._fetch_sina_quote(code)
+        except Exception as error:
+            self.log(f"获取 {code} 估算价失败: {error}", "WARNING")
+            raw = None
+        if raw:
+            prev_close = self._safe_float(raw.get("prev_close"), 0.0)
+            if prev_close > 0:
+                quote = dict(raw)
+                quote["price"] = prev_close
+                quote["estimate_note"] = f"昨收{prev_close:.2f}"
+                return quote
         return None
 
     def search_stock(self, keyword):
@@ -8320,7 +8369,7 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             else:
                 stock_name = stock_label
             try:
-                live_data = self.get_stock_data(stock_code)
+                live_data = self.get_stock_data_for_estimate(stock_code)
             except Exception:
                 live_data = None
             stock_label = f"{stock_name}（{stock_code}）"
@@ -8385,12 +8434,13 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             self._alert(title="计算失败", message=str(error))
             return
 
+        price_note = (live_data or {}).get("estimate_note")
         fee_note = "已按输入的总费用计算"
         if not stock_label:
             fee_note += "；未输入股票，未获取实时价格"
         elif not live_data:
-            fee_note += "；实时价格获取失败，未计算浮盈/浮亏"
-        report = format_trade_report(result, stock_label or None, fee_note)
+            fee_note += "；行情获取失败（含缓存/昨收估算），未计算浮盈/浮亏"
+        report = format_trade_report(result, stock_label or None, fee_note, price_note=price_note)
         self._show_trade_calculation_in_textedit(report)
 
     def show_target_cost_strategy(self, _):
@@ -8482,9 +8532,10 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             return
         try:
             fees = float(fee_response.text.strip() or 0)
-            live_data = self.get_stock_data(stock_code)
+            live_data = self.get_stock_data_for_estimate(stock_code)
             if not live_data or live_data.get("price") is None:
-                raise ValueError("实时行情获取失败，无法结合当前行情制定策略")
+                raise ValueError("实时行情获取失败（含缓存/昨收估算也无可用价），无法结合当前行情制定策略")
+            price_note = live_data.get("estimate_note")
             history = self.get_stock_analysis_history(stock_code, data_length=320)
             benchmark = None
             if stock_code != "sh000001":
@@ -8501,7 +8552,13 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             )
             trade_date = self._current_trade_date(stock_code, live_data)
             sellable_quantity = None
-            if trade_date and getattr(self, "_trade_ledger_available", True):
+            # 可卖量只认今天的账本口径：估算/旧行情拿到的日期不能做当日 T+1
+            # 核验，否则旧交易日的可卖量会被冒充成今天已核验。
+            if (
+                trade_date
+                and trade_date == datetime.now().strftime("%Y-%m-%d")
+                and getattr(self, "_trade_ledger_available", True)
+            ):
                 summary = self._trade_ledger.position_summary(stock_code, trade_date)
                 if summary.get("consistent", True):
                     # 用可执行可卖量；账本不一致时不能拿原始批次数量当可卖。
@@ -8529,6 +8586,7 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
         report = format_target_cost_report(
             result,
             f"{stock_name}（{stock_code}）",
+            price_note=price_note,
         )
         self._show_trade_calculation_in_textedit(report)
 

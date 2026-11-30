@@ -67,7 +67,7 @@ def calculate_trade(holding_shares, average_cost, side, trade_shares, trade_pric
     }
 
 
-def format_trade_report(result, stock_label=None, fee_note=None):
+def format_trade_report(result, stock_label=None, fee_note=None, price_note=None):
     label = stock_label or "未指定股票"
     side = result["side"]
     lines = [
@@ -89,19 +89,27 @@ def format_trade_report(result, stock_label=None, fee_note=None):
     ]
     if side == "卖出":
         lines.append(f"本次已实现盈亏：{result['realized_pnl']:+.2f}元")
+    price_source = f"（{price_note}）" if price_note else ""
     if result["floating_pnl"] is not None:
         lines.extend([
             "",
             "三、按当前价估算",
-            f"当前价格：{result['current_price']:.2f}元",
+            f"当前价格：{result['current_price']:.2f}元{price_source}",
             f"剩余持仓浮盈/浮亏：{result['floating_pnl']:+.2f}元",
             f"浮盈/浮亏比例：{result['floating_pct']:+.2f}%",
         ])
+        if price_note:
+            lines.append("⚠ 现价为估算口径，非今日实时报价；浮盈/浮亏仅供粗算，开盘后请以实时价复算。")
     else:
+        no_price_reason = (
+            "未获取当前价（含缓存/昨收估算均不可用），本次只计算操作后成本。"
+            if stock_label
+            else "未输入股票名称/代码，未获取当前价，本次只计算操作后成本。"
+        )
         lines.extend([
             "",
             "三、浮盈/浮亏",
-            "未输入股票名称/代码，未获取当前价，本次只计算操作后成本。",
+            no_price_reason,
         ])
     if fee_note:
         lines.append(f"费用说明：{fee_note}")
@@ -644,8 +652,8 @@ def plan_target_cost(
     }
 
 
-def format_target_cost_report(result, stock_label=None):
-    """把目标成本策略结果格式化为可读报告。"""
+def format_target_cost_report(result, stock_label=None, price_note=None):
+    """把目标成本策略结果格式化为可读报告。price_note 非空时现价为估算口径，需明示。"""
     label = stock_label or "未指定股票"
     required = result.get("required_buy_shares")
     required_text = f"约{required:.0f}股" if required is not None else "当前价不适合直接计算"
@@ -653,14 +661,21 @@ def format_target_cost_report(result, stock_label=None):
     stop_text = f"{float(stop_price):.2f}" if stop_price else "未提供"
     volume_ratio = result.get("volume_ratio")
     volume_text = f"{volume_ratio:.2f}" if volume_ratio is not None else "未提供"
+    price_source = f"（{price_note}）" if price_note else ""
     lines = [
         "🎯 目标持仓成本策略",
         f"对象：{label}",
         f"分析时间：{result['calculated_at']}",
+    ]
+    if price_note:
+        lines.append(
+            f"⚠ 现价口径：{price_note}，非今日实时报价；本报告仅供估算，开盘后请以实时价复算。"
+        )
+    lines.extend([
         "",
         "一、目标与当前状态",
         f"当前持仓：{result['holding_shares']:.0f}股｜当前平均成本：{result['average_cost']:.4f}元",
-        f"当前价格：{result['current_price']:.2f}元｜目标持仓成本：{result['target_cost']:.2f}元",
+        f"当前价格：{result['current_price']:.2f}元{price_source}｜目标持仓成本：{result['target_cost']:.2f}元",
         f"达到目标的理论补仓量：{required_text}（按当前价、不含滑点）",
         (
             f"当日可卖：{result['sellable_quantity']:.0f}股"
@@ -675,7 +690,7 @@ def format_target_cost_report(result, stock_label=None):
         result["strategy"],
         "",
         "三、梯度补仓计划",
-    ]
+    ])
     capital_limits = result.get("capital_limits") or {}
     if result.get("action") == "等待确认":
         # 趋势/结构未确认时未生成补仓梯度，不能出现“不建议补仓”却又列档位。

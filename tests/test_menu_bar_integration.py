@@ -220,6 +220,202 @@ class MenuBarIntegrationTests(unittest.TestCase):
         self.assertIn("操作前持仓：1000股｜平均成本：18.2000元", report)
         self.assertIn("本次输入价格：17.80元", report)
 
+    @staticmethod
+    def _calculator_app():
+        from stock_menubar import StockMenuBar
+
+        class FakeResponse:
+            def __init__(self, clicked, text):
+                self.clicked = clicked
+                self.text = text
+
+            def run(self):
+                return self
+
+        app = StockMenuBar.__new__(StockMenuBar)
+        app.portfolio = {"positions": []}
+        app._safe_float = lambda value, default=0.0: (
+            float(value) if value not in (None, "") else default
+        )
+        app._show_trade_calculation_in_textedit = Mock()
+        app._alert = Mock()
+        app.log = Mock()
+        app.FakeResponse = FakeResponse
+        return app
+
+    def test_trade_calculator_estimate_falls_back_to_cache_with_note(self):
+        app = self._calculator_app()
+        FakeResponse = app.FakeResponse
+        app.stock_data = {
+            "sh600089": {
+                "name": "特变电工", "price": 18.0,
+                "prev_close": 18.64, "date": "2020-01-02",
+            },
+        }
+        app._window = Mock(side_effect=[
+            FakeResponse(True, "sh600089"),
+            FakeResponse(True, "1000,18.20"),
+            FakeResponse(True, "买入,500,17.80"),
+            FakeResponse(True, "0"),
+        ])
+        app.get_stock_data = Mock(return_value=None)
+        app._fetch_sina_quote = Mock(
+            side_effect=AssertionError("已有缓存价时不应再拉报文")
+        )
+
+        app.show_trade_calculator(None)
+
+        report = app._show_trade_calculation_in_textedit.call_args.args[0]
+        self.assertIn("当前价格：18.00元（缓存价，行情日期2020-01-02）", report)
+        self.assertIn("现价为估算口径，非今日实时报价", report)
+        self.assertIn("剩余持仓浮盈/浮亏", report)
+
+    def test_trade_calculator_estimate_falls_back_to_prev_close(self):
+        app = self._calculator_app()
+        FakeResponse = app.FakeResponse
+        app.stock_data = {}
+        app._window = Mock(side_effect=[
+            FakeResponse(True, "sh600089"),
+            FakeResponse(True, "1000,18.20"),
+            FakeResponse(True, "买入,500,17.80"),
+            FakeResponse(True, "0"),
+        ])
+        app.get_stock_data = Mock(return_value=None)
+        app._fetch_sina_quote = Mock(return_value={
+            "name": "特变电工", "price": 0.0, "prev_close": 18.64,
+            "change_pct": 0.0, "open": 0.0, "high": 0.0, "low": 0.0,
+            "volume": 0.0, "turnover": 0.0, "date": "2020-01-02", "time": "09:10:00",
+        })
+
+        app.show_trade_calculator(None)
+
+        report = app._show_trade_calculation_in_textedit.call_args.args[0]
+        self.assertIn("当前价格：18.64元（昨收18.64）", report)
+        self.assertIn("现价为估算口径，非今日实时报价", report)
+
+    def test_trade_calculator_without_any_quote_still_reports_cost(self):
+        app = self._calculator_app()
+        FakeResponse = app.FakeResponse
+        app.stock_data = {}
+        app._window = Mock(side_effect=[
+            FakeResponse(True, "sh600089"),
+            FakeResponse(True, "1000,18.20"),
+            FakeResponse(True, "买入,500,17.80"),
+            FakeResponse(True, "0"),
+        ])
+        app.get_stock_data = Mock(return_value=None)
+        app._fetch_sina_quote = Mock(return_value=None)
+
+        app.show_trade_calculator(None)
+
+        report = app._show_trade_calculation_in_textedit.call_args.args[0]
+        self.assertIn("操作后平均成本", report)
+        self.assertIn("未计算浮盈/浮亏", report)
+        self.assertIn("含缓存/昨收估算均不可用", report)
+
+    def _run_target_cost(self, app, technical):
+        from unittest.mock import patch
+
+        FakeResponse = app.FakeResponse
+        app._window = Mock(side_effect=[
+            FakeResponse(True, "sh600089"),
+            FakeResponse(True, "1000,18.20"),
+            FakeResponse(True, "17.00"),
+            FakeResponse(True, "0"),
+        ])
+        app.get_stock_analysis_history = Mock(side_effect=[
+            object(),
+            Exception("基准获取失败"),
+        ])
+        with patch("stock_menubar.analyze_history", return_value=technical):
+            app.show_target_cost_strategy(None)
+        return app._show_trade_calculation_in_textedit.call_args.args[0]
+
+    def test_target_cost_strategy_estimate_price_still_generates_report(self):
+        app = self._calculator_app()
+        app.stock_data = {
+            "sh600089": {
+                "name": "特变电工", "price": 18.0,
+                "prev_close": 18.64, "date": "2020-01-02",
+            },
+        }
+        app.get_stock_data = Mock(return_value=None)
+        app._trade_ledger_available = False
+        technical = {
+            "score": 0, "support": 17.5, "resistance": 0,
+            "unified_volume_ratio": 1.2,
+            "entry_structure": {
+                "can_buy": True, "trend_weak": False,
+                "state_label": "测试结构", "stop_price": 16.0,
+            },
+        }
+
+        report = self._run_target_cost(app, technical)
+
+        app._alert.assert_not_called()
+        self.assertIn("现价口径：缓存价，行情日期2020-01-02", report)
+        self.assertIn("本报告仅供估算", report)
+        self.assertIn("结论：", report)
+
+    def test_target_cost_strategy_skips_ledger_sellable_on_stale_quote_date(self):
+        app = self._calculator_app()
+        app.stock_data = {
+            "sh600089": {
+                "name": "特变电工", "price": 18.0,
+                "prev_close": 18.64, "date": "2020-01-02",
+            },
+        }
+        app.get_stock_data = Mock(return_value=None)
+        app._trade_ledger_available = True
+        app._trade_ledger = Mock()
+        app._trade_ledger.position_summary = Mock(
+            return_value={"consistent": True, "actionable_sellable_quantity": 999}
+        )
+        technical = {
+            "score": 0, "support": 17.5, "resistance": 0,
+            "unified_volume_ratio": 1.2,
+            "entry_structure": {
+                "can_buy": True, "trend_weak": False,
+                "state_label": "测试结构", "stop_price": 16.0,
+            },
+        }
+
+        report = self._run_target_cost(app, technical)
+
+        app._trade_ledger.position_summary.assert_not_called()
+        self.assertIn("当日可卖：未核验", report)
+
+    def test_target_cost_strategy_reads_ledger_sellable_for_today_quote(self):
+        from datetime import datetime
+
+        app = self._calculator_app()
+        today = datetime.now().strftime("%Y-%m-%d")
+        app.stock_data = {
+            "sh600089": {
+                "name": "特变电工", "price": 18.0,
+                "prev_close": 18.64, "date": today,
+            },
+        }
+        app.get_stock_data = Mock(return_value=None)
+        app._trade_ledger_available = True
+        app._trade_ledger = Mock()
+        app._trade_ledger.position_summary = Mock(
+            return_value={"consistent": True, "actionable_sellable_quantity": 500}
+        )
+        technical = {
+            "score": 0, "support": 17.5, "resistance": 0,
+            "unified_volume_ratio": 1.2,
+            "entry_structure": {
+                "can_buy": True, "trend_weak": False,
+                "state_label": "测试结构", "stop_price": 16.0,
+            },
+        }
+
+        report = self._run_target_cost(app, technical)
+
+        app._trade_ledger.position_summary.assert_called_once_with("sh600089", today)
+        self.assertIn("当日可卖：500股", report)
+
     def test_build_summary_puts_quote_rows_side_by_side_and_deduplicates(self):
         text = build_summary({
             "indicator": {"near_buy_count": 0},
