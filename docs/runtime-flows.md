@@ -50,6 +50,8 @@ show_portfolio_position_update / show_portfolio_update
 
 2026-11-19 补充：持仓保存失败时，账本 `restore_state(..., persist=True)` 必须把恢复后的账本重新原子写盘；`trade_ledger.json` 损坏时暂停交易记录与持仓同步（fail closed），不能用空账本把持仓数量写成 0。“移出监控”会把代码写入 `portfolio.json::removed_codes`，后续交易同步不得自动把它加回持仓。
 
+2026-12-01 补充：删除监控股票/移出监控保存成功后立即将 `_last_portfolio_analysis_slot` 置空并重算持仓分析；盘中信号只遍历当前持仓（`stock_menubar.py::signal_results_for_positions`），旧分析缓存里的已删股票不得继续产生信号或置信度记录。“监控.龙空龙”菜单合并显示自选股+持仓股，但“删除股票”对话框只管理自选股，命中持仓股时提示走 📦 持仓信息 → ➖ 删除监控股票。
+
 ### 逐笔成交与持仓反馈
 
 `StockMenuBar.show_trade_ledger` → `TradeLedger.record_many` → `StockMenuBar._sync_portfolio_from_trade_ledger` → 保存持仓、反馈当日计划、刷新分仓菜单。

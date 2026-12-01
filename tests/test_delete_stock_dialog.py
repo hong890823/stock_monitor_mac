@@ -5,6 +5,11 @@
 - 旧实现只把 show_in_bar（顶部栏显示）的个股列为候选，监控列表里
   未上顶部栏的个股无法通过对话框删除；
 - 列表展示序号但输入解析不认序号，输入 "3" 直接"未找到"。
+
+回归背景（2026-12-01）：
+- 持仓股随持仓合并显示在“监控.龙空龙”菜单，但此入口只管理自选股；
+  输入持仓股名称只弹“未找到”，用户误以为删不掉。命中持仓股时应
+  指引到 📦 持仓信息 → ➖ 删除监控股票。
 """
 from types import SimpleNamespace
 import unittest
@@ -83,7 +88,7 @@ class _FakeResponse:
 class DeleteStockDialogFlowTests(unittest.TestCase):
     """用假窗口驱动 delete_stock_dialog 全流程（不实例化 rumps.App）。"""
 
-    def _run(self, inputs, watchlist=None, search_results=None):
+    def _run(self, inputs, watchlist=None, search_results=None, portfolio=None):
         deleted = []
         alerts = []
         windows = []
@@ -94,6 +99,7 @@ class DeleteStockDialogFlowTests(unittest.TestCase):
 
         fake = SimpleNamespace(
             watchlist=watchlist if watchlist is not None else _watchlist(),
+            portfolio=portfolio if portfolio is not None else {"positions": []},
             _window=fake_window,
             _alert=lambda **kwargs: alerts.append(kwargs),
             search_stock=lambda keyword: list(search_results or []),
@@ -136,6 +142,45 @@ class DeleteStockDialogFlowTests(unittest.TestCase):
     def test_unknown_keyword_reports_not_found(self):
         deleted, alerts, _ = self._run(["不存在"])
         self.assertEqual(deleted, [])
+        self.assertEqual(alerts[0]["title"], "未找到")
+
+    def test_position_stock_hint_points_to_portfolio_entry(self):
+        # 持仓股随持仓显示在“监控.龙空龙”菜单里，但此入口只管理自选股；
+        # 输入持仓股名称时应明确指引到 📦 持仓信息 的删除入口（2026-12-01）。
+        deleted, alerts, _ = self._run(
+            ["鼎龙"],
+            portfolio={
+                "positions": [
+                    {"code": "sh603004", "name": "鼎龙科技", "quantity": 300},
+                ]
+            },
+        )
+        self.assertEqual(deleted, [])
+        self.assertEqual(alerts[0]["title"], "这是持仓股")
+        self.assertIn("删除监控股票", alerts[0]["message"])
+        self.assertIn("sh603004", alerts[0]["message"])
+
+    def test_position_hint_matches_by_code_substring(self):
+        deleted, alerts, _ = self._run(
+            ["603004"],
+            portfolio={
+                "positions": [
+                    {"code": "sh603004", "name": "鼎龙科技", "quantity": 300},
+                ]
+            },
+        )
+        self.assertEqual(deleted, [])
+        self.assertEqual(alerts[0]["title"], "这是持仓股")
+
+    def test_position_hint_not_shown_for_plain_unknown_keyword(self):
+        _, alerts, _ = self._run(
+            ["不存在"],
+            portfolio={
+                "positions": [
+                    {"code": "sh603004", "name": "鼎龙科技", "quantity": 300},
+                ]
+            },
+        )
         self.assertEqual(alerts[0]["title"], "未找到")
 
 

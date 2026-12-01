@@ -8,7 +8,7 @@ from unittest.mock import ANY, Mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from intraday_tactics import IntradaySignalType, IntradayTactics
-from stock_menubar import StockMenuBar
+from stock_menubar import StockMenuBar, signal_results_for_positions
 
 
 class IntradayNotificationTests(unittest.TestCase):
@@ -259,6 +259,33 @@ class IntradayNotificationTests(unittest.TestCase):
         self.assertNotIn("\n", body)
         self.assertLessEqual(len(body), 36)
         self.assertIn("暂缓做T", body)
+
+
+class SignalResultsScopeTests(unittest.TestCase):
+    """盘中信号只覆盖当前持仓（2026-12-01 回归）。
+
+    删除/移出持仓后、下一轮分析落地前 _last_portfolio_results 仍是旧快照，
+    遍历旧快照会用旧数量给已删股票继续产生信号与置信度记录。
+    """
+
+    def test_stale_results_are_limited_to_current_positions(self):
+        results = [
+            {"code": "sh600619", "quantity": 100},
+            {"code": "sh603004", "quantity": 300},  # 已删除的持仓
+        ]
+        positions = [{"code": "sh600619", "quantity": 100}]
+
+        kept = signal_results_for_positions(results, positions)
+
+        self.assertEqual([row["code"] for row in kept], ["sh600619"])
+
+    def test_empty_results_positions_or_missing_code(self):
+        self.assertEqual(signal_results_for_positions(None, None), [])
+        self.assertEqual(signal_results_for_positions([{"code": "sh600619"}], []), [])
+        self.assertEqual(
+            signal_results_for_positions([{"quantity": 1}], [{"code": "sh600619"}]),
+            [],
+        )
 
 
 if __name__ == '__main__':

@@ -366,6 +366,22 @@ def parse_watchlist_delete_keyword(candidates, keyword):
     return ("matches", matched) if matched else ("none", None)
 
 
+def signal_results_for_positions(results, positions):
+    """盘中信号只覆盖当前持仓的股票。
+
+    删除/移出持仓后、下一轮持仓分析落地前，_last_portfolio_results 仍是
+    旧快照；直接遍历会用旧数量给已删股票继续产生信号与置信度记录。
+    """
+    held_codes = {
+        str(item.get("code") or "").lower()
+        for item in (positions or [])
+    }
+    return [
+        result for result in (results or [])
+        if str(result.get("code") or "").lower() in held_codes
+    ]
+
+
 class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
     _SUMMARY_TIMEOUT = 90  # 盘面总结总超时（秒）
 
@@ -8158,6 +8174,9 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
         for change in advice_changes:
             self._record_advice_position_change(*change)
         self._refresh_portfolio_update_menu()
+        # 数量变化影响盘中信号判定：立即重算，避免旧分析缓存继续覆盖已删股票
+        self._last_portfolio_analysis_slot = None
+        self._maybe_refresh_portfolio_analysis()
         message = f"已删除{len(names)}只股票。"
         if not_found:
             message += f"\n未匹配：{'、'.join(not_found)}。"
@@ -8227,6 +8246,9 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
             )
             return
         self._refresh_portfolio_update_menu()
+        # 与删除一致：立即重算分析，旧缓存不得继续给已移出的股票发信号
+        self._last_portfolio_analysis_slot = None
+        self._maybe_refresh_portfolio_analysis()
         self._alert(
             title="移出监控",
             message=f"已停止监控：{'、'.join(names)}。交易账本和T+1批次保持不变。",
@@ -10233,7 +10255,9 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
         if not hasattr(self, '_last_portfolio_results'):
             return
 
-        for result in self._last_portfolio_results:
+        for result in signal_results_for_positions(
+            self._last_portfolio_results, self.portfolio.get("positions", [])
+        ):
             code = result.get("code")
             if not code:
                 continue
@@ -12326,7 +12350,7 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
         # 创建输入窗口
         window = self._window(
             title="删除股票",
-            message=f"当前监控股票中的个股:\n\n{stock_list}\n"
+            message=f"当前自选股中的个股（此入口只管理自选股，不管理持仓股）:\n\n{stock_list}\n"
                     "请输入序号、股票代码或名称（支持拼音首字母）:",
             default_text="",
             ok="搜索",
@@ -12399,6 +12423,27 @@ class StockMenuBar(SelectionTimingMixin, PortfolioOpportunityMixin, rumps.App):
                         message="请输入列表中的序号或股票代码！\n\n"
                                 "示例：1 或 sh600522"
                     )
+                return
+
+            # 命中持仓股时说明为什么删不了：它们随持仓显示在“监控.龙空龙”
+            # 菜单里，但删除入口只管理自选股，删除持仓股走 📦 持仓信息。
+            position_hits = [
+                item
+                for item in (getattr(self, "portfolio", None) or {}).get("positions", [])
+                if keyword in str(item.get("name", ""))
+                or keyword.lower() in str(item.get("code", "")).lower()
+            ]
+            if position_hits:
+                listed = "\n".join(
+                    f"{i}. {item.get('name') or item.get('code')} ({item.get('code')})"
+                    for i, item in enumerate(position_hits, 1)
+                )
+                self._alert(
+                    title="这是持仓股",
+                    message=f"\"{keyword}\" 命中的是持仓股，不在此入口删除：\n\n{listed}\n\n"
+                            "此入口只管理「自选股」。\n"
+                            "删除持仓股请用 📦 持仓信息 → ➖ 删除监控股票。"
+                )
                 return
 
             self._alert(

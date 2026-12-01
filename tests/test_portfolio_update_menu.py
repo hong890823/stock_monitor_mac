@@ -327,6 +327,8 @@ class PortfolioMutationRefreshTests(unittest.TestCase):
         app._alert = mock.Mock()
         app._save_portfolio = mock.Mock(return_value=True)
         app._refresh_portfolio_update_menu = mock.Mock()
+        app._maybe_refresh_portfolio_analysis = mock.Mock()
+        app._last_portfolio_analysis_slot = "2026-12-01-0540"
         return app
 
     def test_add_refreshes_update_menu(self):
@@ -372,6 +374,9 @@ class PortfolioMutationRefreshTests(unittest.TestCase):
 
         self.assertEqual(app.portfolio["positions"], [])
         app._refresh_portfolio_update_menu.assert_called_once_with()
+        # 删除后立即重算：旧分析缓存不得继续给已删股票发盘中信号
+        self.assertIsNone(app._last_portfolio_analysis_slot)
+        app._maybe_refresh_portfolio_analysis.assert_called_once_with()
 
     def test_delete_save_failure_restores_position(self):
         original = position()
